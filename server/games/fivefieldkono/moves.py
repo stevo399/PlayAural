@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from .state import (
     BOARD_SIZE,
-    FORWARD_DROW,
+    DIAGONALS,
     TARGET_CELLS,
     FiveFieldKonoState,
     cell_index,
@@ -21,14 +21,16 @@ class Move:
 
 
 def legal_destinations(board, source: int, player_num: int) -> list[int]:
-    """Empty forward-diagonal cells reachable from `source`. No captures."""
+    """Empty diagonal neighbours of `source`, forward or backward.
+
+    No jumps and no captures.
+    """
     piece = board[source]
     if piece is None or piece.owner_num != player_num:
         return []
     row, col = cell_rowcol(source)
-    drow = FORWARD_DROW[player_num]
     dests: list[int] = []
-    for dcol in (-1, 1):
+    for drow, dcol in DIAGONALS:
         nr, nc = row + drow, col + dcol
         if 0 <= nr < BOARD_SIZE and 0 <= nc < BOARD_SIZE:
             idx = cell_index(nr, nc)

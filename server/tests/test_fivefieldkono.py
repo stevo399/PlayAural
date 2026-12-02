@@ -78,38 +78,63 @@ def _empty_state():
     return FiveFieldKonoState(board=[None] * 25, current_player_num=1)
 
 
-def test_forward_diagonals_only_for_p1():
+def test_all_four_diagonals_for_p1():
+    # Culin, Korean Games (1895), p. 102: pieces move "either backward or
+    # forward, diagonally".
     state = _empty_state()
     src = cell_index(2, 2)  # C3, index 12
     state.board[src] = Piece(owner_id="p1", owner_num=1)
     dests = set(legal_destinations(state.board, src, 1))
-    # P1 moves to row+1 diagonals only: (3,1)=16 and (3,3)=18
-    assert dests == {cell_index(3, 1), cell_index(3, 3)}
+    assert dests == {
+        cell_index(1, 1), cell_index(1, 3), cell_index(3, 1), cell_index(3, 3)
+    }
 
 
-def test_forward_diagonals_only_for_p2():
+def test_all_four_diagonals_for_p2():
     state = _empty_state()
     src = cell_index(2, 2)
     state.board[src] = Piece(owner_id="p2", owner_num=2)
     dests = set(legal_destinations(state.board, src, 2))
-    # P2 moves to row-1 diagonals only: (1,1)=6 and (1,3)=8
-    assert dests == {cell_index(1, 1), cell_index(1, 3)}
+    assert dests == {
+        cell_index(1, 1), cell_index(1, 3), cell_index(3, 1), cell_index(3, 3)
+    }
+
+
+def test_no_orthogonal_or_jump_moves():
+    state = _empty_state()
+    src = cell_index(2, 2)
+    state.board[src] = Piece(owner_id="p1", owner_num=1)
+    for idx in (cell_index(1, 1), cell_index(1, 3), cell_index(3, 1)):
+        state.board[idx] = Piece(owner_id="p2", owner_num=2)
+    # Only the one empty diagonal remains; no jump to (0,0) etc.
+    assert legal_destinations(state.board, src, 1) == [cell_index(3, 3)]
 
 
 def test_blocked_destination_is_illegal():
     state = _empty_state()
     src = cell_index(2, 2)
     state.board[src] = Piece(owner_id="p1", owner_num=1)
-    state.board[cell_index(3, 1)] = Piece(owner_id="p1", owner_num=1)  # own blocks
-    state.board[cell_index(3, 3)] = Piece(owner_id="p2", owner_num=2)  # opp blocks
+    state.board[cell_index(1, 1)] = Piece(owner_id="p1", owner_num=1)  # own blocks
+    state.board[cell_index(1, 3)] = Piece(owner_id="p1", owner_num=1)
+    state.board[cell_index(3, 1)] = Piece(owner_id="p2", owner_num=2)  # opp blocks
+    state.board[cell_index(3, 3)] = Piece(owner_id="p2", owner_num=2)
     assert legal_destinations(state.board, src, 1) == []
 
 
-def test_edge_column_has_single_diagonal():
+def test_edge_column_has_two_diagonals():
     state = _empty_state()
-    src = cell_index(2, 0)  # A3, col 0 -> only (3,1)
+    src = cell_index(2, 0)  # A3, col 0 -> (1,1) and (3,1)
     state.board[src] = Piece(owner_id="p1", owner_num=1)
-    assert set(legal_destinations(state.board, src, 1)) == {cell_index(3, 1)}
+    assert set(legal_destinations(state.board, src, 1)) == {
+        cell_index(1, 1), cell_index(3, 1)
+    }
+
+
+def test_corner_has_one_diagonal():
+    state = _empty_state()
+    src = cell_index(4, 4)
+    state.board[src] = Piece(owner_id="p1", owner_num=1)
+    assert legal_destinations(state.board, src, 1) == [cell_index(3, 3)]
 
 
 def test_apply_move_moves_piece():
@@ -129,11 +154,17 @@ def test_win_when_all_pieces_on_targets():
     assert is_winner(state, 1) is True
 
 
+def _corner_trap(state, own_id, own_num, opp_id, opp_num):
+    """Own piece in corner A1, its only diagonal B2 held by the opponent."""
+    state.board[cell_index(0, 0)] = Piece(owner_id=own_id, owner_num=own_num)
+    state.board[cell_index(1, 1)] = Piece(owner_id=opp_id, owner_num=opp_num)
+
+
 def test_stuck_player_has_no_moves():
     state = _empty_state()
-    # A single P1 piece at top row can never move forward (row+1 off board).
-    state.board[cell_index(4, 2)] = Piece(owner_id="p1", owner_num=1)
+    _corner_trap(state, "p1", 1, "p2", 2)
     assert has_any_legal_move(state, 1) is False
+    assert has_any_legal_move(state, 2) is True
 
 
 def test_generate_legal_moves_from_initial_state():
@@ -258,17 +289,89 @@ def test_stuck_opponent_loses():
     p1 = game._get_player_by_num(1)
     p2 = game._get_player_by_num(2)
     game.state.board = [None] * 25
-    # P1 can move; P2 has a single piece stuck on the far edge (row 0).
+    # P2's only piece sits in corner A1. P1 moves C3 -> B2 and blocks its
+    # only diagonal. PlayAural rule: a player with no legal move loses.
+    _corner_trap(game.state, p2.id, 2, p1.id, 1)
+    game.state.board[cell_index(1, 1)] = None
     game.state.board[cell_index(2, 2)] = Piece(owner_id=p1.id, owner_num=1)
-    game.state.board[cell_index(0, 2)] = Piece(owner_id=p2.id, owner_num=2)
     game.state.current_player_num = 1
     game.current_player = p1
     game.on_grid_select(p1, 2, 2)
-    game.on_grid_select(p1, 3, 3)
+    game.on_grid_select(p1, 1, 1)
     game.flush_menus()
     assert game.winner_num == 1
     assert game.win_reason == "stuck"
     assert game.status == "finished"
+    result = game.build_game_result()
+    assert result.custom_data["winner_name"] == p1.name
+
+
+def test_stuck_announcement_is_third_person_for_others():
+    text = Localization.get("en", "ffk-win-stuck-other", player="Alice")
+    assert "you" not in text.lower().split()
+    assert "Alice" in text
+    vi = Localization.get("vi", "ffk-win-stuck-other", player="Alice")
+    assert "bạn" not in vi.lower()
+
+
+def test_completion_result_records_winner():
+    game = make_kono(start=True)
+    p = game._get_player_by_num(1)
+    game.win_reason = "completed"
+    game._handle_win(p)
+    result = game.build_game_result()
+    assert result.custom_data["winner_name"] == p.name
+    assert any(p.name in line for line in game.format_end_screen(result, "en"))
+
+
+def _shuffle(game, player, src, dst):
+    game.on_grid_select(player, *divmod(src, 5))
+    game.on_grid_select(player, *divmod(dst, 5))
+    game.flush_menus()
+
+
+def test_threefold_repetition_is_a_draw():
+    # Neto, World of Abstract Games: a defender can hold a deadlock "and so
+    # keep the draw". PlayAural ends it on the third repeat of a position.
+    game = make_kono(start=True)
+    p1 = game._get_player_by_num(1)
+    p2 = game._get_player_by_num(2)
+    a1, b2 = cell_index(0, 0), cell_index(1, 1)
+    e5, d4 = cell_index(4, 4), cell_index(3, 3)
+    game.state.board = [None] * 25
+    game.state.board[a1] = Piece(owner_id=p1.id, owner_num=1)
+    game.state.board[e5] = Piece(owner_id=p2.id, owner_num=2)
+    game.state.current_player_num = 1
+    game.current_player = p1
+    game.position_counts = {}
+    game._record_position()
+    for _ in range(2):
+        _shuffle(game, p1, a1, b2)
+        _shuffle(game, p2, e5, d4)
+        _shuffle(game, p1, b2, a1)
+        assert game.status == "playing"
+        _shuffle(game, p2, d4, e5)
+    assert game.status == "finished"
+    assert game.win_reason == "repetition"
+    assert game.winner_num == 0
+    result = game.build_game_result()
+    assert result.custom_data["winner_name"] is None
+    assert Localization.get("en", "ffk-end-draw-repetition") in game.format_end_screen(
+        result, "en"
+    )
+
+
+def test_spectator_has_no_progress_action_or_keybind():
+    game = make_kono(start=True)
+    game.add_player("Watcher", MockUser("Watcher", uuid="w1"))
+    spec = game.players[-1]
+    spec.is_spectator = True
+    action = game.find_action(game._get_player_by_num(1), "check_progress")
+    assert action is not None and action.include_spectators is False
+    assert all(k.include_spectators is False for k in game._keybinds["p"])
+    # Board review and last move stay open to spectators.
+    for action_id in ("check_board", "check_last_move"):
+        assert game.find_action(spec, action_id).include_spectators is True
 
 
 # ----------------------------------------------------------------------------

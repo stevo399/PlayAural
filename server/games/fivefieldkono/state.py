@@ -10,8 +10,8 @@ BOARD_SIZE = 5
 NUM_CELLS = BOARD_SIZE * BOARD_SIZE  # 25
 PIECES_PER_PLAYER = 7
 
-# Player 1 ("south") occupies rows 0-1 and moves toward higher rows.
-# Player 2 ("north") occupies rows 3-4 and moves toward lower rows.
+# Player 1 ("south") starts on rows 0-1 and heads for rows 3-4.
+# Player 2 ("north") starts on rows 3-4 and heads for rows 0-1.
 START_CELLS: dict[int, frozenset[int]] = {
     1: frozenset({0, 1, 2, 3, 4, 5, 9}),
     2: frozenset({20, 21, 22, 23, 24, 15, 19}),
@@ -21,8 +21,9 @@ TARGET_CELLS: dict[int, frozenset[int]] = {
     1: START_CELLS[2],
     2: START_CELLS[1],
 }
-# Forward row delta per player (P1 goes up in index, P2 goes down).
-FORWARD_DROW: dict[int, int] = {1: 1, 2: -1}
+# A piece steps one point diagonally, forward or backward. Culin, Korean
+# Games (1895), p. 102: "either backward or forward, diagonally".
+DIAGONALS: tuple[tuple[int, int], ...] = ((-1, -1), (-1, 1), (1, -1), (1, 1))
 
 
 def cell_index(row: int, col: int) -> int:
@@ -56,6 +57,14 @@ def build_initial_state(p1_id: str, p2_id: str) -> FiveFieldKonoState:
     for idx in START_CELLS[2]:
         state.board[idx] = Piece(owner_id=p2_id, owner_num=2)
     return state
+
+
+def position_key(state: FiveFieldKonoState) -> str:
+    """Board plus side to move, for repetition counting."""
+    cells = "".join(
+        "." if piece is None else str(piece.owner_num) for piece in state.board
+    )
+    return f"{cells}:{state.current_player_num}"
 
 
 def player_piece_cells(state: FiveFieldKonoState, owner_id: str) -> set[int]:

@@ -28,7 +28,13 @@ ffk-move-other = { $player } moves from { $from } to { $to }.
 ffk-win-you = You moved all your pieces home and won!
 ffk-win-other = { $player } moved all their pieces home and won.
 ffk-win-stuck-you = Your opponent has no legal moves. You win!
-ffk-win-stuck-other = { $player } wins: you have no legal moves left.
+ffk-win-stuck-other = { $player } wins because their opponent has no legal moves left.
+ffk-draw-repetition = The same position has come up three times. The game is a draw.
+
+# End screen
+ffk-end-winner = { $player } won by moving all their pieces home.
+ffk-end-winner-stuck = { $player } won because their opponent had no legal moves.
+ffk-end-draw-repetition = Draw: the same position came up three times.
 
 # Info actions
 ffk-check-board = Review board

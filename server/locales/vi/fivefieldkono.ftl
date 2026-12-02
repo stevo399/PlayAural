@@ -25,7 +25,13 @@ ffk-move-other = { $player } đi từ { $from } đến { $to }.
 ffk-win-you = Bạn đã đưa tất cả quân về đích và chiến thắng!
 ffk-win-other = { $player } đã đưa tất cả quân về đích và chiến thắng.
 ffk-win-stuck-you = Đối thủ không còn nước đi. Bạn thắng!
-ffk-win-stuck-other = { $player } thắng: bạn không còn nước đi hợp lệ.
+ffk-win-stuck-other = { $player } thắng vì đối thủ không còn nước đi hợp lệ.
+ffk-draw-repetition = Cùng một thế cờ đã lặp lại ba lần. Ván cờ hòa.
+
+# Màn hình kết thúc
+ffk-end-winner = { $player } thắng khi đưa tất cả quân về đích.
+ffk-end-winner-stuck = { $player } thắng vì đối thủ không còn nước đi hợp lệ.
+ffk-end-draw-repetition = Hòa: cùng một thế cờ đã lặp lại ba lần.
 
 # Hành động thông tin
 ffk-check-board = Xem bàn cờ

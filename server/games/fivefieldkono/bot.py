@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from typing import TYPE_CHECKING
 
 from ...game_utils.grid_mixin import grid_cell_id
@@ -14,7 +13,6 @@ from .moves import (
     is_winner,
 )
 from .state import (
-    FORWARD_DROW,
     TARGET_CELLS,
     FiveFieldKonoState,
     cell_rowcol,
@@ -26,6 +24,9 @@ if TYPE_CHECKING:
 
 SEARCH_DEPTH = 4
 WIN_SCORE = 100_000
+# Row direction toward each side's target cells. Used only to score
+# positions; pieces may move both ways.
+GOAL_DROW: dict[int, int] = {1: 1, 2: -1}
 
 
 def bot_think(game: "FiveFieldKonoGame", player: "FiveFieldKonoPlayer") -> str | None:
@@ -50,6 +51,14 @@ def bot_think(game: "FiveFieldKonoGame", player: "FiveFieldKonoPlayer") -> str |
     return grid_cell_id(row, col)
 
 
+def _make(state: FiveFieldKonoState, move: Move) -> None:
+    apply_move(state, move)
+
+
+def _unmake(state: FiveFieldKonoState, move: Move) -> None:
+    apply_move(state, Move(source=move.destination, destination=move.source))
+
+
 def choose_move(state: FiveFieldKonoState, player_num: int) -> Move | None:
     moves = generate_legal_moves(state, player_num)
     if not moves:
@@ -57,12 +66,14 @@ def choose_move(state: FiveFieldKonoState, player_num: int) -> Move | None:
     best_move = moves[0]
     best_score = float("-inf")
     for move in moves:
-        child = copy.deepcopy(state)
-        apply_move(child, move)
-        score = -_negamax(
-            child, opponent_num(player_num), SEARCH_DEPTH - 1,
-            float("-inf"), float("inf"),
-        )
+        _make(state, move)
+        try:
+            score = -_negamax(
+                state, opponent_num(player_num), SEARCH_DEPTH - 1,
+                float("-inf"), float("inf"),
+            )
+        finally:
+            _unmake(state, move)
         if score > best_score:
             best_score = score
             best_move = move
@@ -79,12 +90,14 @@ def _negamax(state, player_num, depth, alpha, beta) -> float:
         return _evaluate(state, player_num)
     value = float("-inf")
     for move in generate_legal_moves(state, player_num):
-        child = copy.deepcopy(state)
-        apply_move(child, move)
-        value = max(
-            value,
-            -_negamax(child, opponent_num(player_num), depth - 1, -beta, -alpha),
-        )
+        _make(state, move)
+        try:
+            score = -_negamax(
+                state, opponent_num(player_num), depth - 1, -beta, -alpha
+            )
+        finally:
+            _unmake(state, move)
+        value = max(value, score)
         alpha = max(alpha, value)
         if alpha >= beta:
             break
@@ -100,7 +113,7 @@ def _evaluate(state, player_num: int) -> float:
 
 def _side_progress(state, num: int) -> float:
     targets = TARGET_CELLS[num]
-    drow = FORWARD_DROW[num]
+    drow = GOAL_DROW[num]
     score = 0.0
     for idx, piece in enumerate(state.board):
         if piece is None or piece.owner_num != num:
