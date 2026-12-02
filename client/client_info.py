@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+from urllib.parse import urlsplit
 
 
 def _compact(text: str) -> str:
@@ -62,10 +63,39 @@ def get_client_platform_label() -> str:
     return _compact(" ".join(part for part in parts if part))[:60]
 
 
+def get_client_release_platform() -> str:
+    """Return the canonical platform key used to select release artifacts."""
+    system = _compact(platform.system()).lower()
+    if system == "windows":
+        return "windows"
+    if system == "darwin":
+        return "macos"
+    if system == "linux":
+        return "linux"
+    return "unknown"
+
+
 def client_auth_metadata(client: str = "python") -> dict[str, str]:
     """Return standardized client metadata for auth-related packets."""
-    metadata = {"client": client}
+    metadata = {
+        "client": client,
+        "release_platform": get_client_release_platform(),
+    }
     platform_label = get_client_platform_label()
     if platform_label:
         metadata["platform"] = platform_label
     return metadata
+
+
+def is_safe_https_download_url(value: object) -> bool:
+    """Return whether an untrusted artifact URL is safe for automatic download."""
+    url = _compact(value)
+    if not url:
+        return False
+    parsed = urlsplit(url)
+    return bool(
+        parsed.scheme.lower() == "https"
+        and parsed.netloc
+        and parsed.username is None
+        and parsed.password is None
+    )

@@ -1,6 +1,5 @@
 """Mixin providing lobby action handlers for games."""
 
-import secrets
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -8,12 +7,13 @@ if TYPE_CHECKING:
 
 from ..users.base import MenuItem, EscapeBehavior
 from ..users.bot import Bot
-from ..messages.localization import Localization
+from ..messages.localization import DEFAULT_LOCALE, Localization
+from ..ui.confirmation import show_confirmation_menu
 from .player import Player
 from .teams import TeamManager
 from .bot_names import (
-    generate_unique_bot_name,
-    get_valid_bot_name_pool,
+    allocate_bot_display_name,
+    generate_bot_base_name,
     normalize_bot_name,
     validate_custom_bot_name,
 )
@@ -47,12 +47,12 @@ class LobbyActionsMixin:
             return
 
         # Validate framework requirements and game-specific configuration.
-        errors = self.validate_start()
-        if errors:
-            self._broadcast_start_errors(errors)
+        if not self._validate_start_request():
             return
 
-        self._prepare_disconnected_lobby_members_for_start()
+        roster_changed = self._prepare_disconnected_lobby_members_for_start()
+        if roster_changed and not self._validate_start_request():
+            return
 
         if self._should_begin_team_arrangement():
             self._begin_team_arrangement()
@@ -64,6 +64,11 @@ class LobbyActionsMixin:
         """Start gameplay after all lobby-only preparation has completed."""
         if hasattr(self, "_dismiss_all_end_screens"):
             self._dismiss_all_end_screens()
+        # Enforce a clean music boundary before on_start() can dispatch an
+        # intro, ambience, or immediate game track. This also protects delayed
+        # intros if a future extension temporarily owns the music handle while
+        # preparing a game.
+        self.stop_music(fade_ms=0)
         self.broadcast_l("game-starting", buffer="system")
         self.on_start()
         self._focus_initial_gameplay_menu_items()
@@ -111,6 +116,14 @@ class LobbyActionsMixin:
             else:
                 self.broadcast_l(error, buffer="game")
 
+    def _validate_start_request(self) -> bool:
+        """Report current start blockers and return whether starting is safe."""
+        errors = self.validate_start()
+        if not errors:
+            return True
+        self._broadcast_start_errors(errors)
+        return False
+
     def _prepare_disconnected_lobby_members_for_start(self) -> bool:
         """Convert offline lobby players to bots before game-specific setup."""
         table = self._table
@@ -132,7 +145,7 @@ class LobbyActionsMixin:
                 player = self.get_player_by_id(user.uuid) if user else None
                 if player:
                     self.remove_spectator(player.id)
-                    self.play_table_leave_sound(player, is_spectator=True)
+                    self.play_table_disconnect_sound(player, is_spectator=True)
                 table.remove_member(
                     member.username,
                     voice_reason="voice-status-connection-lost",
@@ -156,7 +169,7 @@ class LobbyActionsMixin:
                 and not player.is_bot
                 and self._replace_with_bot(player, allow_waiting=True)
             ):
-                self.play_table_leave_sound(
+                self.play_table_disconnect_sound(
                     player,
                     is_bot=False,
                     is_spectator=False,
@@ -440,12 +453,13 @@ class LobbyActionsMixin:
         if player.name != self.host or not self.team_arrangement_active:
             return
 
-        errors = self.validate_start()
-        if errors:
-            self._broadcast_start_errors(errors)
+        if not self._validate_start_request():
             return
 
         roster_changed = self._prepare_disconnected_lobby_members_for_start()
+        if roster_changed and not self._validate_start_request():
+            self._cancel_team_arrangement_for_roster_change()
+            return
         if not self._should_begin_team_arrangement():
             self._start_game_from_lobby()
             return
@@ -550,7 +564,7 @@ class LobbyActionsMixin:
 
     def _bot_input_add_bot(self, player: "Player") -> str | None:
         """Get bot name for add_bot action."""
-        return self._generate_available_bot_name()
+        return self._generate_available_bot_base_name(player=player)
 
     def _should_prompt_add_bot(self, player: "Player") -> bool:
         """Return whether the host wants to type custom bot names."""
@@ -570,79 +584,132 @@ class LobbyActionsMixin:
                 names.append(replaced_name)
         return names
 
-    def _is_registered_username(self, name: str) -> bool:
-        """Return whether a bot name matches an existing account name."""
-        server = getattr(self._table, "_server", None) if self._table else None
-        db = getattr(server, "_db", None)
-        return bool(db and db.get_user(name))
+    def _bot_naming_locale(self, player: "Player | None" = None) -> str:
+        """Resolve the locale that owns a newly created bot's stable name."""
+        if player is not None:
+            player_user = self.get_user(player)
+            if player_user is not None:
+                return Localization.resolve_locale(player_user.locale)
 
-    def _generate_available_bot_name(self, existing_names: list[str] | None = None) -> str:
-        """Generate a bot name that avoids table names and registered accounts."""
-        existing_names = (
-            list(existing_names) if existing_names is not None else self._existing_player_names()
+            table = getattr(self, "_table", None)
+            database = getattr(table, "_db", None) if table is not None else None
+            get_user_by_uuid = getattr(database, "get_user_by_uuid", None)
+            if callable(get_user_by_uuid):
+                record = get_user_by_uuid(player.id)
+                if record is not None:
+                    return Localization.resolve_locale(record.locale)
+
+        table = getattr(self, "_table", None)
+        if table is not None:
+            host_user = table.get_user(table.host)
+            if host_user is not None:
+                return Localization.resolve_locale(host_user.locale)
+
+        for current_player in self.players:
+            current_user = self.get_user(current_player)
+            if current_user is not None and not current_player.is_bot:
+                return Localization.resolve_locale(current_user.locale)
+        return Localization.resolve_locale(DEFAULT_LOCALE)
+
+    def _existing_bot_base_names(
+        self,
+        *,
+        exclude_player_id: str | None = None,
+    ) -> list[str]:
+        """Return bases already assigned to synthetic or replacement bots."""
+        names: list[str] = []
+        for current_player in self.players:
+            if not current_player.is_bot or current_player.id == exclude_player_id:
+                continue
+            base_name = normalize_bot_name(current_player.bot_name_base)
+            if not base_name:
+                # Compatibility for in-memory test fixtures and pre-feature
+                # saves before their explicit migration runs.
+                base_name = normalize_bot_name(current_player.name)
+            if base_name:
+                names.append(base_name)
+        return names
+
+    def _generate_available_bot_base_name(
+        self,
+        *,
+        player: "Player | None" = None,
+        exclude_player_id: str | None = None,
+    ) -> str:
+        """Choose a localized base while preferring table-wide diversity."""
+        return generate_bot_base_name(
+            self._existing_bot_base_names(exclude_player_id=exclude_player_id),
+            self._bot_naming_locale(player),
         )
-        max_attempts = len(get_valid_bot_name_pool()) * 100
-        for _ in range(max_attempts):
-            bot_name = generate_unique_bot_name(existing_names)
-            if not self._is_registered_username(bot_name):
-                return bot_name
-            existing_names.append(bot_name)
-        return self._generate_emergency_bot_name(existing_names)
 
-    def _generate_emergency_bot_name(self, existing_names: list[str]) -> str:
-        """Generate a non-pool bot name if every configured bot name is unavailable."""
-        for _ in range(1000):
-            bot_name = f"Bot {secrets.randbelow(1_000_000):06d}"
-            if validate_custom_bot_name(bot_name, existing_names) is not None:
-                continue
-            if self._is_registered_username(bot_name):
-                existing_names.append(bot_name)
-                continue
-            return bot_name
-        raise RuntimeError("Unable to generate an unregistered bot name")
+    def _allocate_bot_display_name(
+        self,
+        base_name: str,
+        *,
+        player: "Player | None" = None,
+        exclude_player_id: str | None = None,
+    ) -> str:
+        """Allocate a collision-free label under the conditional-marker policy."""
+        existing_names = (
+            self._reserved_table_names(exclude_player_id=exclude_player_id)
+            if hasattr(self, "_reserved_table_names")
+            else self._existing_player_names()
+        )
+        return allocate_bot_display_name(
+            base_name,
+            existing_names,
+            self._bot_naming_locale(player),
+        )
 
     def _resolve_add_bot_name(
         self,
         player: "Player",
         requested_name: str,
-    ) -> str | None:
-        """Resolve and validate the bot name for the add_bot action."""
+    ) -> tuple[str, str] | None:
+        """Resolve a valid base and its unambiguous table display label."""
         if self._should_prompt_add_bot(player):
-            bot_name = normalize_bot_name(requested_name)
-            error_key = validate_custom_bot_name(
-                bot_name,
-                self._existing_player_names(),
-            )
+            base_name = normalize_bot_name(requested_name)
+            error_key = validate_custom_bot_name(base_name)
             if error_key:
                 user = self.get_user(player)
                 if user:
                     user.speak_l(error_key, buffer="game")
                 return None
-            if self._is_registered_username(bot_name):
-                user = self.get_user(player)
-                if user:
-                    user.speak_l("bot-name-registered-account", buffer="game")
-                return None
-            return bot_name
+        else:
+            base_name = self._generate_available_bot_base_name(player=player)
 
-        return self._generate_available_bot_name()
+        return (
+            base_name,
+            self._allocate_bot_display_name(base_name, player=player),
+        )
 
     def _action_add_bot(self, player: "Player", bot_name: str, action_id: str) -> None:
         """Add a bot with the selected name."""
         if self.team_arrangement_active:
             return
 
-        bot_name = self._resolve_add_bot_name(player, bot_name)
-        if bot_name is None:
+        bot_identity = self._resolve_add_bot_name(player, bot_name)
+        if bot_identity is None:
             return
+        bot_base_name, bot_display_name = bot_identity
 
-        bot_user = Bot(bot_name)
-        bot_player = self.create_player(bot_user.uuid, bot_name, is_bot=True)
+        bot_user = Bot(bot_display_name)
+        bot_player = self.create_player(
+            bot_user.uuid,
+            bot_display_name,
+            is_bot=True,
+        )
+        bot_player.bot_name_base = bot_base_name
         self.players.append(bot_player)
         self.attach_user(bot_player.id, bot_user)
+        self.ensure_bot_display_names(self._bot_naming_locale(player))
         # Set up action sets for the bot
         self.setup_player_actions(bot_player)
-        self.broadcast_l("table-joined", buffer="system", player=bot_name)
+        self.broadcast_l(
+            "table-joined",
+            buffer="system",
+            player=bot_player.name,
+        )
         self.play_table_join_sound(bot_player, is_bot=True)
         self.refresh_menus()
         self._notify_table_presence_changed()
@@ -660,6 +727,7 @@ class LobbyActionsMixin:
                 self._users.pop(bot.id, None)
                 self.broadcast_l("table-left", buffer="system", player=bot.name)
                 self.play_table_leave_sound(bot, is_bot=True)
+                self.ensure_bot_display_names()
                 break
         self.refresh_menus()
         self._notify_table_presence_changed()
@@ -680,6 +748,14 @@ class LobbyActionsMixin:
                     user.speak_l("table-full", buffer="game")
                 return
 
+        rate_limit_reason = self._role_change_rate_limit_reason(
+            player,
+            consume=True,
+        )
+        if rate_limit_reason:
+            self._speak_action_disabled_reason(player, rate_limit_reason)
+            return
+
         player.is_spectator = not player.is_spectator
         
         # SYNC FIX: Update the table member record to match
@@ -691,53 +767,52 @@ class LobbyActionsMixin:
         
         if player.is_spectator:
             self.broadcast_l("now-spectating", buffer="system", player=player.name)
-            self.broadcast_sound("join_spectator.ogg")
+            self.play_table_join_sound(player, is_spectator=True)
         else:
             self.broadcast_l("now-playing", buffer="system", player=player.name)
-            self.broadcast_sound("leave_spectator.ogg")
+            self.play_table_leave_sound(player, is_spectator=True)
 
         self.refresh_menus()
         self._notify_table_presence_changed()
 
-    def _perform_leave_game(self, player: "Player") -> None:
-        """Leave the game."""
-        # Spectators can always leave cleanly (no bot replacement)
+    def _perform_leave_game(
+        self,
+        player: "Player",
+        *,
+        allow_bot_takeover: bool = True,
+    ) -> None:
+        """Leave the game, optionally preserving an active seat with a bot."""
         if player.is_spectator:
-            # BUGFIX: Ensure they are removed from the TABLE as well as the GAME
-            # Use the new centralized helper for game state
             self.remove_spectator(player.id)
-            
-            # Explicitly remove from table to prevent ghost in lobby
             if self._table:
                 self._table.remove_member(player.name)
-                
+
             self.play_table_leave_sound(player, is_spectator=True)
             self.refresh_menus()
             return
 
-        if self.status == "playing" and not player.is_bot:
-            # Check if any humans remain (excluding spectators and current player)
-            # We do this check FIRST to handle the "Last Human Leaves" case specially
-            other_humans = any(not p.is_bot and not p.is_spectator and p.id != player.id for p in self.players)
-            
-            if other_humans:
-                # Mid-game AND other humans exist: replace with bot
-                was_bot = player.is_bot
+        spectator_host_online = bool(
+            self._table and self._table.has_online_spectator_host()
+        )
+        if self.status == "playing" and not player.is_bot and allow_bot_takeover:
+            other_humans = any(
+                not candidate.is_bot
+                and not candidate.is_spectator
+                and candidate.id != player.id
+                for candidate in self.players
+            )
+
+            if other_humans or spectator_host_online:
                 if self._replace_with_bot(player):
                     self.play_table_leave_sound(
                         player,
-                        is_bot=was_bot,
+                        is_bot=False,
                         is_spectator=False,
                     )
                 self.refresh_menus()
                 return
 
-            # If no other humans, fall through to full removal logic below
-            # This suppresses "replaced by bot" message and shows "left table" instead
-            pass
-
-        # Lobby or bot leaving: fully remove the player
-        # Use centralized helper to ensure consistent cleanup
+        # Lobby players, bots, and permanent account removals release the seat.
         was_bot = player.is_bot
         was_spectator = player.is_spectator
         self.remove_player(player.id)
@@ -750,8 +825,7 @@ class LobbyActionsMixin:
 
         # Check if any humans remain (excluding spectators)
         has_humans = any(not p.is_bot and not p.is_spectator for p in self.players)
-        if not has_humans:
-            # Destroy the game - no humans left
+        if not has_humans and not spectator_host_online:
             self.destroy()
             return
 
@@ -777,7 +851,7 @@ class LobbyActionsMixin:
             keybind_key = self._get_keybind_for_action(resolved.action.id)
             if keybind_key:
                 label += f" ({keybind_key.upper()})"
-            items.append(MenuItem(text=label, id=resolved.action.id))
+            items.append(resolved.to_menu_item(text=label))
 
         items.append(
             MenuItem(text=Localization.get(user.locale, "go-back"), id="go_back")
@@ -803,9 +877,9 @@ class LobbyActionsMixin:
 
         self._actions_menu_open.add(player.id)
         if announce:
-            user.speak_l("context-menu", buffer="game")
+            user.speak_l("context-menu", buffer="game", history=False)
             if len(items) == 1:
-                user.speak_l("no-actions-available", buffer="game")
+                user.speak_l("no-actions-available", buffer="game", history=False)
 
         user.show_menu(
             "actions_menu",
@@ -824,16 +898,11 @@ class LobbyActionsMixin:
         if return_focus:
             self._pending_action_return_focus[player.id] = return_focus
         self._pending_actions[player.id] = "leave_game_confirm"
-        user.speak_l("confirm-leave-game", buffer="game")
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "leave_game_confirm",
-            items,
-            multiletter=False,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="confirm-leave-game",
+            buffer="game",
         )
 
     def _action_host_management(self, player: "Player", action_id: str) -> None:
@@ -860,6 +929,8 @@ class LobbyActionsMixin:
 
     def destroy(self) -> None:
         """Request destruction of this game/table."""
+        if self._destroyed:
+            return
         self._destroyed = True
         
         # Cleanup game result (if GameResultMixin is present)
@@ -868,6 +939,7 @@ class LobbyActionsMixin:
             
         if self._table:
             self._table.destroy()
+        self.on_discard()
 
     def initialize_lobby(self, host_name: str, host_user: "User") -> None:
         """Initialize the game in lobby mode with a host."""
@@ -879,14 +951,6 @@ class LobbyActionsMixin:
 
     # Player management
 
-    def get_human_count(self) -> int:
-        """Get the number of human players."""
-        return sum(1 for p in self.players if not p.is_bot)
-
-    def get_bot_count(self) -> int:
-        """Get the number of bot players."""
-        return sum(1 for p in self.players if p.is_bot)
-
     def create_player(
         self, player_id: str, name: str, is_bot: bool = False
     ) -> "Player":
@@ -896,8 +960,24 @@ class LobbyActionsMixin:
     def add_player(self, name: str, user: "User") -> "Player":
         """Add a player to the game."""
         is_bot = hasattr(user, "is_bot") and user.is_bot
-        player = self.create_player(user.uuid, name, is_bot=is_bot)
+        if is_bot:
+            base_name = normalize_bot_name(name)
+            error_key = validate_custom_bot_name(base_name)
+            if error_key:
+                raise ValueError(f"Invalid bot base name: {error_key}")
+            display_name = self._allocate_bot_display_name(base_name)
+        else:
+            self.prepare_human_name_for_roster(name)
+            base_name = ""
+            display_name = name
+        player = self.create_player(user.uuid, display_name, is_bot=is_bot)
+        if is_bot:
+            player.bot_name_base = base_name
         self.players.append(player)
+        if is_bot:
+            self.ensure_bot_display_names(self._bot_naming_locale(player))
+            if isinstance(user, Bot):
+                user.set_display_name(player.name)
         self.attach_user(player.id, user)
         # Set up action sets for the new player
         self.setup_player_actions(player)
@@ -908,6 +988,7 @@ class LobbyActionsMixin:
 
     def add_spectator(self, name: str, user: "User") -> "Player":
         """Add a spectator to the game."""
+        self.prepare_human_name_for_roster(name)
         player = self.create_player(user.uuid, name, is_bot=False)
         player.is_spectator = True
         self.players.append(player)

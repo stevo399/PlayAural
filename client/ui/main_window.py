@@ -2,14 +2,19 @@
 
 import wx
 from .menu_list import MenuList
-from .menu_focus import resolve_menu_focus_index
+from .menu_focus import MenuFocusContextStore, resolve_menu_focus_index
+from .text_direction import apply_text_layout_direction
+from .copy_directive import (
+    NO_COPY_DIRECTIVE,
+    execute_copy_directive,
+)
 import accessible_output2.outputs.auto as auto_output
 import sys
 import os
 import json
+import webbrowser
+from dataclasses import dataclass
 from pathlib import Path
-import requests
-import zipfile
 import subprocess
 import threading
 import time
@@ -19,16 +24,96 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from . import slash_commands
 from auth_error_messages import get_login_failure_message, is_credential_error
 from sound_manager import SoundManager
+from spatial_audio import frontal_position_for_pan, proportional_list_pan
+from typing_sounds import (
+    TYPING_SOUND_HANDLE,
+    TYPING_SOUND_VOLUME,
+    resolve_typing_sound_cue,
+)
+from windows_typing import (
+    WindowsTextInputObserver,
+    recover_windows_virtual_key,
+    windows_alt_graph_active,
+)
 from network_manager import NetworkManager
 from buffer_system import BufferSystem
 from config_manager import set_item_in_dict
 from localization import Localization
+from update_download import (
+    DownloadProgress,
+    ReleaseDownloadCancelled,
+    ReleaseDownloadError,
+    download_windows_zip_artifact,
+)
+from update_contract import (
+    APPLICATION_DOWNLOAD_PREFIX,
+    SOUND_VERSION_FILE_NAME,
+    SOUNDS_DOWNLOAD_PREFIX,
+)
+from update_delivery import (
+    ReleaseArtifact,
+    ReleaseKind,
+    ReleaseUpdateError,
+    resolve_release_update_strategy,
+)
+from windows_update import (
+    WindowsUpdaterLaunchRequest,
+    launch_windows_updater,
+)
 from voice_manager import VoiceManager, list_audio_input_devices, resolve_audio_input_device
+from version import VERSION
 
-VERSION = "1.0.4.8"
 WINDOW_SIZE = (980, 720)
 WINDOW_MIN_SIZE = (760, 520)
 MENU_MIN_WIDTH = 280
+CONNECTION_AUDIO_ASSET = "connectloop.ogg"
+CONNECTION_AUDIO_HANDLE = "client:connection"
+CONNECTION_AUDIO_LAYER = "connection"
+BUFFER_CATEGORY_NAVIGATION_ASSET = "buffer_category_navigation.ogg"
+BUFFER_ITEM_NAVIGATION_ASSET = "buffer_item_navigation.ogg"
+BUFFER_NAVIGATION_HANDLE = "client:buffer-navigation"
+DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 0.1
+DOWNLOAD_PROGRESS_UI_TIMEOUT_SECONDS = 5.0
+DOWNLOAD_SPEECH_PERCENT_STEP = 10
+LOGOUT_RESPONSE_TIMEOUT_MS = 5000
+MENU_DESCRIPTION_KEY_CODE = wx.WXK_F1
+
+
+@dataclass(slots=True)
+class ReleaseUpdateState:
+    dialog: wx.ProgressDialog | None = None
+    cancel_event: threading.Event | None = None
+    worker: threading.Thread | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseUpdatePresentation:
+    title_key: str
+    prompt_key: str
+    downloading_key: str
+    completion_key: str
+    error_key: str
+    download_prefix: str
+
+
+RELEASE_UPDATE_PRESENTATIONS = {
+    ReleaseKind.APPLICATION: ReleaseUpdatePresentation(
+        title_key="update-available-title",
+        prompt_key="update-available-message",
+        downloading_key="update-downloading",
+        completion_key="update-complete",
+        error_key="update-error",
+        download_prefix=APPLICATION_DOWNLOAD_PREFIX,
+    ),
+    ReleaseKind.SOUNDS: ReleaseUpdatePresentation(
+        title_key="sounds-update-available-title",
+        prompt_key="sounds-update-available-message",
+        downloading_key="sounds-update-downloading",
+        completion_key="sounds-update-extracting",
+        error_key="sounds-update-error",
+        download_prefix=SOUNDS_DOWNLOAD_PREFIX,
+    ),
+}
 
 
 class MainWindow(wx.Frame):
@@ -60,6 +145,10 @@ class MainWindow(wx.Frame):
 
         # Initialize sound manager
         self.sound_manager = SoundManager()
+        self._release_update_states = {
+            kind: ReleaseUpdateState()
+            for kind in ReleaseKind
+        }
 
         slash_commands.client = self
 
@@ -72,6 +161,10 @@ class MainWindow(wx.Frame):
         self.expecting_reconnect = False  # Track if we're expecting to reconnect (server restart)
         self.is_reconnecting = False # Track if we are in silent reconnect mode
         self.quitting = False # Track if finding to exit
+        self._logout_request_pending = False
+        self._logout_response_timer = None
+        self._close_cleanup_complete = False
+        self._window_destroy_started = False
         self.reconnect_start_time = None
         self.max_silent_reconnect_duration = 30 # seconds
         self.reconnect_attempts = 0  # Track reconnection attempts
@@ -85,6 +178,7 @@ class MainWindow(wx.Frame):
         self.voice_context = {"scope": "table", "context_id": ""}
         self.voice_state = "disconnected"
         self.voice_mic_enabled = False
+        self.voice_host_muted = False
         self.voice_mic_toggle_pending = None
         self.voice_presence_registered = False
         self._pending_voice_volume: float | None = None
@@ -93,18 +187,19 @@ class MainWindow(wx.Frame):
             on_state=lambda state: wx.CallAfter(self.on_voice_state_change, state),
             on_mic_state=lambda enabled: wx.CallAfter(self.on_voice_mic_state_change, enabled),
             on_disconnect=lambda reason: wx.CallAfter(self.on_voice_transport_disconnect, reason),
+            on_join_failed=lambda: wx.CallAfter(self.on_voice_join_failed),
         )
         self.available_audio_input_devices = []
 
         # Store user's options
-        # Client-side options (from config file, per-server)
+        # Client-side options from the local global configuration.
         self.client_options = {}
         # Server-side options (received from server on login)
         self.server_options = {}
 
-        # Load client-side options for this server
+        # Load client-side options.
         if self.config_manager and self.server_id:
-            self.client_options = self.config_manager.get_client_options(self.server_id)
+            self.client_options = self.config_manager.get_client_options()
             # Apply initial volumes from client options
             self._apply_client_audio_options()
 
@@ -113,6 +208,8 @@ class MainWindow(wx.Frame):
         self.edit_mode_callback = None  # Callback for when edit mode submits
         self.current_menu_id = None  # Track which menu is currently displayed
         self.current_menu_item_ids = []  # Track item IDs for current menu (parallel to menu items)
+        self.current_menu_item_read_only = []  # Focusable informational rows cannot activate
+        self.current_menu_item_copy_directives = []  # Server-driven local copies
         self.current_edit_multiline = False  # Track if current editbox is multiline
         self.current_edit_read_only = False  # Track if current editbox is read-only
         self.current_edit_input_id = None  # Track server input ID for Escape cancellation
@@ -122,18 +219,14 @@ class MainWindow(wx.Frame):
 
         # Initialize buffer system
         self.buffer_system = BufferSystem()
-        self.buffer_system.create_buffer("all")
-        self.buffer_system.create_buffer("chat")
-        self.buffer_system.create_buffer("game")
-        self.buffer_system.create_buffer("system")
-        self.buffer_system.create_buffer("misc")
+        self.buffer_system.create_default_buffers()
 
         # Load muted buffers from preferences
         preferences = self._load_preferences()
-        if "muted_buffers" in preferences:
-            for buffer_name in preferences["muted_buffers"]:
-                if not self.buffer_system.is_muted(buffer_name):
-                    self.buffer_system.toggle_mute(buffer_name)
+        stored_muted_buffers = preferences.get("muted_buffers", [])
+        self.buffer_system.set_muted_buffers(stored_muted_buffers)
+        if stored_muted_buffers != self.buffer_system.get_muted_buffers_in_order():
+            self._save_muted_buffers()
 
         # Initialize UI components
         self._create_ui()
@@ -165,6 +258,7 @@ class MainWindow(wx.Frame):
             self.sound_manager.set_music_volume(music_volume)
             self.sound_manager.set_sound_volume(sound_volume)
             self.sound_manager.set_ambience_volume(ambience_volume)
+            self.sound_manager.set_spatial_mode(audio.get("spatial_audio"))
             if self.voice_manager:
                 self.voice_manager.set_voice_volume(voice_volume)
             self._pending_voice_volume = voice_volume
@@ -305,6 +399,9 @@ class MainWindow(wx.Frame):
         self.chat_label = wx.StaticText(panel, label=Localization.get("main-chat-label"))
         self.chat_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
         self.chat_input.Bind(wx.EVT_TEXT_ENTER, self.on_chat_enter)
+        self._install_native_typing_observers(
+            (self.edit_input, self.edit_input_multiline, self.chat_input)
+        )
 
         self.voice_label = wx.StaticText(panel, label=Localization.get("main-voice-label"))
         self.voice_join_button = wx.Button(
@@ -324,6 +421,7 @@ class MainWindow(wx.Frame):
 
         # No word wrap for better screen reader accessibility.
         self.history_label = wx.StaticText(panel, label=Localization.get("main-history-label"))
+        self.history_buffer_label = wx.StaticText(panel)
         self.history_text = wx.TextCtrl(
             panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP
         )
@@ -350,7 +448,10 @@ class MainWindow(wx.Frame):
         right_sizer.Add(self.chat_input, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
         right_sizer.Add(self.voice_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 4)
         right_sizer.Add(voice_controls, 0, wx.ALL, 4)
-        right_sizer.Add(self.history_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 4)
+        history_header = wx.BoxSizer(wx.HORIZONTAL)
+        history_header.Add(self.history_label, 0, wx.RIGHT, 8)
+        history_header.Add(self.history_buffer_label, 0)
+        right_sizer.Add(history_header, 0, wx.LEFT | wx.RIGHT | wx.TOP, 4)
         right_sizer.Add(
             self.history_text,
             1,
@@ -369,12 +470,14 @@ class MainWindow(wx.Frame):
 
         self._apply_accessibility_labels()
         self._sync_chat_area_tab_order()
+        apply_text_layout_direction(self, Localization.current_locale())
         self._layout_main_panel()
 
     def _apply_accessibility_labels(self):
         """Apply explicit accessibility names to primary controls."""
         self.chat_input.SetName(Localization.get("main-chat-label"))
         self.history_text.SetName(Localization.get("main-history-label"))
+        self._refresh_history_buffer_label()
         self.voice_join_button.SetName(self.voice_join_button.GetLabel())
         self.voice_leave_button.SetName(self.voice_leave_button.GetLabel())
         self.voice_mic_checkbox.SetName(Localization.get("voice-chat-mic"))
@@ -391,6 +494,7 @@ class MainWindow(wx.Frame):
         self.history_label.SetLabel(Localization.get("main-history-label"))
         self.update_voice_ui()
         self._apply_accessibility_labels()
+        apply_text_layout_direction(self, Localization.current_locale())
         self._layout_main_panel()
 
         focusable_controls = (
@@ -585,12 +689,119 @@ class MainWindow(wx.Frame):
         pass
 
     def on_close(self, event):
-        """Clean up background voice resources before the frame closes."""
+        """Confirm an ordinary close and request an authoritative logout."""
+        can_veto = bool(event.CanVeto())
+        if self._logout_request_pending and can_veto:
+            event.Veto()
+            return
+
+        if not self.quitting and can_veto:
+            event.Veto()
+            focused = wx.Window.FindFocus()
+            if not self._show_logout_confirmation():
+                self._restore_focus_after_close_cancel(focused)
+                return
+
+            if self.connected and self.network.send_packet({"type": "logout"}):
+                self._logout_request_pending = True
+                self.is_reconnecting = False
+                self.expecting_reconnect = False
+                self.speaker.speak(
+                    Localization.get("logout-in-progress"),
+                    interrupt=True,
+                )
+                self._logout_response_timer = wx.CallLater(
+                    LOGOUT_RESPONSE_TIMEOUT_MS,
+                    self._finish_local_exit,
+                )
+                return
+
+            # The user already confirmed. If no authenticated transport can
+            # carry the request, close locally instead of trapping the window.
+            self._finish_local_exit()
+            return
+
+        self._cleanup_close_resources()
+        event.Skip()
+
+    def _show_logout_confirmation(self):
+        """Show the localized, safe-default native logout confirmation."""
+        dialog = wx.MessageDialog(
+            self,
+            Localization.get("logout-confirm-message"),
+            Localization.get("logout-confirm-title"),
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+        )
+        try:
+            dialog.SetYesNoLabels(
+                Localization.get("logout-confirm-yes"),
+                Localization.get("logout-confirm-no"),
+            )
+            return dialog.ShowModal() == wx.ID_YES
+        finally:
+            dialog.Destroy()
+
+    @staticmethod
+    def _restore_focus_after_close_cancel(focused):
+        """Restore the control that owned focus before the native dialog."""
+        if focused is None:
+            return
+        try:
+            if focused.IsShown() and focused.IsEnabled():
+                wx.CallAfter(focused.SetFocus)
+        except RuntimeError:
+            pass
+
+    def _cancel_logout_response_timer(self):
+        timer = self._logout_response_timer
+        self._logout_response_timer = None
+        if timer is None:
+            return
+        try:
+            timer.Stop()
+        except RuntimeError:
+            pass
+
+    def _cleanup_close_resources(self):
+        """Release client-owned resources exactly once during final shutdown."""
+        if self._close_cleanup_complete:
+            return
+        self._close_cleanup_complete = True
+        self._cancel_logout_response_timer()
+        for observer in self._typing_input_observers:
+            try:
+                observer.close()
+            except Exception:
+                pass
+        self._typing_input_observers.clear()
+        self._native_typing_control_handles.clear()
+        try:
+            self.network.disconnect()
+        except Exception:
+            pass
         try:
             self.voice_manager.shutdown()
         except Exception:
             pass
-        event.Skip()
+        try:
+            self.sound_manager.stop_all(fade_ms=0)
+        except Exception:
+            pass
+
+    def _finish_local_exit(self):
+        """Finish a confirmed or forced exit without reopening confirmation."""
+        if self._window_destroy_started:
+            return
+        self._window_destroy_started = True
+        self.quitting = True
+        self._logout_request_pending = False
+        self._cleanup_close_resources()
+        try:
+            self.Destroy()
+        finally:
+            app = wx.GetApp()
+            if app is not None:
+                app.ExitMainLoop()
 
     def on_focus_menu(self, event):
         """Handle Alt+M shortcut to focus menu list."""
@@ -663,7 +874,9 @@ class MainWindow(wx.Frame):
         self.voice_leave_button.Show(connected)
         self.voice_mic_checkbox.SetLabel(Localization.get("voice-chat-mic"))
         self.voice_mic_checkbox.SetValue(self.voice_mic_enabled)
-        self.voice_mic_checkbox.Enable(connected and not mic_busy)
+        self.voice_mic_checkbox.Enable(
+            connected and not mic_busy and not self.voice_host_muted
+        )
         self.voice_mic_checkbox.Show(connected)
         self._apply_accessibility_labels()
         self._layout_main_panel()
@@ -728,6 +941,10 @@ class MainWindow(wx.Frame):
             self.on_voice_status("voice-chat-not-connected", True)
             self.voice_mic_checkbox.SetValue(self.voice_mic_enabled)
             return
+        if target_state and self.voice_host_muted:
+            self.voice_mic_checkbox.SetValue(False)
+            self.on_voice_status("voice-chat-host-muted", True)
+            return
         if self.voice_mic_toggle_pending is not None:
             self.voice_mic_checkbox.SetValue(self.voice_mic_enabled)
             return
@@ -745,17 +962,54 @@ class MainWindow(wx.Frame):
 
     def on_voice_join_info(self, packet):
         """Handle server-issued Voice Chat connection details."""
-        if self.voice_state != "connecting":
+        server_requested = packet.get("server_requested") is True
+        packet_scope = packet.get("scope", "table")
+        packet_context_id = packet.get("context_id", "")
+        if server_requested:
+            if (
+                packet_scope != "table"
+                or not packet_context_id
+                or packet_context_id != self.current_table_context_id
+            ):
+                self.network.send_packet(
+                    {
+                        "type": "voice_leave",
+                        "scope": packet_scope,
+                        "context_id": packet_context_id,
+                    }
+                )
+                return
+            if not self.voice_manager.supported:
+                self.network.send_packet(
+                    {
+                        "type": "voice_leave",
+                        "scope": packet_scope,
+                        "context_id": packet_context_id,
+                    }
+                )
+                self.on_voice_status("voice-chat-sdk-missing", True)
+                return
+            self.voice_presence_registered = False
+            self.voice_state = "connecting"
+            self.voice_mic_enabled = False
+            self.voice_mic_toggle_pending = None
+            self.voice_requested_context_id = packet_context_id
+            self.update_voice_ui()
+            self.on_voice_status("voice-chat-joining", True)
+        elif self.voice_state != "connecting":
             return
         if (
             self.voice_requested_context_id
-            and packet.get("context_id", "") != self.voice_requested_context_id
+            and packet_context_id != self.voice_requested_context_id
         ):
             return
         self.voice_context = {
-            "scope": packet.get("scope", "table"),
-            "context_id": packet.get("context_id", ""),
+            "scope": packet_scope,
+            "context_id": packet_context_id,
         }
+        settings = packet.get("settings")
+        if isinstance(settings, dict):
+            self._apply_voice_settings(settings)
         self.voice_manager.join(packet)
         # Apply any pending voice volume that arrived before voice connected
         if self._pending_voice_volume is not None:
@@ -809,14 +1063,15 @@ class MainWindow(wx.Frame):
         """Track the current table context for exact voice join requests."""
         previous_context_id = self.current_table_context_id
         self.current_table_context_id = packet.get("table_id", "") or ""
+        if previous_context_id != self.current_table_context_id:
+            self.voice_host_muted = False
+            self.voice_manager.clear_voice_settings()
         if (
             previous_context_id
             and self.current_table_context_id
             and self.current_table_context_id != previous_context_id
         ):
-            self.sound_manager.remove_all_playlists()
-            self.sound_manager.stop_music(fade=False)
-            self.sound_manager.stop_ambience(force=True)
+            self.sound_manager.stop_all(fade_ms=800)
         if not self.current_table_context_id:
             if self.voice_state in {"connected", "connecting"}:
                 self.cleanup_voice_chat(send_leave=False, announce=False)
@@ -835,6 +1090,24 @@ class MainWindow(wx.Frame):
                 "context_id": self.voice_context.get("context_id", ""),
             }
         )
+
+    def on_voice_join_failed(self):
+        """Revoke a server grant when the media transport cannot connect."""
+        context_id = (
+            self.voice_context.get("context_id", "")
+            or self.voice_requested_context_id
+        )
+        scope = self.voice_context.get("scope", "table")
+        if self.connected and context_id:
+            self.network.send_packet(
+                {
+                    "type": "voice_leave",
+                    "scope": scope,
+                    "context_id": context_id,
+                }
+            )
+        self.voice_presence_registered = False
+        self.voice_context = {"scope": "table", "context_id": ""}
 
     def on_voice_status(self, message_key, speak_aloud=True):
         """Display and optionally speak a localized Voice Chat status message."""
@@ -928,7 +1201,11 @@ class MainWindow(wx.Frame):
     def modify_option_value(self, key_path: str, value, *, create_mode: bool = True) -> bool:
         if not self.config_manager or not self.server_id:
             return False
-        self.config_manager.set_client_option(key_path, value, self.server_id, create_mode= create_mode)
+        self.config_manager.set_client_option(
+            key_path,
+            value,
+            create_mode=create_mode,
+        )
         # Update local cache
         set_item_in_dict(self.client_options, key_path, value, create_mode= create_mode)
         
@@ -983,9 +1260,8 @@ class MainWindow(wx.Frame):
         self.network.send_packet({"type": "ping"})
 
     def on_list_online(self, event):
-        """Handle F2 to request list of online users."""
+        """Read online users without leaving the focused control."""
         if self.connected:
-            self._prepare_for_menu_shortcut_navigation()
             self.network.send_packet({"type": "list_online"})
 
     def on_list_online_with_games(self, event):
@@ -1000,7 +1276,13 @@ class MainWindow(wx.Frame):
     _FRIENDS_MENU_IDS = frozenset({
         "friends_hub_menu", "friends_list_menu", "friend_actions_menu",
         "friend_requests_menu", "friend_request_actions_menu",
-        "send_friend_request_input",
+        "sent_friend_requests_menu", "sent_friend_request_actions_menu",
+        "friend_request_cancel_confirm_menu", "friend_remove_confirm_menu",
+        "blocked_users_menu", "blocked_user_actions_menu",
+        "user_block_confirm_menu", "user_report_reason_menu",
+        "user_report_confirm_menu", "public_profile_menu",
+        "send_friend_request_input", "block_user_input", "report_user_input",
+        "send_pm_input",
     })
     # Administration-family menus. Permission remains enforced by the server.
     _ADMIN_MENU_IDS = frozenset({
@@ -1020,9 +1302,11 @@ class MainWindow(wx.Frame):
     _OPTIONS_MENU_IDS = frozenset({
         "options_menu", "options_audio_submenu", "volume_selection_menu",
         "options_accessibility_submenu",
-        "options_notifications_submenu", "options_game_submenu",
+        "options_notifications_submenu", "global_chat_channel_menu",
+        "game_options_menu", "pref_category_menu", "pref_detail_menu",
+        "pref_choices_menu",
         "language_menu", "speech_settings_menu", "voice_selection_menu",
-        "audio_input_device_menu", "dice_keeping_style_menu",
+        "speech_rate_selection_menu", "audio_input_device_menu",
         "mobile_speech_settings_menu", "mobile_tts_engine_menu",
         "mobile_voice_selection_menu",
         "speech_rate_input", "mobile_tts_rate_input",
@@ -1108,48 +1392,85 @@ class MainWindow(wx.Frame):
 
     # Buffer navigation event handlers
 
+    def _play_buffer_navigation_sound(self, asset, index, count):
+        """Play a directional cue for a selected position in an ordered list."""
+        if count <= 0:
+            return
+        pan = proportional_list_pan(index, count)
+        self.sound_manager.play(
+            asset,
+            pan=pan,
+            position=frontal_position_for_pan(pan),
+            handle=BUFFER_NAVIGATION_HANDLE,
+            priority=100,
+        )
+
+    def _play_buffer_category_navigation_sound(self):
+        index, count = self.buffer_system.get_current_buffer_location()
+        self._play_buffer_navigation_sound(
+            BUFFER_CATEGORY_NAVIGATION_ASSET,
+            index,
+            count,
+        )
+
+    def _play_buffer_item_navigation_sound(self):
+        index, count = self.buffer_system.get_current_item_location()
+        self._play_buffer_navigation_sound(
+            BUFFER_ITEM_NAVIGATION_ASSET,
+            index,
+            count,
+        )
+
     def on_prev_buffer(self, event):
         """Handle [ key to switch to previous buffer."""
         self.buffer_system.previous_buffer()
         self._refresh_history_text_from_current_buffer()
+        self._play_buffer_category_navigation_sound()
         self._announce_buffer_info()
 
     def on_next_buffer(self, event):
         """Handle ] key to switch to next buffer."""
         self.buffer_system.next_buffer()
         self._refresh_history_text_from_current_buffer()
+        self._play_buffer_category_navigation_sound()
         self._announce_buffer_info()
 
     def on_first_buffer(self, event):
         """Handle Shift+[ to jump to first buffer."""
         self.buffer_system.first_buffer()
         self._refresh_history_text_from_current_buffer()
+        self._play_buffer_category_navigation_sound()
         self._announce_buffer_info()
 
     def on_last_buffer(self, event):
         """Handle Shift+] to jump to last buffer."""
         self.buffer_system.last_buffer()
         self._refresh_history_text_from_current_buffer()
+        self._play_buffer_category_navigation_sound()
         self._announce_buffer_info()
 
     def on_older_message(self, event):
         """Handle , key to move to older message in current buffer."""
         self.buffer_system.move_in_buffer("older")
+        self._play_buffer_item_navigation_sound()
         self._announce_current_message()
 
     def on_newer_message(self, event):
         """Handle . key to move to newer message in current buffer."""
         self.buffer_system.move_in_buffer("newer")
+        self._play_buffer_item_navigation_sound()
         self._announce_current_message()
 
     def on_oldest_message(self, event):
         """Handle Shift+, to jump to oldest message in buffer."""
         self.buffer_system.move_in_buffer("oldest")
+        self._play_buffer_item_navigation_sound()
         self._announce_current_message()
 
     def on_newest_message(self, event):
         """Handle Shift+. to jump to newest message in buffer."""
         self.buffer_system.move_in_buffer("newest")
+        self._play_buffer_item_navigation_sound()
         self._announce_current_message()
 
     def _get_localized_buffer_name(self, buffer_name):
@@ -1160,10 +1481,43 @@ class MainWindow(wx.Frame):
             return localized_name
         return normalized_name
 
+    def _get_localized_buffer_display_name(self, buffer_name):
+        """Get the title-style buffer name used by visible controls."""
+        normalized_name = self.buffer_system.normalize_buffer_name(buffer_name)
+        localized_name = Localization.get(f"buffer-{normalized_name}")
+        if localized_name != f"buffer-{normalized_name}":
+            return localized_name
+        return self._get_localized_buffer_name(normalized_name)
+
+    def _refresh_history_buffer_label(self):
+        """Show the selected buffer and its effective mute state."""
+        if not hasattr(self, "history_buffer_label"):
+            return
+        buffer_name = self.buffer_system.get_current_buffer_name()
+        display_name = self._get_localized_buffer_display_name(buffer_name)
+        if self.buffer_system.is_effectively_muted(buffer_name):
+            display_name = Localization.get(
+                "history-buffer-muted-name", name=display_name
+            )
+        label = Localization.get("history-buffer-current", name=display_name)
+        self.history_buffer_label.SetLabel(label)
+        self.history_buffer_label.SetName(label)
+        self.main_panel.Layout()
+
     def on_buffer_mute_toggle(self, event):
         """Handle F4 to toggle mute for current buffer."""
         buffer_name = self.buffer_system.get_current_buffer_name()
-        self.buffer_system.toggle_mute(buffer_name)
+        if not buffer_name:
+            return
+        if not self.buffer_system.toggle_mute(buffer_name):
+            localized_name = self._get_localized_buffer_name(buffer_name)
+            self.speaker.speak(
+                Localization.get(
+                    "history-buffer-muted-by-all", name=localized_name
+                ),
+                interrupt=True,
+            )
+            return
         is_muted = self.buffer_system.is_muted(buffer_name)
 
         # Save muted buffers to config
@@ -1178,7 +1532,7 @@ class MainWindow(wx.Frame):
     def _announce_buffer_info(self):
         """Announce current buffer information (matches Legends format)."""
         name, count, position = self.buffer_system.get_buffer_info()
-        is_muted = self.buffer_system.is_muted(name)
+        is_muted = self.buffer_system.is_effectively_muted(name)
         mute_status = Localization.get("main-status-muted-suffix") if is_muted else ""
         
         localized_name = self._get_localized_buffer_name(name)
@@ -1188,6 +1542,16 @@ class MainWindow(wx.Frame):
 
     def _announce_current_message(self):
         """Announce the current message in the buffer (matches Legends format)."""
+        buffer_name = self.buffer_system.get_current_buffer_name()
+        if self.buffer_system.is_effectively_muted(buffer_name):
+            self.speaker.speak(
+                Localization.get(
+                    "history-buffer-muted-empty",
+                    name=self._get_localized_buffer_name(buffer_name),
+                ),
+                interrupt=True,
+            )
+            return
         item = self.buffer_system.get_current_item()
         if item:
             # Just speak the message text, no position info
@@ -1195,32 +1559,76 @@ class MainWindow(wx.Frame):
         else:
             self.speaker.speak(Localization.get("main-buffer-empty"), interrupt=True)
 
-    def _refresh_history_text_from_current_buffer(self):
+    def _refresh_history_text_from_current_buffer(
+        self, *, caret_distance_from_end=None
+    ):
         """Refresh the history text control from the selected buffer."""
         buffer_name = self.buffer_system.get_current_buffer_name()
-        if not buffer_name or buffer_name not in self.buffer_system.buffers:
-            self.history_text.ChangeValue("")
-            return
-        if self.buffer_system.is_effectively_muted(buffer_name):
-            self.history_text.ChangeValue("")
-            return
-        items = self.buffer_system.buffers.get(buffer_name, [])
+        self._refresh_history_buffer_label()
+        items = []
+        if (
+            buffer_name in self.buffer_system.buffers
+            and not self.buffer_system.is_effectively_muted(buffer_name)
+        ):
+            items = self.buffer_system.buffers[buffer_name]
         text = "\n".join(item["text"] for item in items)
         if text:
             text += "\n"
         self.history_text.ChangeValue(text)
-        self.history_text.SetInsertionPointEnd()
+        if caret_distance_from_end is None:
+            self.history_text.SetInsertionPointEnd()
+        else:
+            self.history_text.SetInsertionPoint(
+                max(0, self.history_text.GetLastPosition() - caret_distance_from_end)
+            )
+
+        self._scroll_history_to_latest()
+
+    def _scroll_history_to_latest(self):
+        """Keep the newest History line visible without changing focus."""
+        self.history_text.ShowPosition(self.history_text.GetLastPosition())
 
     def _is_message_muted_for_history(self, buffer_name):
         return self.buffer_system.is_effectively_muted(buffer_name)
+
+    def _request_focused_menu_description(self):
+        """Request help for the focused row without dispatching a game key."""
+        if not self.connected or not self.current_menu_id:
+            return
+        selection = self.menu_list.GetSelection()
+        if selection == wx.NOT_FOUND or not (
+            0 <= selection < len(self.current_menu_item_ids)
+        ):
+            return
+        menu_item_id = self.current_menu_item_ids[selection]
+        if not isinstance(menu_item_id, str) or not menu_item_id:
+            return
+        self.network.send_packet(
+            {
+                "type": "menu_description",
+                "menu_id": self.current_menu_id,
+                "menu_item_id": menu_item_id,
+            }
+        )
 
     def on_char_hook(self, event):
         """Handle character input for game keypresses."""
         focused = wx.Window.FindFocus()
 
-        # SKIP IMMEDIATELY for text controls to avoid breaking IME (Vietnamese Telex)
-        # We handle Escape/Enter for these in their specific handlers or TextEnter events
+        # Native Windows observers cover IME-consumed keys. This hook remains
+        # the cross-platform/failure fallback and always lets wx and the IME
+        # process the original event normally.
         if isinstance(focused, wx.TextCtrl) or self.current_mode == "edit":
+            native_handle = (
+                int(focused.GetHandle())
+                if isinstance(focused, wx.TextCtrl)
+                else 0
+            )
+            if (
+                isinstance(focused, wx.TextCtrl)
+                and native_handle not in self._native_typing_control_handles
+            ):
+                self._play_typing_sound_for_event(event, focused)
             event.Skip()
             return
 
@@ -1266,7 +1674,15 @@ class MainWindow(wx.Frame):
                 event.Skip()
                 return
         # Handle function keys
-        elif key_code == wx.WXK_F1:
+        elif key_code == MENU_DESCRIPTION_KEY_CODE:
+            if (
+                not event.ControlDown()
+                and not event.ShiftDown()
+                and not event.AltDown()
+                and not event.MetaDown()
+            ):
+                self._request_focused_menu_description()
+                return
             key_name = "f1"
         elif key_code == wx.WXK_F2:
             # F2 is handled by accelerator table for online list
@@ -1292,6 +1708,14 @@ class MainWindow(wx.Frame):
                 if self.current_mode == "list" and self.connected:
                     item_count = self.menu_list.GetCount()
                     if item_count > 0:
+                        last_index = item_count - 1  # 0-based for array access
+                        if (
+                            0 <= last_index < len(self.current_menu_item_read_only)
+                            and self.current_menu_item_read_only[last_index]
+                        ):
+                            return
+                        if self._activate_menu_copy_at(last_index):
+                            return
                         # Play menuenter sound like a normal activation
                         if self.sound_manager:
                             self.sound_manager.play_menuenter()
@@ -1302,7 +1726,6 @@ class MainWindow(wx.Frame):
                             "selection": item_count,
                         }
                         # Include selection_id for the last item if available
-                        last_index = item_count - 1  # 0-based for array access
                         if 0 <= last_index < len(self.current_menu_item_ids):
                             item_id = self.current_menu_item_ids[last_index]
                             if item_id is not None:
@@ -1324,6 +1747,15 @@ class MainWindow(wx.Frame):
             # Only send Enter as keybind if modifiers are held
             # Plain Enter should activate the menu (handled by MenuList)
             if event.ControlDown() or event.ShiftDown() or event.AltDown():
+                if (
+                    event.ShiftDown()
+                    and not event.ControlDown()
+                    and not event.AltDown()
+                    and self._activate_menu_copy_at(
+                        self.menu_list.GetSelection()
+                    )
+                ):
+                    return
                 key_name = "enter"
         # Handle letter keys (case insensitive)
         elif 65 <= key_code <= 90:  # A-Z
@@ -1385,7 +1817,14 @@ class MainWindow(wx.Frame):
                 menu_index = menu_selection + 1  # Convert to 1-based index for server
                 # Get item ID if available
                 if 0 <= menu_selection < len(self.current_menu_item_ids):
-                    menu_item_id = self.current_menu_item_ids[menu_selection]
+                    menu_item_id = (
+                        None
+                        if (
+                            menu_selection < len(self.current_menu_item_read_only)
+                            and self.current_menu_item_read_only[menu_selection]
+                        )
+                        else self.current_menu_item_ids[menu_selection]
+                    )
                 else:
                     menu_item_id = None
 
@@ -1407,11 +1846,107 @@ class MainWindow(wx.Frame):
         # Let other keys be processed normally (including Enter on menu)
         event.Skip()
 
+    @staticmethod
+    def _typing_key_from_event(event):
+        """Return a semantic key without observing or altering composed text."""
+        key_code = event.GetKeyCode()
+        if key_code in (wx.WXK_BACK, wx.WXK_DELETE, wx.WXK_NUMPAD_DELETE):
+            return "Backspace" if key_code == wx.WXK_BACK else "Delete"
+        if key_code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            return "NumpadEnter" if key_code == wx.WXK_NUMPAD_ENTER else "Enter"
+        if wx.WXK_NUMPAD0 <= key_code <= wx.WXK_NUMPAD9:
+            return str(key_code - wx.WXK_NUMPAD0)
+        if ord("0") <= key_code <= ord("9"):
+            return chr(key_code)
+
+        unicode_key = event.GetUnicodeKey()
+        if unicode_key and unicode_key != wx.WXK_NONE:
+            try:
+                character = chr(unicode_key)
+            except (TypeError, ValueError, OverflowError):
+                character = ""
+            if character.isprintable():
+                return character
+        if 32 <= key_code <= 126:
+            return chr(key_code)
+
+        recovered_key = recover_windows_virtual_key(event.GetRawKeyFlags())
+        if 32 <= recovered_key <= 126:
+            return chr(recovered_key)
+        return ""
+
+    def _play_typing_sound_for_event(self, event, text_control):
+        """Play one non-overlapping cue for a writable text-control key press."""
+        cue = resolve_typing_sound_cue(
+            self._typing_key_from_event(event),
+            modified=(
+                event.MetaDown()
+                or (
+                    (event.ControlDown() or event.AltDown())
+                    and not windows_alt_graph_active()
+                )
+            ),
+            auto_repeat=event.IsAutoRepeat(),
+        )
+        if cue:
+            self._play_typing_cue(cue, text_control)
+
+    def _play_typing_cue(self, cue, text_control):
+        """Play a resolved cue if its originating control remains writable."""
+        try:
+            is_editable = text_control.IsEditable()
+        except RuntimeError:
+            return
+        if (
+            not is_editable
+            or not self.client_options.get("interface", {}).get(
+                "play_typing_sounds", True
+            )
+        ):
+            return
+        playback_options = {
+            "volume": TYPING_SOUND_VOLUME,
+            "handle": TYPING_SOUND_HANDLE,
+        }
+        if cue.family:
+            self.sound_manager.play_family(cue.family, **playback_options)
+        else:
+            self.sound_manager.play(cue.asset, **playback_options)
+
+    def _install_native_typing_observers(self, text_controls):
+        """Observe Windows IME key messages that wx does not surface."""
+        self._typing_input_observers = []
+        self._native_typing_control_handles = set()
+        for text_control in text_controls:
+            observer = WindowsTextInputObserver(
+                int(text_control.GetHandle()),
+                lambda cue, control=text_control: wx.CallAfter(
+                    self._play_typing_cue,
+                    cue,
+                    control,
+                ),
+            )
+            if observer.installed:
+                self._typing_input_observers.append(observer)
+                self._native_typing_control_handles.add(observer.window_handle)
+
     def on_menu_activate(self, event):
         """Handle menu item activation (Enter/Space/Double-click)."""
         selection = self.menu_list.GetSelection()
         if selection == wx.NOT_FOUND:
             return
+        if (
+            0 <= selection < len(self.current_menu_item_read_only)
+            and self.current_menu_item_read_only[selection]
+        ):
+            return
+
+        if self._activate_menu_copy_at(selection):
+            event.Skip()
+            return
+
+        if self.sound_manager:
+            self.sound_manager.play_menuenter()
 
         # Send menu event to server with selection index and ID
         if self.connected:
@@ -1430,6 +1965,31 @@ class MainWindow(wx.Frame):
             self.network.send_packet(packet)
 
         event.Skip()
+
+    def _activate_menu_copy_at(self, selection):
+        """Run a selected local copy action through every activation path."""
+        if not isinstance(selection, int) or isinstance(selection, bool):
+            return False
+        read_only = getattr(self, "current_menu_item_read_only", [])
+        if 0 <= selection < len(read_only) and read_only[selection]:
+            return False
+        directives = getattr(self, "current_menu_item_copy_directives", [])
+        if not 0 <= selection < len(directives):
+            return False
+        directive = directives[selection]
+        if directive is NO_COPY_DIRECTIVE:
+            return False
+        if self.sound_manager:
+            self.sound_manager.play_menuenter()
+        self.perform_copy_directive(directive)
+        return True
+
+    def perform_copy_directive(self, directive):
+        """Execute a copy directive from any desktop view."""
+        result = execute_copy_directive(directive)
+        if result.accepted and result.feedback:
+            self.add_history(result.feedback, "system", speak_aloud=True)
+        return result
 
     def set_multiletter_navigation(self, enabled):
         """Set multiletter navigation state (called by server)."""
@@ -1470,7 +2030,13 @@ class MainWindow(wx.Frame):
     # Legacy language methods removed
     # get_language_name, get_language_code, send_table_chat, send_global_chat removed/replaced
 
-    def add_history(self, text, buffer_name="misc", speak_aloud=True):
+    def add_history(
+        self,
+        text,
+        buffer_name="misc",
+        speak_aloud=True,
+        store_in_history=True,
+    ):
         """
         Add text to the history window and optionally speak it.
 
@@ -1478,31 +2044,45 @@ class MainWindow(wx.Frame):
             text: The message to add
             buffer_name: Which buffer to add to (default: "misc")
             speak_aloud: Whether to speak the text aloud (default: True)
+            store_in_history: Whether to retain and display the text in history.
         """
-        # Add to buffer system (automatically adds to "all" as well)
-        self.buffer_system.add_item(buffer_name, text)
+        if store_in_history:
+            current_buffer_name = self.buffer_system.get_current_buffer_name()
+            current_buffer_was_full = (
+                len(self.buffer_system.buffers.get(current_buffer_name, []))
+                >= self.buffer_system.max_items_per_buffer
+            )
 
-        current_buffer_name = self.buffer_system.get_current_buffer_name()
-        should_show_in_history = (
-            not self._is_message_muted_for_history(buffer_name)
-            and not self.buffer_system.is_muted(current_buffer_name)
-            and self.buffer_system.should_show_message(current_buffer_name, buffer_name)
-        )
+            # Add to buffer system (automatically adds to "all" as well)
+            self.buffer_system.add_item(buffer_name, text)
 
-        if should_show_in_history:
-            current = self.history_text.GetValue()
-            history_text = text
-            if current and not current.endswith("\n"):
-                history_text = "\n" + text
+            should_show_in_history = (
+                not self._is_message_muted_for_history(buffer_name)
+                and not self.buffer_system.is_effectively_muted(current_buffer_name)
+                and self.buffer_system.should_show_message(current_buffer_name, buffer_name)
+            )
 
-            # Save current insertion point to prevent auto-scrolling
-            old_insertion_point = self.history_text.GetInsertionPoint()
+            if should_show_in_history:
+                if current_buffer_was_full:
+                    caret_distance_from_end = (
+                        self.history_text.GetLastPosition()
+                        - self.history_text.GetInsertionPoint()
+                    )
+                    self._refresh_history_text_from_current_buffer(
+                        caret_distance_from_end=caret_distance_from_end
+                    )
+                else:
+                    current = self.history_text.GetValue()
+                    history_text = text
+                    if current and not current.endswith("\n"):
+                        history_text = "\n" + text
 
-            # Append text to history widget
-            self.history_text.AppendText(history_text + "\n")
+                    # Preserve the reader's caret while keeping the newest line visible.
+                    old_insertion_point = self.history_text.GetInsertionPoint()
 
-            # Restore insertion point (prevents auto-scroll to end)
-            self.history_text.SetInsertionPoint(old_insertion_point)
+                    self.history_text.AppendText(history_text + "\n")
+                    self.history_text.SetInsertionPoint(old_insertion_point)
+                    self._scroll_history_to_latest()
 
         if speak_aloud and not self._is_message_muted_for_history(buffer_name):
             try:
@@ -1644,32 +2224,11 @@ class MainWindow(wx.Frame):
         event.Skip()
 
     def on_edit_char(self, event):
-        """Handle character input in edit mode to play typing sounds."""
-        import random
-
-        key_code = event.GetKeyCode()
-
-        # Escape is handled in on_edit_key_down
-
-        # Only play typing sounds for printable characters (not Enter, Backspace, etc.)
-        # Don't play if read-only or if user has disabled typing sounds
-        if 32 <= key_code <= 126:  # Printable ASCII range
-            should_play = not self.current_edit_read_only and self.client_options.get(
-                "interface", {}
-            ).get("play_typing_sounds", True)
-            if should_play:
-                # Randomly pick typing1.ogg through typing4.ogg
-                sound_num = random.randint(1, 4)
-                sound_name = f"typing{sound_num}.ogg"
-                self.sound_manager.play(sound_name, volume=0.5)
-
-        # Let the event continue to process normally
+        """Allow normal single-line character and IME processing."""
         event.Skip()
 
     def on_edit_multiline_char(self, event):
         """Handle character input in multiline edit mode."""
-        import random
-
         key_code = event.GetKeyCode()
 
         # Escape is handled in on_edit_key_down
@@ -1708,65 +2267,36 @@ class MainWindow(wx.Frame):
                     return  # Don't process the Enter key
                 # Plain Enter adds newline (falls through to Skip())
 
-        # Play typing sounds for printable characters (not Enter, Backspace, etc.)
-        # Don't play if read-only or if user has disabled typing sounds
-        if 32 <= key_code <= 126:  # Printable ASCII range
-            should_play = not self.current_edit_read_only and self.client_options.get(
-                "interface", {}
-            ).get("play_typing_sounds", True)
-            if should_play:
-                # Randomly pick typing1.ogg through typing4.ogg
-                sound_num = random.randint(1, 4)
-                sound_name = f"typing{sound_num}.ogg"
-                self.sound_manager.play(sound_name, volume=0.5)
-
         # Allow all other keys (including plain Enter for newlines in editable mode)
         event.Skip()
 
-    # Sound and music methods (for server calls via CallAfter)
-
-    def play_sound(self, sound_name, volume=1.0, pan=0.0, pitch=1.0):
-        """
-        Play a sound effect (called via CallAfter for non-blocking).
-
-        Args:
-            sound_name: Name of sound file (in sounds/ folder)
-            volume: Volume 0.0-1.0
-            pan: Pan -1.0 to 1.0
-            pitch: Pitch multiplier
-        """
-        wx.CallAfter(self.sound_manager.play, sound_name, volume, pan, pitch)
-
-    def play_music(
-        self, music_name: str, looping: bool = True, fade_out_old: bool = True
-    ):
-        """
-        Play background music (called via CallAfter for non-blocking).
-
-        Args:
-            music_name: Name of music file (in sounds/ folder)
-            looping: whether to loop the music
-            fade_out_old: Whether to fade out current music
-        """
-        wx.CallAfter(self.sound_manager.music, music_name, looping, fade_out_old)
-
-    def stop_music(self, fade=True):
-        """Stop background music."""
-        wx.CallAfter(self.sound_manager.stop_music, fade)
-
-    def set_music_volume(self, volume):
-        """Set music volume 0.0-1.0."""
-        wx.CallAfter(self.sound_manager.set_music_volume, volume)
-
-    def set_menuclick_sound(self, sound_name):
-        """Set the menu click sound (server command)."""
-        self.sound_manager.set_menuclick_sound(sound_name)
-
-    def set_menuenter_sound(self, sound_name):
-        """Set the menu enter/activate sound (server command)."""
-        self.sound_manager.set_menuenter_sound(sound_name)
-
     # Network methods
+
+    def _start_connection_audio(self):
+        """Start the client-owned connection layer without restarting it."""
+        if self.sound_manager.has_managed_audio(
+            "music",
+            handle=CONNECTION_AUDIO_HANDLE,
+            asset=CONNECTION_AUDIO_ASSET,
+        ):
+            return
+        self.sound_manager.music(
+            CONNECTION_AUDIO_ASSET,
+            looping=True,
+            fade_out_old=False,
+            handle=CONNECTION_AUDIO_HANDLE,
+            layer=CONNECTION_AUDIO_LAYER,
+            fade_in_ms=0,
+            fade_out_ms=0,
+        )
+
+    def _stop_connection_audio(self, fade_ms=800):
+        """Stop only connection feedback, preserving unrelated music layers."""
+        self.sound_manager.stop_music(
+            fade=bool(fade_ms),
+            fade_ms=fade_ms,
+            handle=CONNECTION_AUDIO_HANDLE,
+        )
 
     def _auto_connect(self):
         """Auto-connect to server using login credentials."""
@@ -1774,8 +2304,7 @@ class MainWindow(wx.Frame):
         password = self.credentials.get("password", "")
         server_url = self.credentials.get("server_url", "wss://playaural.ddt.one")
 
-        # Play connection loop sound
-        self.sound_manager.music("connectloop.ogg")
+        self._start_connection_audio()
 
         self.add_history(Localization.get("main-connecting-to", url=server_url))
         if self.network.connect(server_url, username, password, client_version=VERSION):
@@ -1795,6 +2324,12 @@ class MainWindow(wx.Frame):
 
     def on_connection_lost(self):
         """Handle connection loss."""
+        if self._logout_request_pending:
+            # The user already confirmed the exit. A transport loss while the
+            # server is processing logout must never start a reconnect loop.
+            self._finish_local_exit()
+            return
+
         # If we are quitting/exiting, ignore any connection loss events logic
         if self.quitting:
             return
@@ -1825,6 +2360,8 @@ class MainWindow(wx.Frame):
 
         # Unexpected disconnect - Try smart reconnect
         if not self.is_reconnecting:
+            self.sound_manager.stop_all(fade_ms=0)
+            self._start_connection_audio()
             self.is_reconnecting = True
             self.reconnect_start_time = time.time()
             self.speaker.speak(Localization.get("main-attempting-reconnect"), interrupt=True)
@@ -1905,15 +2442,11 @@ class MainWindow(wx.Frame):
         
         # Internal codes: EXIT
         if reason == "exit":
+            self.quitting = True
+            self._logout_request_pending = False
+            self._cancel_logout_response_timer()
             self.speaker.speak(Localization.get("goodbye"), interrupt=True)
-            
-            # Hard exit after 1s to allow speech
-            def hard_exit():
-                import sys
-                self.Destroy()
-                sys.exit(0)
-            
-            wx.CallLater(1000, hard_exit)
+            wx.CallLater(1000, self._finish_local_exit)
             return
 
         # Localize specific reasons
@@ -1939,30 +2472,20 @@ class MainWindow(wx.Frame):
         """Handle forced exit command from server."""
         try:
             self.quitting = True
+            self._logout_request_pending = False
+            self._cancel_logout_response_timer()
             
             try:
                 self.speaker.speak(Localization.get("goodbye"), interrupt=True)
             except Exception:
                 pass
             
-            def hard_exit():
-                try:
-                    # Try graceful exit first
-                    self.Destroy()
-                    sys.exit(0)
-                except Exception:
-                    # Fallback to hard process termination
-                    os._exit(0)
-                finally:
-                    # Should not assume we get here, but just in case
-                    os._exit(0)
-
-            # Give 1s for speech then kill process
-            wx.CallLater(1000, hard_exit)
+            # Give the final speech a moment to start, then use the same
+            # idempotent shutdown path as every other accepted close.
+            wx.CallLater(1000, self._finish_local_exit)
 
         except Exception:
-             # If setup fails, die immediately
-             os._exit(0)
+            self._finish_local_exit()
 
     def on_update_preference(self, packet):
         """Handle preference update from server."""
@@ -2004,7 +2527,7 @@ class MainWindow(wx.Frame):
             self.config_manager.set_client_option("audio/input_device_name", "", create_mode=True)
 
         # Reload full options to be safe
-        self.client_options = self.config_manager.get_client_options(self.server_id)
+        self.client_options = self.config_manager.get_client_options()
 
     def _do_reconnect(self, server_url, username, password):
         """Actually perform the reconnection attempt."""
@@ -2034,6 +2557,7 @@ class MainWindow(wx.Frame):
                 attempt=self.reconnect_attempts,
             )
         )
+        self._start_connection_audio()
         self.network.disconnect()
 
         if self.network.connect(server_url, username, password, client_version=VERSION):
@@ -2060,8 +2584,7 @@ class MainWindow(wx.Frame):
         # Stop all looping audio so nothing bleeds past the error dialog.
         self.cleanup_voice_chat(send_leave=False, announce=False)
         self.current_table_context_id = ""
-        self.sound_manager.stop_music(fade=False)
-        self.sound_manager.stop_ambience(force=True)
+        self.sound_manager.stop_all(fade_ms=800)
 
         # Build error message
         # Use provided message only - do not append stale last_server_message
@@ -2109,6 +2632,28 @@ class MainWindow(wx.Frame):
 
     def on_authorize_success(self, packet):
         """Handle authorization success from server."""
+        canonical_username = packet.get("username")
+        if isinstance(canonical_username, str) and canonical_username:
+            previous_username = self.credentials.get("username")
+            self.credentials["username"] = canonical_username
+            account_id = self.credentials.get("account_id")
+            if (
+                previous_username != canonical_username
+                and self.config_manager
+                and self.server_id
+                and account_id
+            ):
+                self.config_manager.update_account(
+                    self.server_id,
+                    account_id,
+                    username=canonical_username,
+                )
+
+        if packet.get("reset_ui", False):
+            # Reset stale menus, editboxes, voice, and managed game audio
+            # before ordered session UI/audio packets are released by the server.
+            self.reset_runtime_for_session()
+
         # Reset reconnect flags on success instead of restarting
         if self.is_reconnecting or self.expecting_reconnect:
             self.is_reconnecting = False
@@ -2197,22 +2742,26 @@ class MainWindow(wx.Frame):
                  # Client might not use this directly yet, but store it
                  self.config_manager.set_client_option("game/clear_kept_on_roll", preferences["clear_kept_on_roll"], create_mode=True)
 
-        self.client_options = self.config_manager.get_client_options(self.server_id)
+        self.client_options = self.config_manager.get_client_options()
         self._refresh_audio_input_devices(sync_server=True)
 
         # Verify if we need to reload localization (though UI is already built)
         # For now, it will apply on next restart, which is what the user asked for.
 
-        # Stop connection loop and play welcome sound
-        self.sound_manager.stop_music(fade=False)
-        self.sound_manager.play("welcome.ogg", volume=1.0)
+        # Fade only the client-owned connection loop. The server queues the
+        # welcome cue after authoritative session audio restoration.
+        self._stop_connection_audio()
 
         # Check for updates
         update_info = packet.get("update_info")
         if update_info:
             server_ver = update_info.get("version")
             if server_ver and server_ver != VERSION:
-                wx.CallAfter(self._prompt_update, update_info)
+                wx.CallAfter(
+                    self._handle_release_requirement,
+                    update_info,
+                    ReleaseKind.APPLICATION,
+                )
                 return
 
         # Check for sounds update if app update is not needed
@@ -2224,388 +2773,311 @@ class MainWindow(wx.Frame):
         # self.speaker.speak(Localization.get("main-connected"))
         self.add_history(Localization.get("main-connected-version", version=version))
 
-    def _prompt_update(self, update_info):
-        """Prompt user to update."""
+    def _show_update_unavailable(self, version, kind=ReleaseKind.APPLICATION):
+        """Explain that this platform has no configured automatic artifact."""
+        presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
         self.sound_manager.play("update_alert.ogg")
-        version = update_info.get("version")
+        wx.MessageBox(
+            Localization.get("update-unavailable-message", version=version),
+            Localization.get(presentation.title_key),
+            wx.OK | wx.ICON_ERROR,
+        )
+        self.Close()
+        wx.GetApp().ExitMainLoop()
+
+    def _handle_release_requirement(self, update_info, kind):
+        """Validate, resolve, and present one mandatory release artifact."""
+        try:
+            artifact = ReleaseArtifact.from_packet(update_info)
+            strategy = resolve_release_update_strategy(artifact, kind)
+        except ReleaseUpdateError as error:
+            version = str(update_info.get("version", "")) if isinstance(update_info, dict) else ""
+            if error.message_id == "update-release-unavailable":
+                self._show_update_unavailable(version, kind)
+            else:
+                self._handle_release_failure(kind, error)
+            return
+        self._prompt_release_update(artifact, kind, strategy)
+
+    def _prompt_release_update(self, artifact, kind, strategy):
+        """Prompt before dispatching to the artifact's delivery strategy."""
+        presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+        self.sound_manager.play("update_alert.ogg")
+        prompt_params = (
+            {"version": artifact.version}
+            if kind is ReleaseKind.APPLICATION
+            else {}
+        )
         result = wx.MessageBox(
-            Localization.get("update-available-message", version=version),
-            Localization.get("update-available-title"),
+            Localization.get(presentation.prompt_key, **prompt_params),
+            Localization.get(presentation.title_key),
             wx.YES_NO | wx.ICON_QUESTION
         )
         if result == wx.YES:
-            # Create modal progress dialog with Cancel button
-            self.update_dialog = wx.ProgressDialog(
-                Localization.get("update-available-title"),
-                Localization.get("update-downloading", percent=0),
-                maximum=100,
-                parent=self,
-                style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT
-            )
-            
-            # Stop existing music and play download loop
-            self.sound_manager.stop_music(fade=False)
-            self.sound_manager.music("download_loop.ogg", looping=True, fade_out_old=False)
-            
-            # Start download in thread
-            self.download_thread = threading.Thread(target=self._download_update, args=(update_info,), daemon=True)
-            self.download_thread.start()
+            try:
+                strategy.begin(self, artifact, kind)
+            except Exception as error:
+                self._handle_release_failure(kind, error)
         else:
-            # Mandatory update - exit if refused by initial prompt
-            # (If they cancel during download, we also close)
+            self._close_for_mandatory_update("update-cancelled", kind)
+
+    def begin_windows_zip_update(self, artifact, kind):
+        """Start the Windows-only ZIP download selected by the strategy."""
+        if not getattr(sys, "frozen", False):
+            raise ReleaseUpdateError("updater-source-run-unsupported")
+        presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+        dialog = wx.ProgressDialog(
+            Localization.get(presentation.title_key),
+            Localization.get(presentation.downloading_key, percent=0),
+            maximum=100,
+            parent=self,
+            style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT,
+        )
+        cancel_event = threading.Event()
+        state = self._release_update_states[kind]
+        state.dialog = dialog
+        state.cancel_event = cancel_event
+        if kind is ReleaseKind.APPLICATION:
+            self.sound_manager.music("download_loop.ogg", looping=True)
+
+        thread = threading.Thread(
+            target=self._download_release,
+            args=(artifact,),
+            kwargs={"kind": kind},
+            name=f"PlayAural {kind.value} download",
+            daemon=True,
+        )
+        state.worker = thread
+        thread.start()
+
+    def open_release_in_browser(self, artifact, kind):
+        """Open a platform-managed release URL for application or sound updates."""
+        message = Localization.get("update-opening-browser")
+        self.speaker.speak(message)
+        try:
+            opened = webbrowser.open(artifact.url, new=2)
+        except (OSError, webbrowser.Error) as error:
+            raise ReleaseUpdateError("update-browser-open-failed") from error
+        if not opened:
+            raise ReleaseUpdateError("update-browser-open-failed")
+        self._close_for_mandatory_update()
+
+    def _apply_download_progress(self, kind, progress, acknowledgement):
+        try:
+            state = self._release_update_states[kind]
+            dialog = state.dialog
+            if not dialog:
+                if state.cancel_event:
+                    state.cancel_event.set()
+                return
+            percent = progress.percent
+            if percent is None:
+                downloaded_mb = progress.downloaded_bytes / (1024 * 1024)
+                message = Localization.get(
+                    "update-downloading-size",
+                    size=f"{downloaded_mb:.2f}",
+                )
+                should_continue, _ = dialog.Pulse(message)
+            else:
+                presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+                message = Localization.get(
+                    presentation.downloading_key,
+                    percent=percent,
+                )
+                should_continue, _ = dialog.Update(percent, message)
+            if not should_continue and state.cancel_event:
+                state.cancel_event.set()
+        finally:
+            acknowledgement.set()
+
+    def _download_release(self, artifact, *, kind):
+        state = self._release_update_states[kind]
+        cancel_event = state.cancel_event
+        if cancel_event is None:
+            wx.CallAfter(
+                self._handle_release_failure,
+                kind,
+                ReleaseDownloadError("update-download-ui-unavailable"),
+            )
+            return
+        try:
+            last_ui_update = 0.0
+            last_spoken_percent = -DOWNLOAD_SPEECH_PERCENT_STEP
+
+            def report_progress(progress: DownloadProgress):
+                nonlocal last_ui_update, last_spoken_percent
+                now = time.monotonic()
+                if (
+                    progress.percent != 100
+                    and now - last_ui_update < DOWNLOAD_PROGRESS_INTERVAL_SECONDS
+                ):
+                    return
+                last_ui_update = now
+                acknowledgement = threading.Event()
+                wx.CallAfter(
+                    self._apply_download_progress,
+                    kind,
+                    progress,
+                    acknowledgement,
+                )
+                if not acknowledgement.wait(DOWNLOAD_PROGRESS_UI_TIMEOUT_SECONDS):
+                    raise ReleaseDownloadError("update-download-ui-unavailable")
+                if cancel_event.is_set():
+                    raise ReleaseDownloadCancelled()
+                if (
+                    progress.percent is not None
+                    and progress.percent
+                    >= last_spoken_percent + DOWNLOAD_SPEECH_PERCENT_STEP
+                ):
+                    last_spoken_percent = progress.percent
+                    presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+                    wx.CallAfter(
+                        self.speaker.speak,
+                        Localization.get(
+                            presentation.downloading_key,
+                            percent=progress.percent,
+                        ),
+                    )
+
+            archive_path = download_windows_zip_artifact(
+                artifact,
+                kind=kind,
+                cancel_event=cancel_event,
+                progress_callback=report_progress,
+                file_prefix=RELEASE_UPDATE_PRESENTATIONS[kind].download_prefix,
+            )
+            wx.CallAfter(
+                self._complete_release_download,
+                kind,
+                artifact,
+                archive_path,
+            )
+        except ReleaseDownloadError as error:
+            wx.CallAfter(self._handle_release_failure, kind, error)
+        except Exception as error:
+            wx.CallAfter(self._handle_release_failure, kind, error)
+
+    def _destroy_update_dialog(self, kind):
+        state = self._release_update_states[kind]
+        dialog = state.dialog
+        if dialog:
+            dialog.Destroy()
+        state.dialog = None
+        state.cancel_event = None
+        state.worker = None
+
+    def _complete_release_download(self, kind, artifact, archive_path):
+        presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+        state = self._release_update_states[kind]
+        if state.cancel_event and state.cancel_event.is_set():
+            Path(archive_path).unlink(missing_ok=True)
+            self._handle_release_failure(kind, ReleaseDownloadCancelled())
+            return
+        dialog = state.dialog
+        if dialog:
+            dialog.Update(100, Localization.get(presentation.completion_key))
+        if kind is ReleaseKind.APPLICATION:
+            self.sound_manager.stop_music(fade=True)
+        self.sound_manager.play("update_complete.ogg")
+        self.speaker.speak(Localization.get(presentation.completion_key))
+        self._destroy_update_dialog(kind)
+
+        self._launch_windows_zip_updater(archive_path, artifact, kind)
+
+    def _localized_release_error(self, error):
+        if isinstance(error, ReleaseUpdateError):
+            return Localization.get(error.message_id, **error.params)
+        return Localization.get("update-download-unexpected", error=str(error))
+
+    def _handle_release_failure(self, kind, error):
+        if kind is ReleaseKind.APPLICATION:
+            self.sound_manager.stop_music()
+        self._destroy_update_dialog(kind)
+        if isinstance(error, ReleaseDownloadCancelled):
+            self._close_for_mandatory_update("update-cancelled", kind)
+            return
+        message = self._localized_release_error(error)
+        presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+        wrapped = Localization.get(presentation.error_key, error=message)
+        self.speaker.speak(wrapped)
+        wx.MessageBox(
+            wrapped,
+            Localization.get("common-error"),
+            wx.OK | wx.ICON_ERROR,
+        )
+        self._close_for_mandatory_update()
+
+    def _close_for_mandatory_update(
+        self,
+        message_key=None,
+        kind=ReleaseKind.APPLICATION,
+    ):
+        if message_key:
+            presentation = RELEASE_UPDATE_PRESENTATIONS[kind]
+            message = Localization.get(message_key)
+            self.speaker.speak(message)
+            wx.MessageBox(
+                message,
+                Localization.get(presentation.title_key),
+                wx.OK | wx.ICON_INFORMATION,
+            )
+        self.quitting = True
+        self.Close()
+        wx.GetApp().ExitMainLoop()
+
+    def _launch_windows_zip_updater(self, archive_path, artifact, kind):
+        """Launch the isolated Windows updater selected by the delivery strategy."""
+        try:
+            if not getattr(sys, "frozen", False):
+                raise ReleaseUpdateError("updater-source-run-unsupported")
+            installation_dir = Path(sys.executable).resolve().parent
+            launch_windows_updater(
+                WindowsUpdaterLaunchRequest(
+                    artifact=artifact,
+                    kind=kind,
+                    archive_path=archive_path,
+                    installation_directory=installation_dir,
+                    executable_name=Path(sys.executable).name,
+                    process_id=os.getpid(),
+                    locale=Localization.current_locale(),
+                    current_client_version=VERSION,
+                    sounds_directory=(
+                        Path(self.sound_manager.sounds_folder)
+                        if kind is ReleaseKind.SOUNDS
+                        else None
+                    ),
+                )
+            )
+            self.quitting = True
             self.Close()
             wx.GetApp().ExitMainLoop()
-
-    def _download_update(self, update_info):
-        """Download update file."""
-        # Imports already at module level
-
-        url = update_info.get("url")
-        import tempfile
-        
-        url = update_info.get("url")
-        # Use temp directory for download to avoid permission issues
-        temp_dir = tempfile.gettempdir()
-        target_zip = os.path.join(temp_dir, f"playaural_update_{int(time.time())}.zip")
-        self.download_cancelled = False
-        
-        try:
-            # self.speaker.speak(Localization.get("update-downloading", percent=0))
-            
-            response = requests.get(url, stream=True)
-            response.raise_for_status()
-            
-            total_size_header = response.headers.get("content-length")
-            total_size = int(total_size_header) if total_size_header else 0
-            
-            block_size = 1024 * 64 # 64KB blocks
-            downloaded = 0
-            
-            last_percent = 0
-            last_update_check = 0
-
-            with open(target_zip, "wb") as f:
-                for data in response.iter_content(block_size):
-                    if self.download_cancelled:
-                        break
-                        
-                    downloaded += len(data)
-                    f.write(data)
-                    
-                    # Update UI in main thread
-                    # For performance, don't flood the UI queue if blocks are small/fast
-                    current_time = time.time()
-                    if current_time - last_update_check > 0.1: # Update max 10 times per second
-                        last_update_check = current_time
-                        
-                        if total_size > 0:
-                            percent = int((downloaded / total_size) * 100)
-                            # Call Update on main thread and get result (requires passing a callback or using a shared flag? 
-                            # Update returns (continue, skip). But we can't get return value via CallAfter easily
-                            # So we define a wrapper
-                            
-                            def update_modal(p, msg):
-                                if not self.update_dialog: return
-                                (cont, skip) = self.update_dialog.Update(p, msg)
-                                if not cont:
-                                    self.download_cancelled = True
-                            
-                            if percent > last_percent:
-                                wx.CallAfter(update_modal, percent, Localization.get("update-downloading", percent=percent))
-                                
-                                if percent % 10 == 0:
-                                    wx.CallAfter(self.speaker.speak, Localization.get("update-downloading", percent=percent))
-                                
-                                last_percent = percent
-                        else:
-                            # Indeterminate size
-                            downloaded_mb = downloaded / (1024*1024)
-                            msg = Localization.get(
-                                "update-downloading-size",
-                                size=f"{downloaded_mb:.2f}",
-                            )
-                            
-                            def pulse_modal(msg):
-                                if not self.update_dialog: return
-                                (cont, skip) = self.update_dialog.Pulse(msg)
-                                if not cont:
-                                    self.download_cancelled = True
-
-                            wx.CallAfter(pulse_modal, msg)
-            
-            if self.download_cancelled:
-                # Cleanup
-                f.close() # Ensure closed
-                if os.path.exists(target_zip):
-                    try:
-                        os.remove(target_zip)
-                    except OSError:
-                        pass
-                
-                wx.CallAfter(self.sound_manager.stop_music)
-                wx.CallAfter(self.update_dialog.Destroy)
-                # If cancelled mandatory update, close app?
-                # User request: "khi hủy sẽ xóa tệp tạm". Implies they return to game or close?
-                # Mandatory update usually implies "Update or Die". 
-                # If I let them cancel, they stay on old version?
-                # The user said "cho phép người dùng hủy".
-                # If I let them cancel, do I exit app?
-                # User didn't specify. But "Mandatory" logic (lines 1339) implies they must update.
-                # However, maybe they want to cancel to try again later?
-                # I will Close App if cancelled, consistent with mandatory policy.
-                wx.CallAfter(
-                    wx.MessageBox,
-                    Localization.get("update-cancelled"),
-                    Localization.get("main-options-error-title"),
-                    wx.OK,
-                )
-                wx.CallAfter(self.Close)
-                wx.CallAfter(wx.GetApp().ExitMainLoop)
-                return
-
-            # Download complete
-            wx.CallAfter(self.update_dialog.Update, 100, Localization.get("update-complete"))
-            wx.CallAfter(self.sound_manager.stop_music, fade=True)
-            wx.CallAfter(self.sound_manager.play, "update_complete.ogg")
-            wx.CallAfter(self.speaker.speak, Localization.get("update-complete"))
-            
-            time.sleep(3) # Wait for sound to finish
-            
-            wx.CallAfter(self.update_dialog.Destroy)
-            
-            # Launch updater
-            self._launch_updater(target_zip)
-            
-        except Exception as e:
-            wx.CallAfter(self.sound_manager.stop_music)
-            if self.update_dialog:
-                 wx.CallAfter(self.update_dialog.Destroy)
-            wx.CallAfter(self.speaker.speak, Localization.get("update-error", error=str(e)))
-            wx.CallAfter(
-                wx.MessageBox,
-                Localization.get("update-error", error=str(e)),
+        except Exception as error:
+            Path(archive_path).unlink(missing_ok=True)
+            message = self._localized_release_error(error)
+            wx.MessageBox(
+                Localization.get("updater-launch-failed", error=message),
                 Localization.get("common-error"),
                 wx.OK | wx.ICON_ERROR,
             )
-            # Cleanup broken zip
-            if os.path.exists(target_zip):
-                 try:
-                     os.remove(target_zip)
-                 except OSError:
-                     pass
-
-    def _launch_updater(self, zip_path, extract_dir=None):
-        """Launch the standalone updater."""
-
-        try:
-            # Check if updater.py exists (running from source) or internal
-            updater_script = os.path.join(os.getcwd(), "client", "updater.py")
-            pid = os.getpid()
-            
-            if os.path.exists(updater_script):
-                # Running from source, call python
-                python_exe = sys.executable
-                cmd = [python_exe, updater_script, "--zip", zip_path, "--target", os.getcwd(), "--exe", "PlayAural.exe", "--pid", str(pid)]
-                if extract_dir:
-                    cmd.extend(["--extract-dir", extract_dir])
-                subprocess.Popen(cmd)
-            else:
-                # Running frozen (compiled)
-                # Assume updater.exe is in the same directory as the main executable
-                updater_exe = os.path.join(os.path.dirname(sys.executable), "updater.exe")
-                
-                # Check if it exists
-                if not os.path.exists(updater_exe):
-                     # Try internal folder just in case (fallback)
-                     updater_exe = os.path.join(os.path.dirname(sys.executable), "_internal", "updater.exe")
-                
-                if os.path.exists(updater_exe):
-                    # Copy to temp to avoid file locking on overwrite
-                    import shutil
-                    import tempfile
-                    
-                    temp_dir = tempfile.gettempdir()
-                    # Use unique name to avoid conflicts or permission issues on temp
-                    temp_updater = os.path.join(temp_dir, f"playaural_updater_{pid}.exe")
-                    
-                    try:
-                         shutil.copy2(updater_exe, temp_updater)
-                         updater_exe = temp_updater
-                    except Exception as e:
-                         # Fallback to local if copy fails (though unlikely)
-                         print(f"Failed to copy updater to temp: {e}")
-                    
-                    cmd = [updater_exe, "--zip", zip_path, "--target", os.path.dirname(sys.executable), "--exe", os.path.basename(sys.executable), "--pid", str(pid)]
-                    if extract_dir:
-                        cmd.extend(["--extract-dir", extract_dir])
-                    subprocess.Popen(cmd)
-                else:
-                     wx.CallAfter(
-                         wx.MessageBox,
-                         Localization.get("updater-not-found", path=updater_exe),
-                         Localization.get("common-error"),
-                         wx.OK | wx.ICON_ERROR,
-                     )
-                     return
-            
-            # Quit immediately
-            wx.CallAfter(self.Close)
-            wx.CallAfter(wx.GetApp().ExitMainLoop)
-            os._exit(0)
-            
-        except Exception as e:
-            wx.CallAfter(
-                wx.MessageBox,
-                Localization.get("updater-launch-failed", error=str(e)),
-                Localization.get("common-error"),
-                wx.OK | wx.ICON_ERROR,
-            )
+            self._close_for_mandatory_update()
 
     def _check_sounds_update(self, sounds_info):
         """Check if sounds update is needed."""
         server_sounds_ver = str(sounds_info.get("version", ""))
-        sounds_url = sounds_info.get("url")
-
-        if not server_sounds_ver or not sounds_url:
+        if not server_sounds_ver:
             return
 
         # Read local version
         local_sounds_ver = ""
-        version_file = os.path.join(self.sound_manager.sounds_folder, "version.txt")
+        version_file = Path(self.sound_manager.sounds_folder) / SOUND_VERSION_FILE_NAME
         try:
-            if os.path.exists(version_file):
-                with open(version_file, "r") as f:
-                    local_sounds_ver = f.read().strip()
-        except Exception:
+            if version_file.is_file():
+                local_sounds_ver = version_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
             pass
 
         if server_sounds_ver != local_sounds_ver:
-            self._prompt_sounds_update(sounds_info)
-
-    def _prompt_sounds_update(self, sounds_info):
-        """Prompt user to update sounds."""
-        self.sound_manager.play("update_alert.ogg")
-        result = wx.MessageBox(
-            Localization.get("sounds-update-available-message"),
-            Localization.get("sounds-update-available-title"),
-            wx.YES_NO | wx.ICON_QUESTION
-        )
-        if result == wx.YES:
-            # Create modal progress dialog with Cancel button
-            self.sounds_update_dialog = wx.ProgressDialog(
-                Localization.get("sounds-update-available-title"),
-                Localization.get("sounds-update-downloading", percent=0),
-                maximum=100,
-                parent=self,
-                style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_CAN_ABORT
-            )
-
-            # Start download in thread
-            self.sounds_download_thread = threading.Thread(target=self._download_and_extract_sounds, args=(sounds_info,), daemon=True)
-            self.sounds_download_thread.start()
-
-    def _download_and_extract_sounds(self, sounds_info):
-        """Download sounds update and launch updater."""
-        url = sounds_info.get("url")
-
-        import tempfile
-
-        temp_dir = tempfile.gettempdir()
-        target_zip = os.path.join(temp_dir, f"playaural_sounds_{int(time.time())}.zip")
-        self.sounds_download_cancelled = False
-
-        try:
-            # Download phase
-            response = requests.get(url, stream=True)
-            response.raise_for_status()
-
-            total_size_header = response.headers.get("content-length")
-            total_size = int(total_size_header) if total_size_header else 0
-
-            block_size = 1024 * 64
-            downloaded = 0
-            last_percent = 0
-            last_update_check = 0
-
-            with open(target_zip, "wb") as f:
-                for data in response.iter_content(block_size):
-                    if self.sounds_download_cancelled:
-                        break
-
-                    downloaded += len(data)
-                    f.write(data)
-
-                    current_time = time.time()
-                    if current_time - last_update_check > 0.1:
-                        last_update_check = current_time
-
-                        if total_size > 0:
-                            percent = int((downloaded / total_size) * 100)
-
-                            def update_modal(p, msg):
-                                if not getattr(self, "sounds_update_dialog", None): return
-                                (cont, skip) = self.sounds_update_dialog.Update(p, msg)
-                                if not cont:
-                                    self.sounds_download_cancelled = True
-
-                            if percent > last_percent:
-                                wx.CallAfter(update_modal, percent, Localization.get("sounds-update-downloading", percent=percent))
-
-                                if percent % 10 == 0:
-                                    wx.CallAfter(self.speaker.speak, Localization.get("sounds-update-downloading", percent=percent))
-
-                                last_percent = percent
-                        else:
-                            downloaded_mb = downloaded / (1024*1024)
-                            msg = Localization.get(
-                                "update-downloading-size",
-                                size=f"{downloaded_mb:.2f}",
-                            )
-
-                            def pulse_modal(msg):
-                                if not getattr(self, "sounds_update_dialog", None): return
-                                (cont, skip) = self.sounds_update_dialog.Pulse(msg)
-                                if not cont:
-                                    self.sounds_download_cancelled = True
-
-                            wx.CallAfter(pulse_modal, msg)
-
-            if self.sounds_download_cancelled:
-                if os.path.exists(target_zip):
-                    try:
-                        os.remove(target_zip)
-                    except OSError:
-                        pass
-                wx.CallAfter(self.sounds_update_dialog.Destroy)
-                wx.CallAfter(self.speaker.speak, Localization.get("sounds-update-cancelled"))
-                return
-
-            # Download complete
-            wx.CallAfter(self.sounds_update_dialog.Update, 100, Localization.get("sounds-update-extracting"))
-            wx.CallAfter(self.speaker.speak, Localization.get("sounds-update-extracting"))
-
-            time.sleep(1) # Let the sound play
-            wx.CallAfter(self.sounds_update_dialog.Destroy)
-
-            # Launch updater with extract-dir argument
-            sounds_dir = self.sound_manager.sounds_folder
-            wx.CallAfter(self._launch_updater, target_zip, extract_dir=sounds_dir)
-
-        except Exception as e:
-            if getattr(self, "sounds_update_dialog", None):
-                 wx.CallAfter(self.sounds_update_dialog.Destroy)
-            wx.CallAfter(self.speaker.speak, Localization.get("sounds-update-error", error=str(e)))
-            wx.CallAfter(
-                wx.MessageBox,
-                Localization.get("sounds-update-error", error=str(e)),
-                Localization.get("common-error"),
-                wx.OK | wx.ICON_ERROR,
-            )
-            if os.path.exists(target_zip):
-                 try:
-                     os.remove(target_zip)
-                 except OSError:
-                     pass
+            self._handle_release_requirement(sounds_info, ReleaseKind.SOUNDS)
 
     def on_update_locale(self, packet):
         """Handle update_locale packet from server."""
@@ -2630,14 +3102,13 @@ class MainWindow(wx.Frame):
     def send_client_options_to_server(self):
         """Send server profile client options to the server.
 
-        Sends only the server-specific options (not defaults) to inform
-        the server of the client's preferences.
+        Sends the current local client options to inform the server of the
+        client's preferences.
         """
         if not self.connected or not self.config_manager or not self.server_id:
             return
 
-        # Get server profile options (defaults + overrides merged)
-        options = self.config_manager.get_client_options(self.server_id)
+        options = self.config_manager.get_client_options()
 
         self.network.send_packet({
             "type": "client_options",
@@ -2660,10 +3131,8 @@ class MainWindow(wx.Frame):
         dlg = ClientOptionsDialog(
             self,
             self.config_manager,
-            self.server_id,
             self.lang_codes,
             self.sound_manager,
-            self.client_options,
             self.voice_manager,
         )
 
@@ -2682,132 +3151,60 @@ class MainWindow(wx.Frame):
         is_muted = packet.get(
             "muted", False
         )  # Check if message should be muted (no TTS)
+        store_in_history = packet.get("history", True) is not False
 
         if text:
-            # Add to history regardless of mute status
-            self.add_history(text, buffer_name, speak_aloud=(not is_muted))
+            self.add_history(
+                text,
+                buffer_name,
+                speak_aloud=(not is_muted),
+                store_in_history=store_in_history,
+            )
 
     def on_receive_chat(self, packet):
         """Handle chat packet from server."""
         convo = packet.get("convo")
+        is_private = convo == "private"
         if convo == "global":
             message = Localization.get("chat-global", player=packet.get("sender"), message=packet.get("message"))
         elif convo == "announcement":
             message = Localization.get(
                 "chat-announcement", message=packet.get("message")
             )
+        elif is_private:
+            message = Localization.get(
+                "chat-private",
+                player=packet.get("sender"),
+                message=packet.get("message"),
+            )
         else:
             message = Localization.get("chat-local", player=packet.get("sender"), message=packet.get("message"))
-        should_alert = not packet.get("silent")
+        buffer_name = "private" if is_private else "chat"
+        should_alert = (
+            not packet.get("silent")
+            and not self.buffer_system.is_effectively_muted(buffer_name)
+        )
         if should_alert:
-            sound = "chat"
-            if convo == "local":
-                sound += "local"
-            elif convo == "announcement":
-                sound = "notify"
-            self.sound_manager.play(sound + ".ogg")
-        self.add_history(message, "chat", should_alert)
+            if convo == "announcement":
+                self.sound_manager.play_family("notify")
+            elif is_private:
+                self.sound_manager.play("pm.ogg")
+            else:
+                sound = "chatlocal" if convo == "local" else "chat"
+                self.sound_manager.play(sound + ".ogg")
+        self.add_history(message, buffer_name, should_alert)
 
-    def on_server_play_sound(self, packet):
-        """Handle play_sound packet from server."""
-        sound = packet.get("name", packet.get("sound", ""))  # Server sends "name"
-        volume = packet.get("volume", 100) / 100.0  # Convert 0-100 to 0.0-1.0
-        pan = packet.get("pan", 0) / 100.0  # Convert -100 to 100 to -1.0 to 1.0
-        pitch = packet.get("pitch", 100) / 100.0  # Convert 0-200 to 0.0-2.0
-        if sound:
-            self.sound_manager.play(sound, volume, pan, pitch)
-
-    def on_server_play_music(self, packet):
-        """Handle play_music packet from server."""
-        music = packet.get("name", packet.get("music", ""))  # Server sends "name"
-        looping = packet.get(
-            "looping", True
-        )  # Default to True for backwards compatibility
-        if music:
-            self.sound_manager.music(music, looping=looping)
-
-    def on_server_play_ambience(self, packet):
-        """Handle play_ambience packet from server."""
-        intro = packet.get("intro")
-        loop = packet.get("loop")
-        outro = packet.get("outro")
-        if loop:  # Loop is required
-            self.sound_manager.ambience(intro, loop, outro)
-
-    def on_server_stop_ambience(self, packet):
-        """Handle stop_ambience packet from server."""
-        self.sound_manager.stop_ambience()
-
-    def on_server_add_playlist(self, packet):
-        """Handle add_playlist packet from server."""
-        playlist_id = packet.get(
-            "playlist_id", "music_playlist"
-        )  # Default to backward-compatible ID
-        tracks = packet.get("tracks", [])
-        audio_type = packet.get("audio_type", "music")  # Default to music
-        shuffle_tracks = packet.get("shuffle_tracks", False)
-        repeats = packet.get("repeats", 1)  # Default to 1 repeat
-        auto_start = packet.get("auto_start", True)
-        auto_remove = packet.get("auto_remove", True)  # Default to True
-        if tracks:
-            self.sound_manager.add_playlist(
-                playlist_id,
-                tracks,
-                audio_type,
-                shuffle_tracks,
-                repeats,
-                auto_start,
-                auto_remove,
-            )
-
-    def on_server_start_playlist(self, packet):
-        """Handle start_playlist packet from server."""
-        playlist_id = packet.get("playlist_id", "music_playlist")
-        playlist = self.sound_manager.get_playlist(playlist_id)
-        if playlist and not playlist.is_active:
-            playlist.is_active = True
-            playlist._play_next_track()
-
-    def on_server_remove_playlist(self, packet):
-        """Handle remove_playlist packet from server."""
-        playlist_id = packet.get("playlist_id", "music_playlist")
-        self.sound_manager.remove_playlist(playlist_id)
-
-    def on_server_get_playlist_duration(self, packet):
-        """Handle get_playlist_duration packet from server."""
-        playlist_id = packet.get("playlist_id", "music_playlist")
-        duration_type = packet.get(
-            "duration_type", "total"
-        )  # "total", "elapsed", or "remaining"
-        request_id = packet.get("request_id")
-
-        playlist = self.sound_manager.get_playlist(playlist_id)
-        duration = 0
-
-        if playlist:
-            if duration_type == "total":
-                result = playlist.get_total_duration()
-                duration = result if result is not None else 0
-            elif duration_type == "elapsed":
-                duration = playlist.get_elapsed_duration()
-            elif duration_type == "remaining":
-                duration = playlist.get_remaining_duration()
-
-        # Send response back to server
-        if request_id:
-            response = {
-                "type": "playlist_duration_response",
-                "request_id": request_id,
-                "playlist_id": playlist_id,
-                "duration_type": duration_type,
-                "duration": duration,
-            }
-            self.network.send_packet(response)
+    def on_server_audio(self, packet):
+        """Route one validated lifecycle command into the audio engine."""
+        buffer_name = packet.get("buffer")
+        if buffer_name and self.buffer_system.is_effectively_muted(buffer_name):
+            return
+        self.sound_manager.handle_audio_command(packet)
 
     def on_table_create(self, packet):
         host = packet.get("host")
         game = packet.get("game")
-        self.sound_manager.play("notify.ogg")
+        self.sound_manager.play_family("notify")
         self.add_history(f"{host} is hosting {game}.", "system")
 
     def compute_menu_diff_by_id(self, old_items, new_items, old_ids, new_ids):
@@ -2978,6 +3375,20 @@ class MainWindow(wx.Frame):
         if self.current_mode == "edit":
             return
 
+        focus_contexts = getattr(self, "_menu_focus_contexts", None)
+        if focus_contexts is None:
+            focus_contexts = MenuFocusContextStore()
+            self._menu_focus_contexts = focus_contexts
+        capture_context_id = packet.get("capture_focus_context_id")
+        focus_contexts.capture(
+            capture_context_id,
+            menu_id=getattr(self, "current_menu_id", None),
+            item_ids=getattr(self, "current_menu_item_ids", []),
+            selection=self.menu_list.GetSelection(),
+        )
+        restore_context_id = packet.get("restore_focus_context_id")
+        restored_focus = focus_contexts.consume(restore_context_id)
+
         items_raw = packet.get("items", [])
         menu_id = packet.get("menu_id", None)
         position = packet.get("position", None)  # Optional position to move to
@@ -2988,25 +3399,43 @@ class MainWindow(wx.Frame):
         if menu_id == "options_menu":
             self._refresh_audio_input_devices(sync_server=True)
 
-        # Parse items - can be strings or objects with {text, id, sound}
+        # Parse items. Server-only label/description metadata may also be
+        # present; every client renders the preference-aware text field.
         items = []
         item_ids = []
         item_sounds = []
+        item_read_only = []
+        item_copy_directives = []
         for item in items_raw:
             if isinstance(item, dict):
                 items.append(item.get("text", ""))
-                item_ids.append(item.get("id"))
+                item_id = item.get("id")
+                item_ids.append(item_id if isinstance(item_id, str) else None)
                 item_sounds.append(item.get("sound"))
+                item_read_only.append(
+                    item.get("read_only") is True
+                    or not isinstance(item_id, str)
+                    or not item_id
+                )
+                item_copy_directives.append(
+                    item.get("copy_directive")
+                    if "copy_directive" in item
+                    else NO_COPY_DIRECTIVE
+                )
             else:
                 items.append(str(item))
                 item_ids.append(None)
                 item_sounds.append(None)
+                item_read_only.append(True)
+                item_copy_directives.append(NO_COPY_DIRECTIVE)
 
         # Save old item IDs before updating (for diff algorithm)
         old_item_ids = getattr(self, 'current_menu_item_ids', [])
 
         # Store item IDs for later use
         self.current_menu_item_ids = item_ids
+        self.current_menu_item_read_only = item_read_only
+        self.current_menu_item_copy_directives = item_copy_directives
 
         # Convert selection_id to position if provided
         if selection_id is not None and position is None:
@@ -3016,6 +3445,21 @@ class MainWindow(wx.Frame):
                 pass  # ID not found, ignore
 
         is_same_menu_id = self.current_menu_id == menu_id
+        restored_focus_matches = (
+            restored_focus is not None
+            and restored_focus.menu_id == menu_id
+        )
+        focus_source_ids = (
+            restored_focus.item_ids
+            if restored_focus_matches
+            else old_item_ids
+        )
+        focus_source_selection = (
+            restored_focus.selection
+            if restored_focus_matches
+            else self.menu_list.GetSelection()
+        )
+        focus_source_same_menu = is_same_menu_id or restored_focus_matches
         self.current_menu_id = menu_id
 
         # update_menu packets from the server omit escape_behavior and
@@ -3047,10 +3491,10 @@ class MainWindow(wx.Frame):
             if len(items) > 0:
                 self.menu_list.SetSelection(
                     resolve_menu_focus_index(
-                        [],
+                        focus_source_ids,
                         item_ids,
-                        0,
-                        same_menu=False,
+                        focus_source_selection,
+                        same_menu=focus_source_same_menu,
                         explicit_index=position,
                     )
                 )
@@ -3075,10 +3519,14 @@ class MainWindow(wx.Frame):
             # on the next surviving row from the old logical order.
             if len(items) > 0:
                 target = resolve_menu_focus_index(
-                    old_item_ids,
+                    focus_source_ids,
                     item_ids,
-                    old_selection,
-                    same_menu=True,
+                    (
+                        focus_source_selection
+                        if restored_focus_matches
+                        else old_selection
+                    ),
+                    same_menu=focus_source_same_menu,
                     explicit_index=position,
                 )
                 if self.menu_list.GetSelection() != target:
@@ -3097,10 +3545,10 @@ class MainWindow(wx.Frame):
             if len(items) > 0:
                 self.menu_list.SetSelection(
                     resolve_menu_focus_index(
-                        [],
+                        focus_source_ids,
                         item_ids,
-                        0,
-                        same_menu=False,
+                        focus_source_selection,
+                        same_menu=focus_source_same_menu,
                         explicit_index=position,
                     )
                 )
@@ -3146,21 +3594,56 @@ class MainWindow(wx.Frame):
             input_id,
         )
 
+    def on_server_remove_editbox(self, packet):
+        """Dismiss an input which authoritative server state superseded."""
+        input_id = packet.get("input_id")
+        if self.current_mode != "edit":
+            return
+        if input_id and input_id != self.current_edit_input_id:
+            return
+        self.switch_to_list_mode()
+
     def on_server_clear_ui(self, packet):
-        """Handle clear_ui packet from server."""
-        self.cleanup_voice_chat(send_leave=False, announce=False)
-        self.current_table_context_id = ""
+        """Clear server-owned menus and inputs without leaving their context."""
         # Clear menu
         self.menu_list.Clear()
         self.current_menu_id = None
+        self.current_menu_item_ids = []
+        self.current_menu_item_read_only = []
+        self.current_menu_item_copy_directives = []
+        focus_contexts = getattr(self, "_menu_focus_contexts", None)
+        if focus_contexts is not None:
+            focus_contexts.clear()
         # Switch to list mode if in edit mode
         if self.current_mode == "edit":
             self.switch_to_list_mode()
-        # Remove all playlists when leaving game
-        self.sound_manager.remove_all_playlists()
-        # Stop music and ambience when leaving game
-        self.sound_manager.stop_music(fade=True)
-        self.sound_manager.stop_ambience(force=False)
+
+    def reset_runtime_for_session(self):
+        """Retire all device-local state before accepting a new session."""
+        self.cleanup_voice_chat(send_leave=False, announce=False)
+        self.voice_host_muted = False
+        self.voice_manager.clear_voice_settings()
+        self.current_table_context_id = ""
+        self.sound_manager.stop_all(fade_ms=800)
+        self.on_server_clear_ui({})
+
+    def on_voice_settings(self, packet):
+        """Apply one full server-owned voice settings snapshot."""
+        if str(packet.get("context_id") or "") != self.current_table_context_id:
+            return
+        self._apply_voice_settings(packet)
+
+    def _apply_voice_settings(self, settings):
+        if str(settings.get("context_id") or "") != self.current_table_context_id:
+            return
+        host_muted = self.voice_manager.apply_voice_settings(settings)
+        if host_muted is None:
+            return
+        self.voice_host_muted = host_muted
+        if host_muted:
+            self.voice_mic_toggle_pending = None
+            self.voice_mic_enabled = False
+        self.update_voice_ui()
 
     def on_server_game_list(self, packet):
         """Handle game_list packet from server."""
@@ -3213,7 +3696,7 @@ class MainWindow(wx.Frame):
         preferences = self._load_preferences()
 
         # Update muted buffers
-        preferences["muted_buffers"] = sorted(self.buffer_system.get_muted_buffers())
+        preferences["muted_buffers"] = self.buffer_system.get_muted_buffers_in_order()
 
         # Save
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -3243,6 +3726,5 @@ class MainWindow(wx.Frame):
         # Stop looping audio before the window closes.
         self.cleanup_voice_chat(send_leave=False, announce=False)
         self.current_table_context_id = ""
-        self.sound_manager.stop_music(fade=False)
-        self.sound_manager.stop_ambience(force=True)
+        self.sound_manager.stop_all(fade_ms=0)
         self.Close()

@@ -15,7 +15,7 @@ from ..base import Game, Player, GameOptions
 from ..registry import register_game
 from ...game_utils.actions import Action, ActionSet, Visibility
 from ...game_utils.bot_helper import BotHelper
-from ...game_utils.dice import roll_dice
+from ...game_utils.dice import random_dice_throw_sound, roll_dice
 from ...game_utils.game_result import GameResult, PlayerResult
 from ...game_utils.options import IntOption, option_field
 from ...messages.localization import Localization
@@ -191,7 +191,8 @@ class TradeoffGame(Game):
 
             payload = dict(kwargs)
             if not is_actor:
-                payload["player"] = actor.name
+                payload["player"] = actor
+            payload = self._resolve_broadcast_kwargs(user.locale, payload)
             user.speak_l(key, buffer="game", **payload)
 
     def _broadcast_global_l(
@@ -1119,7 +1120,7 @@ class TradeoffGame(Game):
 
             user = self.get_user(p)
             if user:
-                user.play_sound("game_pig/roll.ogg")
+                user.play_sound(random_dice_throw_sound())
                 dice_str = Localization.format_list(
                     user.locale, [str(d) for d in tp.rolled_dice]
                 )
@@ -1249,9 +1250,9 @@ class TradeoffGame(Game):
             if not user:
                 continue
             is_actor = listener.id == actor.id
-            payload: dict[str, int | str] = {"points": total_points}
+            payload: dict[str, object] = {"points": total_points}
             if not is_actor:
-                payload["player"] = actor.name
+                payload["player"] = actor
 
             if sets:
                 set_descriptions = [
@@ -1271,6 +1272,7 @@ class TradeoffGame(Game):
                     key = "tradeoff-you-scored" if is_actor else "tradeoff-player-scored"
             else:
                 key = "tradeoff-you-no-sets" if is_actor else "tradeoff-no-sets"
+            payload = self._resolve_broadcast_kwargs(user.locale, payload)
             user.speak_l(key, buffer="game", **payload)
 
     def _end_game(self) -> None:
@@ -1324,22 +1326,25 @@ class TradeoffGame(Game):
         )
         final_scores = {p.name: self._get_player_score(p.name) for p in sorted_players}
         winner = sorted_players[0] if sorted_players else None
+        winner_score = self._get_player_score(winner.name) if winner else 0
+        winner_ids = [
+            player.id
+            for player in sorted_players
+            if winner and self._get_player_score(player.name) == winner_score
+        ]
 
         return GameResult(
             game_type=self.get_type(),
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot and not p.replaced_human,
-                )
+                PlayerResult.from_player(p)
                 for p in active_players
             ],
             custom_data={
                 "winner_name": winner.name if winner else None,
-                "winner_score": self._get_player_score(winner.name) if winner else 0,
+                "winner_ids": winner_ids,
+                "winner_score": winner_score,
                 "final_scores": final_scores,
                 "rounds_played": self.round,
                 "target_score": self.options.target_score,
@@ -1352,7 +1357,15 @@ class TradeoffGame(Game):
         final_scores = result.custom_data.get("final_scores", {})
         for i, (name, score) in enumerate(final_scores.items(), 1):
             points_str = Localization.get(locale, "game-points", count=score)
-            lines.append(f"{i}. {name}: {points_str}")
+            lines.append(
+                Localization.get(
+                    locale,
+                    "leaderboard-score-entry",
+                    rank=i,
+                    player=name,
+                    value=points_str,
+                )
+            )
         return lines
 
     # ==========================================================================

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any
 
+from ..chat_channels import normalize_global_chat_channel
+
 
 class DiceKeepingStyle(Enum):
     """Dice keeping style preference."""
@@ -33,7 +35,7 @@ class PrefMeta:
     category: str
     label: str  # Fluent key; receives $status (bool) or $choice (menu)
     change_msg: str  # Fluent key for the change announcement
-    description: str = ""  # Fluent key spoken on space
+    description: str = ""  # Fluent key exposed as menu help
     kind: str = "bool"  # "bool" or "menu"
     default: Any = None
     choices: list[tuple[str, str]] | None = None  # (value, fluent_key)
@@ -104,12 +106,14 @@ class UserPreferences:
 
     # Social preferences
     mute_global_chat: bool = False
+    global_chat_channel: str | None = None
     mute_table_chat: bool = False
     notify_table_created: bool = True  # Notify when a new table is created
-    notify_user_presence: bool = False # Notify when normal users connect/disconnect
-    notify_friend_presence: bool = True # Notify when accepted friends connect/disconnect
+    notify_user_presence: bool = False  # Notify for non-friend users
+    notify_friend_presence: bool = True  # Notify for accepted friends
 
     # Interface preferences
+    show_menu_hints: bool = True
     invert_multiline_enter_behavior: bool = False
     play_typing_sounds: bool = True
     active_tables_filter: str = "all"  # "all", "waiting", "playing"
@@ -191,10 +195,12 @@ class UserPreferences:
             "mobile_tts_rate": self.mobile_tts_rate,
             "mobile_tts_voice": self.mobile_tts_voice,
             "mute_global_chat": self.mute_global_chat,
+            "global_chat_channel": self.global_chat_channel,
             "mute_table_chat": self.mute_table_chat,
             "notify_table_created": self.notify_table_created,
             "notify_user_presence": self.notify_user_presence,
             "notify_friend_presence": self.notify_friend_presence,
+            "show_menu_hints": self.show_menu_hints,
             "invert_multiline_enter_behavior": self.invert_multiline_enter_behavior,
             "play_typing_sounds": self.play_typing_sounds,
             "active_tables_filter": self.active_tables_filter,
@@ -227,10 +233,14 @@ class UserPreferences:
             mobile_tts_rate=data.get("mobile_tts_rate", 100),
             mobile_tts_voice=data.get("mobile_tts_voice", ""),
             mute_global_chat=data.get("mute_global_chat", False),
+            global_chat_channel=normalize_global_chat_channel(
+                data.get("global_chat_channel")
+            ),
             mute_table_chat=data.get("mute_table_chat", False),
             notify_table_created=data.get("notify_table_created", True),
             notify_user_presence=data.get("notify_user_presence", False),
             notify_friend_presence=data.get("notify_friend_presence", True),
+            show_menu_hints=data.get("show_menu_hints", True),
             invert_multiline_enter_behavior=data.get("invert_multiline_enter_behavior", False),
             play_typing_sounds=data.get("play_typing_sounds", True),
             active_tables_filter=data.get("active_tables_filter", "all"),

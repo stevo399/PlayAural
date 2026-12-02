@@ -1,5 +1,34 @@
-function isActionable(item) {
-  return item?.id !== null && item?.id !== undefined;
+export function isMenuItemActionable(item) {
+  return typeof item?.id === "string" && item.id.length > 0 && item.read_only !== true;
+}
+
+export function normalizeServerMenuItems(items) {
+  return (Array.isArray(items) ? items : []).map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        text: typeof item === "string" ? item : "",
+        id: null,
+        read_only: true,
+        sound: "",
+        copyDirective: null,
+        copyDirectivePresent: false,
+      };
+    }
+    const copyDirectivePresent = Object.prototype.hasOwnProperty.call(
+      item,
+      "copy_directive",
+    );
+    const itemId = typeof item.id === "string" && item.id ? item.id : null;
+    return {
+      text: String(item?.text ?? item?.label ?? ""),
+      id: itemId,
+      read_only: item?.read_only === true || !itemId,
+      sound: item?.sound || "",
+      selectionValue: item?.selectionValue ?? item?.selection_value ?? null,
+      copyDirective: copyDirectivePresent ? item.copy_directive : null,
+      copyDirectivePresent,
+    };
+  });
 }
 
 function normalizeForSearch(value) {
@@ -36,7 +65,7 @@ export function createMenuView({
 
   function menuStructureSnapshot(menu) {
     const itemsSnapshot = (menu.items || [])
-      .map((item) => `${item?.id ?? ""}|${item?.text ?? ""}|${item?.sound ?? ""}`)
+      .map((item) => `${item?.id ?? ""}|${item?.text ?? ""}|${item?.sound ?? ""}|${item?.read_only === true ? "1" : "0"}`)
       .join("||");
     return [
       menu.menuId ?? "",
@@ -168,8 +197,7 @@ export function createMenuView({
     if (!item) {
       return;
     }
-    if (!isActionable(item)) {
-      onBoundaryRepeat?.(item.text);
+    if (!isMenuItemActionable(item)) {
       return;
     }
     if (onActivateSound) {
@@ -184,8 +212,7 @@ export function createMenuView({
       return;
     }
     setSelection(index, { playSound: false });
-    if (!isActionable(item)) {
-      onBoundaryRepeat?.(item.text);
+    if (!isMenuItemActionable(item)) {
       return;
     }
     if (onActivateSound) {
@@ -213,7 +240,7 @@ export function createMenuView({
 
   function contextAction(index) {
     const item = itemAt(index);
-    if (!isActionable(item)) {
+    if (!isMenuItemActionable(item)) {
       return;
     }
     setSelection(index, { playSound: false });
@@ -306,7 +333,7 @@ export function createMenuView({
     }
 
     menu.items.forEach((item, index) => {
-      const actionable = isActionable(item);
+      const actionable = isMenuItemActionable(item);
       const li = document.createElement("li");
       li.id = currentOptionId(index);
       li.className = "menu-item";

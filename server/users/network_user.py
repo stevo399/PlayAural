@@ -2,9 +2,17 @@
 
 from typing import Any, TYPE_CHECKING
 
-from .base import User, MenuItem, EscapeBehavior, generate_uuid
+from .base import (
+    User,
+    MenuItem,
+    EscapeBehavior,
+    generate_uuid,
+    validate_menu_focus_context_id,
+)
+from ..gender import Gender, normalize_gender, require_gender
 from .preferences import UserPreferences
 from ..messages.localization import Localization
+from ..audio import AudioCommand
 
 if TYPE_CHECKING:
     from ..network.websocket_server import ClientConnection
@@ -32,12 +40,14 @@ class NetworkUser(User):
         username: str,
         locale: str,
         connection: "ClientConnection",
-        client_type: str = "python",  # Default to python client for legacy compatibility
+        client_type: str = "python",
         client_platform: str = "",
         uuid: str | None = None,
         preferences: UserPreferences | None = None,
         trust_level: int = 1,
         approved: bool = False,
+        session_handover_pending: bool = False,
+        gender: Gender | str = Gender.UNSPECIFIED,
     ):
         self._uuid = uuid or generate_uuid()
         self._username = username
@@ -48,12 +58,15 @@ class NetworkUser(User):
         self._preferences = preferences or UserPreferences()
         self._trust_level = trust_level
         self._approved = approved
+        self._gender = normalize_gender(gender)
+        self._active = True
+        self._session_handover_pending = session_handover_pending
         self._message_queue: list[dict[str, Any]] = []
 
         # Track current UI state for session resumption
         self._current_menus: dict[str, dict[str, Any]] = {}
         self._current_editboxes: dict[str, dict[str, Any]] = {}
-        self._current_music: dict[str, Any] | None = None
+        self._audio_sequence = 0
         # The menu_id of the last menu packet queued for this client, or None
         # when a non-menu UI (editbox, clear_ui) has taken the screen since.
         # Clients display one menu at a time, so this is what the client is
@@ -82,7 +95,7 @@ class NetworkUser(User):
 
     def set_locale(self, locale: str) -> None:
         """Set the user's locale."""
-        self._locale = locale
+        self._locale = Localization.resolve_locale(locale, fallback=self._locale)
 
     @property
     def trust_level(self) -> int:
@@ -101,6 +114,15 @@ class NetworkUser(User):
         self._trust_level = trust_level
 
     @property
+    def gender(self) -> Gender:
+        """Return the live account gender."""
+        return self._gender
+
+    def set_gender(self, gender: Gender | str) -> None:
+        """Synchronize the live session after an account gender change."""
+        self._gender = require_gender(gender)
+
+    @property
     def preferences(self) -> UserPreferences:
         return self._preferences
 
@@ -112,9 +134,46 @@ class NetworkUser(User):
     def connection(self) -> "ClientConnection":
         return self._connection
 
+    @property
+    def active(self) -> bool:
+        """Whether this runtime user still owns a live account session."""
+        return self._active
+
+    def deactivate(self) -> None:
+        """Retire this runtime user and discard unsent session output."""
+        self._active = False
+        self._session_handover_pending = False
+        self._message_queue.clear()
+        self._current_menus.clear()
+        self._current_editboxes.clear()
+        self._last_menu_packet_id = None
+        self._next_menu_focus_restore_context_id = None
+        self._runtime_audio_states = {}
+
+    @property
+    def session_handover_pending(self) -> bool:
+        """Whether a forced login screen still precedes live state restore."""
+        return self._session_handover_pending
+
+    def complete_session_handover(self) -> None:
+        """Mark deferred live-session restoration as complete."""
+        self._session_handover_pending = False
+
     def _queue_packet(self, packet: dict[str, Any]) -> None:
         """Queue a packet to be sent to the client."""
+        if not self._active:
+            return
         self._message_queue.append(packet)
+
+    def queue_protocol_packet(self, packet: dict[str, Any]) -> None:
+        """Queue an already-validated protocol packet in normal stream order.
+
+        Most packets are produced by higher-level ``User`` methods. Server
+        lifecycle services occasionally need to enqueue a protocol response
+        directly, and must not bypass table-context or UI packets that are
+        already waiting for the same client.
+        """
+        self._queue_packet(packet)
 
     def get_queued_messages(self) -> list[dict[str, Any]]:
         """Get and clear the message queue.
@@ -127,6 +186,9 @@ class NetworkUser(User):
         to police their own rebuild calls. All non-menu packets, and menus with
         distinct ids, pass through untouched and in order.
         """
+        if not self._active:
+            self._message_queue.clear()
+            return []
         messages = self._message_queue
         self._message_queue = []
 
@@ -143,14 +205,34 @@ class NetworkUser(User):
                 menu_id = packet.get("menu_id")
                 if menu_id is not None:
                     last_menu_index[menu_id] = i
-                    if (
+                    has_explicit_index = (
                         packet.get("selection_id") is not None
                         or packet.get("position") is not None
+                    )
+                    context_fields = (
+                        "capture_focus_context_id",
+                        "restore_focus_context_id",
+                    )
+                    if has_explicit_index or any(
+                        packet.get(field) is not None for field in context_fields
                     ):
-                        last_focus[menu_id] = {
-                            "selection_id": packet.get("selection_id"),
-                            "position": packet.get("position"),
-                        }
+                        focus = last_focus.setdefault(
+                            menu_id,
+                            {
+                                "selection_id": None,
+                                "position": None,
+                                "capture_focus_context_id": None,
+                                "restore_focus_context_id": None,
+                            },
+                        )
+                    else:
+                        continue
+                    if has_explicit_index:
+                        focus["selection_id"] = packet.get("selection_id")
+                        focus["position"] = packet.get("position")
+                    for field in context_fields:
+                        if packet.get(field) is not None:
+                            focus[field] = packet[field]
 
         if not last_menu_index:
             return messages
@@ -163,26 +245,49 @@ class NetworkUser(User):
                     if last_menu_index.get(menu_id) != i:
                         continue  # superseded by a later repaint of the same menu
                     focus = last_focus.get(menu_id)
-                    if (
-                        focus is not None
-                        and packet.get("selection_id") is None
-                        and packet.get("position") is None
-                    ):
-                        # Carry the batch's latest explicit focus onto the
-                        # surviving repaint without mutating the original packet.
-                        packet = {**packet}
-                        if focus["selection_id"] is not None:
-                            packet["selection_id"] = focus["selection_id"]
-                        if focus["position"] is not None:
-                            packet["position"] = focus["position"]
+                    if focus is not None:
+                        inherited: dict[str, Any] = {}
+                        if (
+                            packet.get("selection_id") is None
+                            and packet.get("position") is None
+                        ):
+                            if focus["selection_id"] is not None:
+                                inherited["selection_id"] = focus["selection_id"]
+                            if focus["position"] is not None:
+                                inherited["position"] = focus["position"]
+                        for field in (
+                            "capture_focus_context_id",
+                            "restore_focus_context_id",
+                        ):
+                            if packet.get(field) is None and focus[field] is not None:
+                                inherited[field] = focus[field]
+                        if inherited:
+                            # Carry independent one-shot directives without
+                            # mutating the original queued packet.
+                            packet = {**packet, **inherited}
             coalesced.append(packet)
         return coalesced
 
-    def speak(self, text: str, buffer: str = "misc") -> None:
+    def speak(
+        self,
+        text: str,
+        buffer: str = "misc",
+        *,
+        history: bool = True,
+    ) -> None:
         packet = {"type": "speak", "text": text, "buffer": buffer}
+        if not history:
+            packet["history"] = False
         self._queue_packet(packet)
 
-    def speak_l(self, message_id: str, buffer: str = "misc", **kwargs) -> None:
+    def speak_l(
+        self,
+        message_id: str,
+        buffer: str = "misc",
+        *,
+        history: bool = True,
+        **kwargs,
+    ) -> None:
         """
         Send a localized message with params.
         Attempts server-side translation first, but sends raw key and params
@@ -198,55 +303,32 @@ class NetworkUser(User):
             "params": kwargs,    # The params for client-side functionality
             "buffer": buffer,
         }
+        if not history:
+            packet["history"] = False
 
         self._queue_packet(packet)
 
-    def play_sound(
-        self, name: str, volume: int = 100, pan: int = 0, pitch: int = 100
-    ) -> None:
-        self._queue_packet(
-            {
-                "type": "play_sound",
-                "name": name,
-                "volume": volume,
-                "pan": pan,
-                "pitch": pitch,
-            }
-        )
-
-    def play_music(self, name: str, looping: bool = True) -> None:
-        self._current_music = {"name": name, "looping": looping}
-        self._queue_packet(
-            {
-                "type": "play_music",
-                "name": name,
-                "looping": looping,
-            }
-        )
-
-    def stop_music(self) -> None:
-        self._current_music = None
-        self._queue_packet({"type": "stop_music"})
-
-    def play_ambience(self, loop: str, intro: str = "", outro: str = "") -> None:
-        self._queue_packet(
-            {
-                "type": "play_ambience",
-                "intro": intro,
-                "loop": loop,
-                "outro": outro,
-            }
-        )
-
-    def stop_ambience(self) -> None:
-        self._queue_packet({"type": "stop_ambience"})
+    def send_audio_command(self, command: AudioCommand) -> None:
+        """Queue an ordered command from the unified audio protocol."""
+        if not self._active:
+            return
+        self._record_audio_command(command)
+        self._audio_sequence += 1
+        packet = command.to_packet()
+        packet["sequence"] = self._audio_sequence
+        self._queue_packet(packet)
 
     def _convert_items(self, items: list[str | MenuItem]) -> list[str | dict]:
-        """Convert MenuItem objects to dicts for JSON serialization."""
+        """Render menu hints and convert rows for JSON serialization."""
         result = []
         for item in items:
             if isinstance(item, MenuItem):
-                result.append(item.to_dict())
+                result.append(
+                    item.to_dict(
+                        locale=self.locale,
+                        show_description=self.preferences.show_menu_hints,
+                    )
+                )
             else:
                 result.append(item)
         return result
@@ -263,9 +345,16 @@ class NetworkUser(User):
         grid_enabled: bool = False,
         grid_height: int = 0,
         grid_width: int = 1,
+        capture_focus_context_id: str | None = None,
     ) -> None:
+        if capture_focus_context_id is not None:
+            capture_focus_context_id = validate_menu_focus_context_id(
+                capture_focus_context_id
+            )
         converted_items = self._convert_items(items)
         escape_str = escape_behavior.value
+
+        restore_focus_context_id = self._consume_menu_focus_restore_context()
 
         state = {
             "items": converted_items,
@@ -286,6 +375,8 @@ class NetworkUser(User):
         if (
             position is None
             and selection_id is None
+            and capture_focus_context_id is None
+            and restore_focus_context_id is None
             and menu_id == self._last_menu_packet_id
             and previous is not None
             and _menu_content(previous) == _menu_content(state)
@@ -311,6 +402,10 @@ class NetworkUser(User):
             packet["position"] = position - 1
         if selection_id is not None:
             packet["selection_id"] = selection_id
+        if capture_focus_context_id:
+            packet["capture_focus_context_id"] = capture_focus_context_id
+        if restore_focus_context_id:
+            packet["restore_focus_context_id"] = restore_focus_context_id
         self._last_menu_packet_id = menu_id
         self._queue_packet(packet)
 
@@ -326,11 +421,13 @@ class NetworkUser(User):
         grid_width: int = 1,
     ) -> None:
         converted_items = self._convert_items(items)
+        restore_focus_context_id = self._consume_menu_focus_restore_context()
 
         previous = self._current_menus.get(menu_id)
         if (
             position is None
             and selection_id is None
+            and restore_focus_context_id is None
             and menu_id == self._last_menu_packet_id
             and previous is not None
             and previous.get("items") == converted_items
@@ -360,6 +457,8 @@ class NetworkUser(User):
             packet["position"] = position - 1
         if selection_id is not None:
             packet["selection_id"] = selection_id
+        if restore_focus_context_id:
+            packet["restore_focus_context_id"] = restore_focus_context_id
         self._last_menu_packet_id = menu_id
         self._queue_packet(packet)
 
@@ -412,12 +511,16 @@ class NetworkUser(User):
 
     def remove_editbox(self, input_id: str) -> None:
         self._current_editboxes.pop(input_id, None)
-        # There's no explicit remove_editbox packet, showing a menu will replace it
+        # The client may have had an overlay above the last recorded menu, so
+        # the first replacement menu must never be content-diff suppressed.
+        self._last_menu_packet_id = None
+        self._queue_packet({"type": "remove_editbox", "input_id": input_id})
 
     def clear_ui(self) -> None:
         self._current_menus.clear()
         self._current_editboxes.clear()
         self._last_menu_packet_id = None
+        self._next_menu_focus_restore_context_id = None
         self._queue_packet({"type": "clear_ui"})
 
     def set_table_context(self, table_id: str) -> None:

@@ -11,6 +11,7 @@ from ...game_utils.action_guard_mixin import ActionGuardMixin
 from ...game_utils.actions import Action, ActionSet, MenuInput, Visibility
 from ...game_utils.bot_helper import BotHelper
 from ...game_utils.cards import Card, Deck, card_name
+from ...game_utils.dice import random_dice_throw_sound
 from ...game_utils.game_result import GameResult, PlayerResult
 from ...game_utils.options import IntOption, option_field
 from ...messages.localization import Localization
@@ -263,7 +264,6 @@ SOUND_MOD_DRAW = "game_cards/draw3.ogg"
 SOUND_MOD_CONTROL = "game_cards/play3.ogg"
 SOUND_MOD_ENEMY = "game_cards/play4.ogg"
 SOUND_MOD_ENDGAME = "game_cards/draw4.ogg"
-SOUND_TARGET_17 = "game_pig/roll.ogg"
 SOUND_TARGET_24 = "game_cards/shuffle2.ogg"
 SOUND_TARGET_27 = "game_cards/shuffle3.ogg"
 SOUND_MOD_REFRESH = "game_cards/shuffle1.ogg"
@@ -595,6 +595,8 @@ class TwentyOneGame(ActionGuardMixin, Game):
                     prompt="twentyone-select-change-card",
                     options="_options_for_play_modifier",
                     bot_select="_bot_select_play_modifier",
+                    option_label="_modifier_option_label",
+                    option_description="_modifier_option_description",
                 ),
                 show_in_actions_menu=False,
             )
@@ -795,7 +797,7 @@ class TwentyOneGame(ActionGuardMixin, Game):
             if participant is exclude:
                 continue
             locale = self._player_locale(participant)
-            kwargs = args_for_locale(locale)
+            kwargs = self._resolve_broadcast_kwargs(locale, args_for_locale(locale))
             localized = Localization.get(locale, message_id, **kwargs)
             if hasattr(self, "record_transcript_event"):
                 self.record_transcript_event(participant, localized, buffer)
@@ -814,7 +816,9 @@ class TwentyOneGame(ActionGuardMixin, Game):
     ) -> None:
         """Personalized broadcast with per-recipient localized kwargs."""
         actor_locale = self._player_locale(actor)
-        actor_kwargs = args_for_locale(actor_locale)
+        actor_kwargs = self._resolve_broadcast_kwargs(
+            actor_locale, args_for_locale(actor_locale)
+        )
         actor_text = Localization.get(actor_locale, personal_message_id, **actor_kwargs)
         if hasattr(self, "record_transcript_event"):
             self.record_transcript_event(actor, actor_text, buffer)
@@ -826,15 +830,15 @@ class TwentyOneGame(ActionGuardMixin, Game):
             if participant is actor:
                 continue
             locale = self._player_locale(participant)
-            kwargs = args_for_locale(locale)
-            localized = Localization.get(
-                locale, others_message_id, player=actor.name, **kwargs
+            kwargs = self._resolve_broadcast_kwargs(
+                locale, {**args_for_locale(locale), "player": actor}
             )
+            localized = Localization.get(locale, others_message_id, **kwargs)
             if hasattr(self, "record_transcript_event"):
                 self.record_transcript_event(participant, localized, buffer)
             user = self.get_user(participant)
             if user:
-                user.speak_l(others_message_id, buffer=buffer, player=actor.name, **kwargs)
+                user.speak_l(others_message_id, buffer=buffer, **kwargs)
 
     def _broadcast_personal_l(
         self,
@@ -872,24 +876,53 @@ class TwentyOneGame(ActionGuardMixin, Game):
         p = player if isinstance(player, TwentyOnePlayer) else None
         if not p:
             return []
+        return [str(index) for index in range(1, len(p.modifiers) + 1)]
+
+    def _modifier_option_label(self, player: Player, option_value: str) -> str:
+        p = player if isinstance(player, TwentyOnePlayer) else None
+        choice_number = self._parse_modifier_option(option_value)
+        if not p or choice_number is None:
+            return option_value
+        choice_index = choice_number - 1
+        if choice_index < 0 or choice_index >= len(p.modifiers):
+            return option_value
+        label = self._render_modifier(
+            self._player_locale(p),
+            p.modifiers[choice_index],
+        )
+        return f"{choice_number}: {label}"
+
+    def _modifier_option_description(
+        self,
+        player: Player,
+        option_value: str,
+    ) -> str | None:
+        p = player if isinstance(player, TwentyOnePlayer) else None
+        choice_number = self._parse_modifier_option(option_value)
+        if not p or choice_number is None:
+            return None
+        choice_index = choice_number - 1
+        if choice_index < 0 or choice_index >= len(p.modifiers):
+            return None
         locale = self._player_locale(p)
-        options: list[str] = []
-        for display_index, modifier in enumerate(p.modifiers, start=1):
-            label = self._render_modifier(locale, modifier)
-            description = self._modifier_help(locale, modifier)
-            reason = self._modifier_unplayable_reason(p, modifier, locale)
-            if description:
-                description = self._menu_help_text(label, description)
-            if reason:
-                unavailable = Localization.get(
-                    locale, "twentyone-change-card-unavailable", reason=reason
-                )
-                description = f"{description} - {unavailable}" if description else unavailable
-            if description:
-                options.append(f"{display_index}:{label} - {description}")
-            else:
-                options.append(f"{display_index}:{label}")
-        return options
+        modifier = p.modifiers[choice_index]
+        label = self._render_modifier(locale, modifier)
+        description = self._modifier_help(locale, modifier)
+        if description:
+            description = self._menu_help_text(label, description)
+        reason = self._modifier_unplayable_reason(p, modifier, locale)
+        if reason:
+            unavailable = Localization.get(
+                locale,
+                "twentyone-change-card-unavailable",
+                reason=reason,
+            )
+            return (
+                f"{description} - {unavailable}"
+                if description
+                else unavailable
+            )
+        return description or None
 
     def _bot_select_play_modifier(self, player: Player, options: list[str]) -> str | None:
         p = player if isinstance(player, TwentyOnePlayer) else None
@@ -898,16 +931,13 @@ class TwentyOneGame(ActionGuardMixin, Game):
         modifier = self._bot_choose_modifier_to_play(p)
         if not modifier:
             return None
-        for index, held_modifier in enumerate(p.modifiers):
+        for index, held_modifier in enumerate(p.modifiers, start=1):
             if held_modifier != modifier:
                 continue
             if not self._is_single_modifier_playable(p, held_modifier):
                 continue
-            option_prefix = f"{index + 1}:"
-            return next(
-                (option for option in options if option.startswith(option_prefix)),
-                None,
-            )
+            option_value = str(index)
+            return option_value if option_value in options else None
         return None
 
     @staticmethod
@@ -918,11 +948,9 @@ class TwentyOneGame(ActionGuardMixin, Game):
         except (ValueError, IndexError):
             return None
 
-    def _request_action_input(self, action: Action, player: Player) -> None:
-        super()._request_action_input(action, player)
+    def _on_action_menu_input_opened(self, action: Action, player: Player) -> None:
+        super()._on_action_menu_input_opened(action, player)
         if action.id != "play_modifier":
-            return
-        if self._pending_actions.get(player.id) != action.id:
             return
         p = player if isinstance(player, TwentyOnePlayer) else None
         if not p:
@@ -1930,7 +1958,7 @@ class TwentyOneGame(ActionGuardMixin, Game):
 
     def _play_target_change_sound(self, modifier: str) -> None:
         if modifier == MODIFIER_TARGET_17:
-            self.play_sound(SOUND_TARGET_17, volume=75)
+            self.play_sound(random_dice_throw_sound(), volume=75)
             return
         if modifier == MODIFIER_TARGET_24:
             self.play_sound(SOUND_TARGET_24, volume=75)
@@ -1938,14 +1966,14 @@ class TwentyOneGame(ActionGuardMixin, Game):
         if modifier == MODIFIER_TARGET_27:
             self.play_sound(SOUND_TARGET_27, volume=75)
             return
-        self.play_sound(SOUND_TARGET_17, volume=75)
+        self.play_sound(random_dice_throw_sound(), volume=75)
 
     def _play_target_reminder_sound(self, player: TwentyOnePlayer) -> None:
         target = self._current_target()
         if target == 21:
             return
         if target == 17:
-            self._play_sound_for_player(player, SOUND_TARGET_17, volume=60)
+            self._play_sound_for_player(player, random_dice_throw_sound(), volume=60)
             return
         if target == 24:
             self._play_sound_for_player(player, SOUND_TARGET_24, volume=60)
@@ -3659,6 +3687,7 @@ class TwentyOneGame(ActionGuardMixin, Game):
     def build_game_result(self) -> GameResult:
         players = [p for p in self.players if isinstance(p, TwentyOnePlayer) and not p.is_spectator]
         winner = max(players, key=lambda p: p.hp, default=None)
+        winner_ids = [p.id for p in players if winner and p.hp == winner.hp]
         final_hp = {p.name: p.hp for p in players}
 
         return GameResult(
@@ -3666,15 +3695,12 @@ class TwentyOneGame(ActionGuardMixin, Game):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot,
-                )
+                PlayerResult.from_player(p)
                 for p in players
             ],
             custom_data={
                 "winner_name": winner.name if winner else None,
+                "winner_ids": winner_ids,
                 "winner_hp": winner.hp if winner else 0,
                 "final_hp": final_hp,
                 "rounds_played": self.round_number,

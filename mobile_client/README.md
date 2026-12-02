@@ -2,7 +2,9 @@
 
 The PlayAural mobile client is an Android-first Expo and React Native application for the PlayAural multiplayer game platform. It uses the same WebSocket protocol and sound directory layout as the other clients while providing self-voicing navigation, gesture-driven gameplay, and accessible text entry for mobile devices.
 
-The mobile client is part of PlayAural and is licensed under the **GNU GENERAL PUBLIC LICENSE**.
+PlayAural-authored mobile-client software is licensed under the **GNU General
+Public License, version 3 or any later version**. Third-party code and assets retain their own
+terms; see [License](#license).
 
 ## Current Scope
 
@@ -16,13 +18,14 @@ The mobile client focuses on:
 
 ## Features
 
-- Self-voicing gesture navigation for menus, game actions, chat, and message history
+- Self-voicing gesture navigation for menus, game actions, chat, and filtered message history
+- Selectable All, Chat, Private Messages, Game, System, and Misc history buffers with per-buffer speech and notification muting
 - Real mobile identity on the server with `client: "mobile"`
 - Touch-client game menus shared with the web client through server-side capability checks
 - Login, registration, password reset, saved credentials, and auto-login
 - Local configuration storage with AsyncStorage
 - Credential storage with SecureStore
-- Bundled sound pack playback with music fades, ambience, sound effects, and positional audio
+- Bundled sound pack playback with music fades, seamless ambience stems, atomic multi-stage sound effects, and native Steam Audio HRTF for positioned sources
 - Mobile-specific TTS voice, engine, and rate preferences with safe device fallback
 - Server-synchronized account preferences
 - LiveKit-based table voice chat integrated with the shared server authorization flow
@@ -39,14 +42,24 @@ mobile_client/
 |-- locales/
 |   |-- en/client.json
 |   `-- vi/client.json
+|-- native/
+|   `-- android/BoardViewportManager.kt
+|-- modules/
+|   `-- playaural-spatial-audio/
+|       |-- android/
+|       |-- ios/
+|       `-- src/
 |-- scripts/
-|   `-- generate-sound-manifest.mjs
+|   |-- generate-sound-manifest.mjs
+|   `-- verify-steam-audio-sdk.mjs
 |-- sounds/
 |-- src/
 |   |-- app/
 |   |-- audio/
 |   |-- generated/
 |   |-- gestures/
+|   |   |-- SelfVoicingGestureRecognizer.ts
+|   |   `-- useSelfVoicingGestures.ts
 |   |-- i18n/
 |   |-- network/
 |   |-- state/
@@ -61,7 +74,7 @@ The `sounds/` directory intentionally mirrors the desktop sound-pack layout. A s
 
 - Node.js LTS
 - npm
-- Android device, emulator, or browser for web-runtime testing
+- Android device, emulator, iOS device, simulator, or browser for runtime testing
 - EAS CLI for cloud Android builds
 - Optional: Android Debug Bridge (`adb`) for USB port forwarding
 
@@ -73,6 +86,12 @@ Install dependencies:
 cd mobile_client
 cmd /c npm install
 ```
+
+Installation is intentionally fail-closed. The `postinstall` chain verifies the
+pinned Steam Audio SDK version, checksums, Android ELF architectures and 16 KiB
+load alignment, then applies and verifies the guarded Expo Audio, Expo Speech,
+and LiveKit routing patches. An install failure must be investigated; do not
+skip the scripts for a release build.
 
 Generate the bundled sound manifest after changing `sounds/`:
 
@@ -86,7 +105,119 @@ Run TypeScript validation:
 cmd /c npm run typecheck
 ```
 
+Run the spatial-audio protocol, native lifecycle, source-budget, routing, and
+SDK-integrity tests:
+
+```bash
+cmd /c npm run test:audio-lifecycle
+cmd /c npm run test:android-audio-routing
+cmd /c npm run test:licenses
+cmd /c npm run verify:native-spatial-audio
+```
+
+Run the deterministic self-voicing gesture recognizer tests:
+
+```bash
+cmd /c npm run test:gestures
+```
+
+Run the speech lifecycle, announcement ordering, accessibility handoff, and
+native dependency guard tests:
+
+```bash
+cmd /c npm run test:tts
+```
+
+Native speech waits for engine readiness and serializes interruptions. Failed
+bindings and missing start callbacks receive bounded recovery; completion uses
+native playback state rather than a text-length timeout. Recovery budgets are
+injectable through `NativeSpeechDriver` because the native speech API exposes
+no binding deadline. A failed voice retries with the current engine's default;
+a still-silent Android engine falls back across a bounded, dynamically
+discovered set of installed engines, preferring system engines without fixed
+package names. A fallback changes runtime output only and never overwrites the
+saved engine or voice preference. Engine names, voices, language support, and
+input limits come from device capabilities or user preferences.
+
+When self-voicing is off, server announcements never enter native TTS. Android
+publishes them through alternating polite accessibility live regions, Web uses
+the matching `aria-live` behavior, and iOS queues them through VoiceOver. The
+active screen reader therefore owns voice, rate, queueing, and interruption;
+focus or activation clears the app's pending live-region content. Screen-reader
+detection never changes the saved self-voicing preference.
+
+All editable surfaces use the shared `NativeTextInput` bridge. Android keeps
+live edits in the native field and reports them to React state without writing
+the same value back on every keystroke; this preserves normal TalkBack typing
+feedback on affected TalkBack releases. Intentional application changes such
+as clearing chat, restoring credentials, and opening a server edit box still
+synchronize through the component's `value` prop. Do not bypass this component
+with a controlled React Native `TextInput`.
+
+The `postinstall` script applies a guarded Android Expo Speech lifecycle repair.
+Android must build `expo-speech` from source, as configured in `package.json`;
+its precompiled artifact does not contain the repair. See
+`patches/expo-speech/README.md` for dependency upgrade and device checks.
+
 ## Running the Client
+
+On the landing screen, choose **Language** to open the list of bundled
+languages. The current language is marked and receives initial focus. Selecting
+a language returns to the form; Back keeps the current language. Both paths
+restore focus to the Language button and preserve any text already entered.
+Community translations use English for any missing messages.
+
+The landing form scrolls on smaller screens and when the keyboard is open.
+Device safe-area insets keep controls clear of system bars and display cutouts.
+Self-voicing follows the visible control order and scrolls focused controls into
+view. During play, the menu uses the available screen space; **Help and gestures**
+contains the gesture instructions and build information. Help is also available
+from Shortcuts. Turning self-voicing off exposes the native navigation tabs.
+
+Android Back and the self-voicing Back gesture close the currently visible
+dialog or input before navigating the underlying screen. Closing Chat, History,
+or Shortcuts returns focus to the game menu. Server menus retain their own Back
+behavior across live updates, including the online user list.
+
+Game boards scroll vertically and horizontally when they exceed the available
+space. Cells keep readable text and usable touch targets at larger system font
+sizes. Self-voicing navigation brings the focused cell into view on both axes
+without waiting for scrolling before moving the cursor or speaking. With
+self-voicing off, drag in any direction; with TalkBack on, use two fingers.
+Chat, message history, and long input prompts also scroll, including when the
+keyboard is open.
+
+Android boards use a single native viewport for both axes, with the platform's
+gesture detection, inertia, clamped content bounds, and directional accessibility
+scroll actions. This avoids axis locking between nested scroll views. The Expo
+plugin copies `native/android/BoardViewportManager.kt` into the generated Android
+project during prebuild. Keep changes in that source file, and rerun prebuild
+before building. Device checks must cover curved and diagonal TalkBack two-finger
+drags, directional accessibility actions, enlarged text, self-voicing handoffs,
+and live row reflow that leaves the overall board bounds unchanged. One-finger
+tests alone do not validate screen-reader scrolling.
+
+Message history is kept only in memory, with a configurable `BufferStore`
+capacity of 500 messages per buffer by default. New messages preserve the
+focused message by identity; the oldest entries are pruned at the capacity.
+Returning to the login screen clears all buffers and the chat draft. History
+is never written to device storage and does not survive an app restart.
+The selected filter returns to All with a new login session. Muted-buffer
+choices are client settings stored in AsyncStorage, matching the desktop and
+web clients; they persist across sessions without persisting message content.
+Muting hides the selected buffer and suppresses its TTS and related notification
+audio while retaining its bounded source history. New entries from a directly
+muted source are omitted from the combined All view. Muting All suppresses
+every buffer until All is unmuted. Unmuting an individual source merges its
+retained messages back into All in their original arrival order without
+duplicating entries that were already there.
+
+Run the language-menu, landing navigation, focus visibility, and native
+text-input ownership checks with:
+
+```bash
+cmd /c npm run test:navigation
+```
 
 Start the Expo dev server:
 
@@ -105,6 +236,10 @@ npx expo start --web -c
 The web runtime is a development and testing target. Browser TTS voices can differ from Android TTS voices because the browser uses the Web Speech API while Android uses the device TTS service through Expo Speech.
 
 Voice chat UI state and server packet flow can be tested in the web runtime, but native Android routing, microphone permission behavior, and multi-finger gesture behavior still require device or emulator validation.
+
+Android self-voicing reads touch slop, double-tap timing/slop, physical swipe sampling distances, and the user's long-press timeout from the generated native `PlayAuralGestureConfiguration` module. Multi-finger gestures use the observing `PlayAuralGestureInput` module so every raw Android pointer transition and batched movement sample reaches the recognizer without depending on React Native responder touch counts. The observer never consumes the event; normal React Native input continues through the activity unchanged. Non-Android builds use the recognizer's documented platform-neutral fallbacks.
+
+Test self-voicing gestures with the system screen reader suspended. Android accessibility services that request multi-finger gestures receive three-finger input before the foreground application; enabling two-finger passthrough does not pass ordinary three-finger taps through to PlayAural. Native screen-reader mode remains available through the dedicated self-voicing toggle when TalkBack is active.
 
 ## Server Connection
 
@@ -162,6 +297,50 @@ Regenerate it whenever sound files are added, removed, or renamed:
 cmd /c npm run generate:sounds
 ```
 
+## Native Spatial Audio
+
+Positioned sounds on Android and physical iOS devices use the local
+`playaural-spatial-audio` Expo module. The module shares the canonical Cosmos C
+renderer with the desktop client: miniaudio owns the real-time source graph and
+Steam Audio 4.8.1 performs binaural HRTF rendering. It supports one-shots,
+moving stable-handle sources, pitch, independent gain and distance attenuation,
+sample-scheduled ambience intro/loop/outro stems, and finite multi-stage sound
+effects. Multi-stage effects preload every asset and use decoded frame counts
+to schedule contiguous boundaries on the native engine clock. Asset-leading or
+trailing silence is intentionally preserved, so content intended for a seamless
+transition must be authored without unwanted silence at that boundary.
+
+The official Steam Audio headers and libraries are stored under
+`../cosmos/steamaudio-sys/phonon/`. `UPSTREAM.json` pins every required Windows,
+Android, and iOS artifact by SHA-256. Android packages `armeabi-v7a`, `arm64-v8a`,
+`x86`, and `x86_64`; all checked-in Android libraries must remain 16 KiB page
+aligned. Do not replace one architecture, a header, or a license in isolation.
+Run `npm run verify:native-spatial-audio` after any SDK update.
+
+The native renderer does not choose an output device or acquire a competing
+audio-focus/session lease. Expo AV remains the application audio-focus
+coordinator, and the OS-selected wired, Bluetooth, earpiece, or speaker route is
+preserved. If the module or HRTF initialization is unavailable, positioned
+playback falls back to the existing platform renderer without changing the
+server protocol. The iOS Simulator deliberately uses that fallback because the
+official pinned iOS Steam Audio library is device-only.
+
+### Android Audio Routing Guard
+
+`npm install` applies a guarded Expo Audio native patch that prevents the
+gapless ambience playlist engine from overriding Android's selected wired,
+Bluetooth, earpiece, or speaker route. The patch is intentionally fail-closed:
+if an Expo Audio upgrade changes the affected native implementation, install
+fails so the routing behavior must be reviewed before a build can ship. Android
+autolinking also compiles Expo Audio from this guarded local source instead of
+using Expo's otherwise-unpatched precompiled artifact.
+
+Validate the installed dependency and the patch's regression cases with:
+
+```bash
+cmd /c npm run test:android-audio-routing
+```
+
 ## Local Android Builds
 
 PlayAural can be built locally on Windows without using Expo cloud builds. This is useful for fast device testing, gesture debugging, voice-chat verification, and release candidate validation before distribution.
@@ -171,9 +350,11 @@ PlayAural can be built locally on Windows without using Expo cloud builds. This 
 - Node.js LTS and npm
 - Java 17
 - Android Studio
-- Android SDK Platform 35
-- Android SDK Build-tools 35.0.0
+- Android SDK Platform 36
+- Android SDK Build-tools 36.0.0
 - Android SDK Platform-tools
+- Android NDK `27.1.12297006`
+- CMake `3.22.1`
 
 The local shell environment must expose:
 
@@ -192,7 +373,16 @@ adb version
 sdkmanager --list_installed
 ```
 
-The installed SDK list should include `platforms;android-35`, `build-tools;35.0.0`, and `platform-tools`.
+Install the native toolchain from Android Studio's SDK Manager or with:
+
+```bash
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.1.12297006" "cmake;3.22.1"
+```
+
+The installed SDK list should include those exact platform, build-tools, NDK,
+and CMake entries. The full PlayAural repository checkout is required: the
+local Expo module compiles shared source and verified SDK artifacts from the
+repository-level `cosmos/` directory.
 
 ### Generate the Native Android Project
 
@@ -201,10 +391,14 @@ The Expo project does not need the generated Android directory in version contro
 ```bash
 cd mobile_client
 cmd /c npm install
-npx expo prebuild --platform android
+cmd /c npx expo prebuild --clean --platform android
 ```
 
-This creates `mobile_client/android/` on the local machine. Treat that directory as generated build infrastructure rather than shared source.
+This creates `mobile_client/android/` on the local machine and autolinks the
+native spatial-audio module. Treat that directory as generated build
+infrastructure rather than shared source. Use `--clean` whenever native module,
+plugin, or app configuration changes so stale generated files cannot mask a
+build problem.
 
 ### Build a Local Release APK
 
@@ -212,8 +406,7 @@ From the generated Android directory:
 
 ```bash
 cd mobile_client\android
-.\gradlew.bat clean
-.\gradlew.bat assembleRelease
+.\gradlew.bat :app:assembleRelease
 ```
 
 The release APK is written to:
@@ -227,6 +420,31 @@ mobile_client\android\app\build\outputs\apk\release\app-release.apk
 If a developer needs an officially signed APK, the release keystore and signing credentials must be configured locally in the generated Android project. Do not commit keystores, signing passwords, or credential-bearing `gradle.properties` files.
 
 If local signing is not configured, Gradle can still be used for local testing builds, but release-signing setup remains a local responsibility.
+
+For a USB-connected development device, verify `adb devices`, then use
+`npx expo run:android --device` or build and install the generated debug APK.
+Native HRTF, wired/Bluetooth route preservation, audio focus, lifecycle resume,
+device performance, moving-source continuity, and multi-stage transition timing
+must be validated on physical hardware; browser and Node tests cannot substitute
+for those checks.
+
+## Local iOS Builds
+
+iOS native builds require macOS, a compatible Xcode installation, CocoaPods,
+and the same full repository checkout. Generate a clean native project and run
+on a physical arm64 device with:
+
+```bash
+cd mobile_client
+npm install
+npx expo prebuild --clean --platform ios
+npx pod-install
+npx expo run:ios --device --configuration Release
+```
+
+The generated pod links the pinned device `libphonon.a` and compiles the shared
+Cosmos/miniaudio renderer. Simulator builds compile an explicit unsupported
+stub and exercise the platform fallback instead of falsely reporting HRTF.
 
 ### Cloud Builds with EAS
 
@@ -252,6 +470,19 @@ eas build --platform android --profile production
 ```
 
 Build profiles are configured in `eas.json`. Expo app metadata is configured in `app.json`.
+EAS commands are run from `mobile_client/`, but the upload is rooted at the Git
+repository so the `cosmos/` source and SDK artifacts retain the paths expected
+by CMake and CocoaPods. The root `.easignore` excludes unrelated components and
+all generated Rust, Python, Gradle, and npm state. Before changing that file or
+the repository layout, inspect an upload with:
+
+```bash
+eas build:inspect --platform android --stage archive --profile preview --output ../.mobile_eas_stage --force
+```
+
+Confirm the archive contains `mobile_client/modules/playaural-spatial-audio/`,
+`cosmos/cosmos-audio/csrc/`, `cosmos/miniaudio-sys/miniaudio/`, and the complete
+`cosmos/steamaudio-sys/phonon/` manifest before dispatching a cloud build.
 
 ## App Identity
 
@@ -268,10 +499,20 @@ The repository tracks source files, configuration files, locale files, and the g
 
 - `mobile_client/node_modules/`
 - `mobile_client/android/`
+- `mobile_client/ios/`
+- `mobile_client/modules/*/android/.cxx/`
+- `mobile_client/modules/*/android/build/`
 - `mobile_client/.expo/`
 - `mobile_client/dist/`
 - `.mobile_eas_stage/`
 
 ## License
 
-PlayAural is licensed under the **GNU GENERAL PUBLIC LICENSE**. See `../LICENSE` for the full license text.
+PlayAural is licensed under the **GNU General Public License, version 3 or any
+later version**.
+See `../LICENSE` for the full text. That license covers PlayAural-authored
+software and does not relicense third-party code, audio, or other assets.
+Direct dependency licenses and the complete notices for checked-in Cosmos,
+miniaudio, stb_vorbis, Steam Audio, and patched Expo source are documented in
+`../THIRD_PARTY_NOTICES.md`; read its compatibility and distribution guidance
+before distributing a native binary.

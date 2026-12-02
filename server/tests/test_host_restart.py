@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
 
 from ..core.server import HOST_RESTART_CONFIRM_MENU, Server
 from ..games.crazyeights.game import CrazyEightsGame
+from ..ui.confirmation import CONFIRMATION_PROMPT_ITEM_ID
 from ..users.test_user import MockUser
 
 
@@ -53,9 +56,46 @@ def _make_playing_table():
     return server, table, game, alice, bob
 
 
+def test_game_completion_resets_to_a_silent_waiting_lobby() -> None:
+    _server, table, old_game, alice, bob = _make_playing_table()
+    old_game.play_music("test/game_music.ogg")
+    old_game.play_sound("test/victory.ogg")
+    old_game._persist_result = lambda result: None
+    alice.clear_messages()
+    bob.clear_messages()
+
+    old_game.finish_game(show_end_screen=False)
+
+    new_game = table.game
+    assert new_game is not None
+    assert new_game is not old_game
+    assert table.status == "waiting"
+    assert new_game.status == "waiting"
+    assert new_game.current_music == ""
+    assert new_game.active_audio == {}
+    for user in (alice, bob):
+        assert any(
+            message.type == "stop_music"
+            and message.data.get("handle") == "music"
+            for message in user.messages
+        )
+        assert not any(
+            message.type == "play_music"
+            for message in user.messages
+        )
+        assert not any(
+            message.type == "audio"
+            and message.data.get("command") == "stop_all"
+            for message in user.messages
+        )
+
+
 @pytest.mark.asyncio
 async def test_host_restart_requires_confirmation_and_resets_to_clean_lobby() -> None:
     server, table, old_game, alice, bob = _make_playing_table()
+    old_game_ref = weakref.ref(old_game)
+    discard_calls: list[str] = []
+    old_game.on_discard = lambda: discard_calls.append("discarded")
     server._voice_presence_by_user[alice.username] = {
         "scope": "table",
         "context_id": table.table_id,
@@ -71,7 +111,11 @@ async def test_host_restart_requires_confirmation_and_resets_to_clean_lobby() ->
         {"table_id": table.table_id},
     )
     assert server._user_states[alice.username]["menu"] == HOST_RESTART_CONFIRM_MENU
-    assert _menu_ids(alice, HOST_RESTART_CONFIRM_MENU)[-2:] == ["no", "yes"]
+    assert _menu_ids(alice, HOST_RESTART_CONFIRM_MENU) == [
+        CONFIRMATION_PROMPT_ITEM_ID,
+        "yes",
+        "no",
+    ]
 
     await server._handle_host_restart_confirm_selection(
         alice,
@@ -89,8 +133,9 @@ async def test_host_restart_requires_confirmation_and_resets_to_clean_lobby() ->
     assert new_game.scheduled_sounds == []
     assert new_game.sound_scheduler_tick == 0
     assert new_game.current_ambience == ""
-    assert new_game.current_music == "findgamemus.ogg"
+    assert new_game.current_music == ""
     assert old_game._destroyed is True
+    assert discard_calls == ["discarded"]
     assert old_game.scheduled_sounds == []
     assert old_game._users == {}
     assert (
@@ -108,10 +153,14 @@ async def test_host_restart_requires_confirmation_and_resets_to_clean_lobby() ->
 
     for user in (alice, bob):
         message_types = _message_types(user)
-        assert "stop_ambience" in message_types
+        assert "audio" in message_types
         assert any(
+            message.type == "audio"
+            and message.data.get("command") == "stop_all"
+            for message in user.messages
+        )
+        assert not any(
             message.type == "play_music"
-            and message.data.get("name") == "findgamemus.ogg"
             for message in user.messages
         )
         assert any(
@@ -123,6 +172,30 @@ async def test_host_restart_requires_confirmation_and_resets_to_clean_lobby() ->
     new_game.on_tick()
     assert "old_delayed_sound.ogg" not in alice.get_sounds_played()
     assert "old_delayed_sound.ogg" not in bob.get_sounds_played()
+
+    del old_game
+    gc.collect()
+    assert old_game_ref() is None
+
+
+def test_table_destruction_discards_game_runtime_state_once() -> None:
+    server, table, game, _alice, _bob = _make_playing_table()
+    table_ref = weakref.ref(table)
+    game_ref = weakref.ref(game)
+    discard_calls: list[str] = []
+    game.on_discard = lambda: discard_calls.append("discarded")
+
+    table.destroy()
+    table.destroy()
+
+    assert discard_calls == ["discarded"]
+    assert server._tables.get_table(table.table_id) is None
+
+    del game
+    del table
+    gc.collect()
+    assert game_ref() is None
+    assert table_ref() is None
 
 
 @pytest.mark.asyncio
@@ -136,6 +209,14 @@ async def test_host_restart_cancel_keeps_current_game() -> None:
         "restart_game",
         {"table_id": table.table_id},
     )
+    summary = alice.get_current_menu_items(HOST_RESTART_CONFIRM_MENU)[0]
+    assert summary.read_only is True
+    await server._handle_host_restart_confirm_selection(
+        alice,
+        "",
+        {"table_id": table.table_id},
+    )
+    assert server._user_states[alice.username]["menu"] == HOST_RESTART_CONFIRM_MENU
     await server._handle_host_restart_confirm_selection(
         alice,
         "no",

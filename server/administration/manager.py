@@ -1,24 +1,70 @@
 """Administration functionality for the PlayAural server."""
 
 import functools
-import asyncio
+import logging
+import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from ..copy_protocol import CopyDirective, UNSAFE_BIDI_CONTROLS
 from ..users.network_user import NetworkUser
-from ..users.base import MenuItem, EscapeBehavior
-from ..messages.localization import Localization
-from ..persistence.database import BanRecord, MuteRecord
+from ..users.base import EscapeBehavior, MenuItem
+from ..ui.confirmation import ConfirmationChoice, show_confirmation_menu
+from ..users.identity import username_key
+from ..users.roles import (
+    ADMIN_TRUST_LEVEL,
+    DEVELOPER_TRUST_LEVEL,
+    USER_TRUST_LEVEL,
+)
+from ..messages.localization import DEFAULT_LOCALE, Localization
+from ..messages.localized_content import (
+    encode_localized_custom_text,
+    localized_penalty_reason_for_locale,
+    localized_text_for_locale,
+    normalize_localized_text,
+    normalize_localized_value,
+)
+from ..persistence.database import (
+    BanRecord,
+    DatabaseStorageAnalysis,
+    GlobalChatMessageRecord,
+    ModerationReportRecord,
+    MuteRecord,
+)
+from ..chat_channels import GLOBAL_CHAT_CHANNELS
+from ..moderation.chat_history import (
+    GLOBAL_CHAT_HISTORY_PERIODS,
+    GlobalChatHistoryFilter,
+)
+from ..moderation.reports import (
+    CLOSED_REPORT_STATUSES,
+    MODERATION_CONTEXT_PAGE_SIZE,
+    MODERATION_REVIEW_PAGE_SIZE,
+    REPORT_CONTEXT_CODES,
+    REPORT_CONTEXT_GLOBAL,
+    REPORT_CONTEXT_MESSAGES_AFTER,
+    REPORT_CONTEXT_MESSAGES_BEFORE,
+    REPORT_ORIGIN_AUTOMATED_SPAM,
+    REPORT_ORIGIN_MANUAL,
+    REPORT_STATUS_SET,
+    AutomatedSpamEvidence,
+    report_reason_localization_key,
+)
 from ..core.power import (
     POWER_MAX_CUSTOM_DELAY_MINUTES,
     PowerAction,
     ServerPowerManager,
 )
+from ..core.maintenance import (
+    DatabaseMaintenanceBusyError,
+    DatabaseMaintenanceUnavailableError,
+)
 from ..menu_pagination import (
     DEFAULT_MENU_PAGE_SIZE,
     MENU_PAGE_IDS,
     PaginatedMenuPage,
+    announce_page_refresh,
     clamp_page,
     is_page_navigation,
     is_page_refresh,
@@ -32,9 +78,106 @@ if TYPE_CHECKING:
 
 ADMIN_TARGET_PAGE_SIZE = DEFAULT_MENU_PAGE_SIZE
 ADMIN_TARGET_SEARCH_INPUT = "admin_target_search_input"
+ADMIN_LOCALIZED_TEXT_MENU = "admin_localized_text_menu"
+ADMIN_LOCALIZED_TEXT_INPUT = "admin_localized_text_input"
+ADMIN_MODERATION_MENU = "admin_moderation_menu"
+ADMIN_MODERATION_REPORTS_MENU = "admin_moderation_reports_menu"
+ADMIN_MODERATION_REPORT_DETAIL_MENU = "admin_moderation_report_detail_menu"
+ADMIN_MODERATION_CONTEXT_MENU = "admin_moderation_context_menu"
+ADMIN_MODERATION_SENDER_RESULTS_MENU = "admin_moderation_sender_results_menu"
+ADMIN_MODERATION_HISTORY_MENU = "admin_moderation_history_menu"
+ADMIN_MODERATION_MESSAGES_MENU = "admin_moderation_messages_menu"
+ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU = "admin_moderation_message_language_menu"
+ADMIN_MODERATION_MESSAGE_PERIOD_MENU = "admin_moderation_message_period_menu"
+ADMIN_MODERATION_CLEAR_CONFIRM_MENU = "admin_moderation_clear_confirm_menu"
+ADMIN_MODERATION_HISTORY_INPUT = "admin_moderation_history_input"
+ADMIN_DATABASE_MENU = "admin_database_menu"
+ADMIN_DATABASE_BACKUP_CONFIRM_MENU = "admin_database_backup_confirm_menu"
+ADMIN_DATABASE_STORAGE_ANALYSIS_MENU = "admin_database_storage_analysis_menu"
+ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU = (
+    "admin_database_storage_cleanup_confirm_menu"
+)
+ADMIN_DATABASE_COMPACT_CONFIRM_MENU = "admin_database_compact_confirm_menu"
+DATABASE_STORAGE_SIZE_UNITS = (
+    ("gib", 1024**3),
+    ("mib", 1024**2),
+    ("kib", 1024),
+)
+
+
+def _localized_database_size(locale: str, size_bytes: int) -> str:
+    """Render a non-negative byte count in a compact locale-aware unit."""
+    safe_size = max(0, int(size_bytes))
+    for unit, divisor in DATABASE_STORAGE_SIZE_UNITS:
+        if safe_size >= divisor:
+            return Localization.get(
+                locale,
+                f"admin-database-size-{unit}",
+                value=safe_size / divisor,
+            )
+    return Localization.get(
+        locale,
+        "admin-database-size-bytes",
+        value=safe_size,
+    )
+
+
+@dataclass(frozen=True)
+class AdminLocalizedTextSpec:
+    """Presentation and validation rules for one localized admin workflow."""
+
+    subject_key: str
+    submit_key: str
+    multiline: bool
+    max_length: int
+    required_trust_level: int = ADMIN_TRUST_LEVEL
+
+
+ADMIN_LOCALIZED_TEXT_SPECS = {
+    "motd": AdminLocalizedTextSpec(
+        subject_key="admin-localized-text-subject-motd",
+        submit_key="admin-localized-text-publish-motd",
+        multiline=True,
+        max_length=4000,
+    ),
+    "power": AdminLocalizedTextSpec(
+        subject_key="admin-localized-text-subject-power",
+        submit_key="admin-localized-text-continue",
+        multiline=False,
+        max_length=500,
+        required_trust_level=DEVELOPER_TRUST_LEVEL,
+    ),
+    "ban": AdminLocalizedTextSpec(
+        subject_key="admin-localized-text-subject-ban",
+        submit_key="admin-localized-text-apply-ban",
+        multiline=False,
+        max_length=200,
+    ),
+    "mute": AdminLocalizedTextSpec(
+        subject_key="admin-localized-text-subject-mute",
+        submit_key="admin-localized-text-apply-mute",
+        multiline=False,
+        max_length=200,
+    ),
+}
 
 ADMIN_MENU_IDS = {
     "admin_menu",
+    ADMIN_MODERATION_MENU,
+    ADMIN_MODERATION_REPORTS_MENU,
+    ADMIN_MODERATION_REPORT_DETAIL_MENU,
+    ADMIN_MODERATION_CONTEXT_MENU,
+    ADMIN_MODERATION_SENDER_RESULTS_MENU,
+    ADMIN_MODERATION_HISTORY_MENU,
+    ADMIN_MODERATION_MESSAGES_MENU,
+    ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU,
+    ADMIN_MODERATION_MESSAGE_PERIOD_MENU,
+    ADMIN_MODERATION_CLEAR_CONFIRM_MENU,
+    ADMIN_DATABASE_MENU,
+    ADMIN_DATABASE_BACKUP_CONFIRM_MENU,
+    ADMIN_DATABASE_STORAGE_ANALYSIS_MENU,
+    ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU,
+    ADMIN_DATABASE_COMPACT_CONFIRM_MENU,
     "account_approval_menu",
     "pending_user_actions_menu",
     "promote_admin_menu",
@@ -58,17 +201,15 @@ ADMIN_MENU_IDS = {
     "server_power_delay_menu",
     "server_power_reason_menu",
     "server_power_confirm_menu",
+    ADMIN_LOCALIZED_TEXT_MENU,
     "smtp_settings_menu",
     "smtp_encryption_menu",
     "smtp_setting_input",
     "admin_broadcast_input",
-    "admin_motd_version_input",
-    "admin_motd_input",
+    ADMIN_LOCALIZED_TEXT_INPUT,
     "server_power_custom_delay_input",
-    "server_power_custom_reason_input",
-    "ban_custom_reason_input",
-    "mute_custom_reason_input",
     ADMIN_TARGET_SEARCH_INPUT,
+    ADMIN_MODERATION_HISTORY_INPUT,
 }
 
 
@@ -84,7 +225,7 @@ def require_admin(func):
     """Decorator that checks if the user is still an admin before executing an admin action."""
     @functools.wraps(func)
     async def wrapper(self, admin, *args, **kwargs):
-        if admin.trust_level < 2:
+        if admin.trust_level < ADMIN_TRUST_LEVEL:
             admin.speak_l("not-admin-anymore", buffer="system")
             self.server._show_main_menu(admin)
             return
@@ -99,6 +240,354 @@ class AdministrationManager:
 
     def __init__(self, server: "Server"):
         self.server = server
+
+    def _localized_text_locale_groups(
+        self, display_locale: str
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """Return metadata-driven required and optional editor locales."""
+        languages = Localization.get_available_languages(display_locale)
+        official_codes = set(Localization.official_locale_codes())
+        if DEFAULT_LOCALE in languages:
+            official_codes.add(DEFAULT_LOCALE)
+        official = [
+            (code, name) for code, name in languages.items() if code in official_codes
+        ]
+        community = [
+            (code, name) for code, name in languages.items() if code not in official_codes
+        ]
+        return official, community
+
+    def _require_localized_text_access(
+        self, user: NetworkUser, spec: AdminLocalizedTextSpec
+    ) -> bool:
+        """Revalidate access whenever a reusable admin editor is used."""
+        if user.trust_level >= spec.required_trust_level:
+            return True
+        if user.trust_level < ADMIN_TRUST_LEVEL:
+            user.speak_l("not-admin-anymore", buffer="system")
+            self.server._show_main_menu(user)
+        else:
+            user.speak_l("dev-only-action", buffer="system")
+            self._return_to_admin_root(user)
+        return False
+
+    def _show_admin_localized_text_menu(
+        self,
+        user: NetworkUser,
+        purpose: str,
+        translations: dict[str, str] | None = None,
+        context: dict[str, Any] | None = None,
+        *,
+        focus_id: str | None = None,
+    ) -> None:
+        """Show the reusable form-like editor for administrator-authored text."""
+        spec = ADMIN_LOCALIZED_TEXT_SPECS.get(purpose)
+        if spec is None:
+            self._return_to_admin_root(user)
+            return
+        if not self._require_localized_text_access(user, spec):
+            return
+        official, community = self._localized_text_locale_groups(user.locale)
+        if not official or not any(code == DEFAULT_LOCALE for code, _ in official):
+            user.speak_l("error-no-languages", buffer="system")
+            self.server._nav_back(user)
+            return
+
+        values = normalize_localized_text(
+            translations,
+            max_length=spec.max_length,
+            multiline=spec.multiline,
+        )
+        editor_context = dict(context or {})
+        subject = Localization.get(user.locale, spec.subject_key)
+        default_name = dict(official).get(DEFAULT_LOCALE, DEFAULT_LOCALE)
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-localized-text-instructions",
+                    subject=subject,
+                    fallback=default_name,
+                ),
+                id="",
+            )
+        ]
+        if purpose == "motd":
+            try:
+                version = int(editor_context.get("version", 0) or 0)
+            except (TypeError, ValueError):
+                version = 0
+                editor_context["version"] = version
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-localized-text-motd-version",
+                        version=version,
+                    ),
+                    id="localized_text_version",
+                )
+            )
+
+        items.append(
+            MenuItem(
+                text=Localization.get(
+                    user.locale, "admin-localized-text-official-heading"
+                ),
+                id="",
+            )
+        )
+        for code, name in official:
+            status_key = (
+                "admin-localized-text-required-set"
+                if values.get(code)
+                else "admin-localized-text-required-missing"
+            )
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-localized-text-field",
+                        language=name,
+                        status=Localization.get(user.locale, status_key),
+                    ),
+                    id=f"localized_text_locale_{code}",
+                )
+            )
+
+        if community:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-localized-text-community-heading"
+                    ),
+                    id="",
+                )
+            )
+            for code, name in community:
+                status_key = (
+                    "admin-localized-text-optional-set"
+                    if values.get(code)
+                    else "admin-localized-text-optional-fallback"
+                )
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-localized-text-field",
+                            language=name,
+                            status=Localization.get(user.locale, status_key),
+                        ),
+                        id=f"localized_text_locale_{code}",
+                    )
+                )
+
+        items.extend(
+            [
+                MenuItem(
+                    text=Localization.get(user.locale, spec.submit_key),
+                    id="localized_text_submit",
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ]
+        )
+        user.show_menu(
+            ADMIN_LOCALIZED_TEXT_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            selection_id=focus_id,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_LOCALIZED_TEXT_MENU,
+            "localized_text_purpose": purpose,
+            "localized_text_translations": values,
+            "localized_text_context": editor_context,
+        }
+
+    def _refresh_admin_localized_text_with_focus(
+        self,
+        user: NetworkUser,
+        purpose: str,
+        translations: dict[str, str],
+        context: dict[str, Any],
+        focus_id: str,
+    ) -> None:
+        """Refresh the editor and persist its deliberate validation focus."""
+        current = self.server.user_states.get(user.username, {})
+        current["_last_selection_id"] = focus_id
+        current.pop("_last_selection_position", None)
+        self.server._nav_refresh(
+            user,
+            self._show_admin_localized_text_menu,
+            purpose,
+            translations,
+            context,
+            focus_id=focus_id,
+        )
+
+    async def _handle_admin_localized_text_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        """Edit or complete one reusable localized-text form."""
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        purpose = str(state.get("localized_text_purpose") or "")
+        spec = ADMIN_LOCALIZED_TEXT_SPECS.get(purpose)
+        if spec is None:
+            self._return_to_admin_root(user)
+            return
+        if not self._require_localized_text_access(user, spec):
+            return
+        translations = dict(state.get("localized_text_translations") or {})
+        context = dict(state.get("localized_text_context") or {})
+
+        if selection_id == "localized_text_version" and purpose == "motd":
+            try:
+                current_version = int(context.get("version", 0) or 0)
+            except (TypeError, ValueError):
+                current_version = 0
+            user.show_editbox(
+                ADMIN_LOCALIZED_TEXT_INPUT,
+                Localization.get(user.locale, "motd-version-prompt"),
+                default_value=str(current_version),
+                multiline=False,
+            )
+            self.server.enter_input_state(
+                user,
+                ADMIN_LOCALIZED_TEXT_INPUT,
+                localized_text_field="version",
+                localized_text_purpose=purpose,
+            )
+            return
+
+        if selection_id.startswith("localized_text_locale_"):
+            language = selection_id.removeprefix("localized_text_locale_")
+            languages = Localization.get_available_languages(user.locale)
+            if language not in languages:
+                return
+            subject = Localization.get(user.locale, spec.subject_key)
+            user.show_editbox(
+                ADMIN_LOCALIZED_TEXT_INPUT,
+                Localization.get(
+                    user.locale,
+                    "admin-localized-text-prompt",
+                    subject=subject,
+                    language=languages[language],
+                    max=spec.max_length,
+                ),
+                default_value=translations.get(language, ""),
+                multiline=spec.multiline,
+                max_length=spec.max_length,
+            )
+            self.server.enter_input_state(
+                user,
+                ADMIN_LOCALIZED_TEXT_INPUT,
+                localized_text_field="locale",
+                localized_text_language=language,
+                localized_text_purpose=purpose,
+            )
+            return
+
+        if selection_id == "localized_text_submit":
+            await self._complete_admin_localized_text(
+                user, purpose, translations, context
+            )
+
+    async def _complete_admin_localized_text(
+        self,
+        user: NetworkUser,
+        purpose: str,
+        translations: dict[str, str],
+        context: dict[str, Any],
+    ) -> None:
+        """Validate and dispatch one localized administrator action."""
+        spec = ADMIN_LOCALIZED_TEXT_SPECS[purpose]
+        values = normalize_localized_text(
+            translations,
+            max_length=spec.max_length,
+            multiline=spec.multiline,
+        )
+        official, _community = self._localized_text_locale_groups(user.locale)
+        missing = [(code, name) for code, name in official if not values.get(code)]
+        if missing:
+            user.speak_l(
+                "admin-localized-text-missing-required",
+                buffer="system",
+                languages=Localization.format_list_and(
+                    user.locale, [name for _code, name in missing]
+                ),
+            )
+            self._refresh_admin_localized_text_with_focus(
+                user,
+                purpose,
+                values,
+                context,
+                f"localized_text_locale_{missing[0][0]}",
+            )
+            return
+
+        if purpose == "motd":
+            try:
+                version = int(context.get("version", 0) or 0)
+            except (TypeError, ValueError):
+                version = 0
+            if version <= 0:
+                user.speak_l("invalid-motd-version", buffer="system")
+                self._refresh_admin_localized_text_with_focus(
+                    user,
+                    purpose,
+                    values,
+                    context,
+                    "localized_text_version",
+                )
+                return
+            self.server.db.create_motd(version, values)
+            user.speak_l("motd-created", buffer="system", version=version)
+            for recipient in self.server.users.values():
+                if not recipient.approved:
+                    continue
+                motd_text = localized_text_for_locale(recipient.locale, values)
+                recipient.play_sound_family("notify")
+                recipient.speak_l(
+                    "motd-broadcast", buffer="system", message=motd_text
+                )
+            self.server._nav_back(user)
+            return
+
+        if purpose == "power":
+            action = str(context.get("power_action") or "")
+            try:
+                delay_seconds = int(context.get("power_delay_seconds") or 0)
+            except (TypeError, ValueError):
+                delay_seconds = 0
+            if (
+                action not in {PowerAction.REBOOT.value, PowerAction.SHUTDOWN.value}
+                or delay_seconds <= 0
+            ):
+                self._return_to_admin_root(user, "server_power")
+                return
+            self.server._nav_push(
+                user,
+                self._show_server_power_confirm_menu,
+                action,
+                delay_seconds,
+                "custom",
+                values,
+            )
+            return
+
+        target_username = str(context.get("target_username") or "")
+        duration = str(context.get("duration") or "")
+        if not target_username or not duration:
+            self._return_to_admin_root(user, f"{purpose}_user")
+            return
+        reason = encode_localized_custom_text(values)
+        if purpose == "ban":
+            await self._perform_ban(user, target_username, duration, reason)
+        elif purpose == "mute":
+            await self._perform_mute(user, target_username, duration, reason)
 
     def _return_to_admin_root(
         self, user: NetworkUser, focus_id: str | None = None
@@ -128,18 +617,6 @@ class AdministrationManager:
         if state is not None:
             state["_stack"] = parent_stack
             self.server._restore_menu_focus(user, restore_frame)
-
-    def _notify_admins(
-        self, message_id: str, sound: str, exclude_username: str | None = None
-    ) -> None:
-        """Notify all online admins with a message and sound, optionally excluding one admin."""
-        for username, user in self.server.users.items():
-            if user.trust_level < 2:
-                continue  # Not an admin
-            if exclude_username and username == exclude_username:
-                continue  # Skip the excluded admin
-            user.speak_l(message_id, buffer="system")
-            user.play_sound(sound)
 
     def _admin_target_search_text(self, user: NetworkUser, query: str) -> str:
         query = query.strip()
@@ -187,6 +664,7 @@ class AdministrationManager:
                             pages=targets.total_pages,
                         ),
                         id="page_summary",
+                        read_only=True,
                     )
                 )
 
@@ -307,13 +785,15 @@ class AdministrationManager:
             self._return_to_admin_root(user)
             return True
         query = str(state.get("search_query", ""))
-        current_page = int(state.get("target_page", 1) or 1)
-        page_count = max(1, int(state.get("target_page_count", 1) or 1))
-        next_page = page_for_selection(selection_id, current_page, page_count)
+        next_page = page_for_selection(
+            selection_id,
+            state.get("target_page", 1),
+            state.get("target_page_count", 1),
+        )
         if next_page is None:
             return False
         if is_page_refresh(selection_id):
-            user.speak_l("menu-list-refreshed", buffer="system")
+            announce_page_refresh(user)
         self._refresh_admin_target_menu(
             user,
             str(mode),
@@ -355,7 +835,7 @@ class AdministrationManager:
             query,
             page,
             approved=True,
-            max_trust_level=1,
+            max_trust_level=USER_TRUST_LEVEL,
         )
 
     def _search_demote_targets(
@@ -364,15 +844,19 @@ class AdministrationManager:
         return self._search_user_targets_page(
             query,
             page,
-            min_trust_level=2,
-            max_trust_level=2,
+            min_trust_level=ADMIN_TRUST_LEVEL,
+            max_trust_level=ADMIN_TRUST_LEVEL,
             exclude_username=user.username,
         )
 
     def _search_ban_targets(
         self, user: NetworkUser, query: str, page: int
     ) -> PaginatedMenuPage[str]:
-        max_trust = 2 if user.trust_level >= 3 else 1
+        max_trust = (
+            ADMIN_TRUST_LEVEL
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL
+            else USER_TRUST_LEVEL
+        )
         return self._search_user_targets_page(
             query,
             page,
@@ -385,7 +869,11 @@ class AdministrationManager:
     def _search_mute_targets(
         self, user: NetworkUser, query: str, page: int
     ) -> PaginatedMenuPage[str]:
-        max_trust = 2 if user.trust_level >= 3 else 1
+        max_trust = (
+            ADMIN_TRUST_LEVEL
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL
+            else USER_TRUST_LEVEL
+        )
         return self._search_user_targets_page(
             query,
             page,
@@ -398,41 +886,27 @@ class AdministrationManager:
     def _search_kick_targets(
         self, user: NetworkUser, query: str, page: int
     ) -> PaginatedMenuPage[str]:
-        term = query.strip().lower()
+        term = username_key(query)
         targets = []
         for target in self.server.users.values():
             if target.username == user.username:
                 continue
-            if target.trust_level >= 3:
+            if target.trust_level >= DEVELOPER_TRUST_LEVEL:
                 continue
-            if user.trust_level < 3 and target.trust_level >= 2:
+            if (
+                user.trust_level < DEVELOPER_TRUST_LEVEL
+                and target.trust_level >= ADMIN_TRUST_LEVEL
+            ):
                 continue
-            if term and term not in target.username.lower():
+            if term and term not in username_key(target.username):
                 continue
             targets.append(target.username)
-        targets.sort(key=str.lower)
+        targets.sort(key=lambda username: (username_key(username), username))
         return paginate_sequence(
             targets,
             page,
             page_size=ADMIN_TARGET_PAGE_SIZE,
         )
-
-    def _penalty_reason_text(self, locale: str, reason_key: str | None) -> str:
-        raw_reason = str(reason_key or "").strip()
-        if not raw_reason:
-            return Localization.get(locale, "admin-penalty-reason-unknown")
-
-        if raw_reason.startswith("CUSTOM_"):
-            custom_reason = raw_reason[7:].strip().replace("\n", " ")[:200]
-            return custom_reason or Localization.get(
-                locale,
-                "admin-penalty-reason-unknown",
-            )
-
-        localized = Localization.get(locale, raw_reason)
-        if not localized or localized == raw_reason:
-            return Localization.get(locale, "admin-penalty-reason-unknown")
-        return localized
 
     def _penalty_admin_text(self, locale: str, admin_username: str | None) -> str:
         admin_name = str(admin_username or "").strip()
@@ -497,7 +971,7 @@ class AdministrationManager:
                 "admin-active-ban-entry",
                 username=record.username,
                 expires=self._penalty_expiry_text(locale, record.expires_at),
-                reason=self._penalty_reason_text(locale, record.reason_key),
+                reason=localized_penalty_reason_for_locale(locale, record.reason_key),
                 admin=self._penalty_admin_text(locale, record.admin_username),
             ),
         )
@@ -510,7 +984,7 @@ class AdministrationManager:
                 "admin-active-mute-entry",
                 username=record.username,
                 expires=self._penalty_expiry_text(locale, record.expires_at),
-                reason=self._penalty_reason_text(locale, record.reason),
+                reason=localized_penalty_reason_for_locale(locale, record.reason),
                 admin=self._penalty_admin_text(locale, record.admin_username),
             ),
         )
@@ -555,11 +1029,1483 @@ class AdministrationManager:
             page_size=ADMIN_TARGET_PAGE_SIZE,
         )
 
+    # ==================== Manual Moderation Review ====================
+
+    @staticmethod
+    def _format_moderation_timestamp(locale: str, value: str) -> str:
+        """Format a stored instant as a human-readable localized UTC value."""
+        try:
+            parsed = datetime.fromisoformat(str(value))
+            if parsed.tzinfo is None:
+                raise ValueError
+            return Localization.format_utc_datetime(locale, parsed)
+        except (TypeError, ValueError):
+            return Localization.get(locale, "admin-moderation-value-unknown")
+
+    def _moderation_reason_name(self, locale: str, reason_code: str) -> str:
+        try:
+            key = report_reason_localization_key(reason_code)
+        except ValueError:
+            return Localization.get(locale, "admin-moderation-value-unknown")
+        return Localization.get(locale, key)
+
+    @staticmethod
+    def _moderation_status_name(locale: str, status: str) -> str:
+        if status not in REPORT_STATUS_SET:
+            status = "unknown"
+        return Localization.get(locale, f"admin-moderation-status-{status}")
+
+    def _moderation_channel_name(
+        self, locale: str, channel_code: str | None
+    ) -> str:
+        if channel_code is None:
+            return Localization.get(locale, "report-channel-unspecified")
+        return self.server._get_global_chat_channel_name(locale, channel_code)
+
+    @staticmethod
+    def _moderation_reporter_name(
+        locale: str, report: ModerationReportRecord
+    ) -> str:
+        if report.origin_code == REPORT_ORIGIN_AUTOMATED_SPAM:
+            return Localization.get(locale, "system-name")
+        return report.reporter_username
+
+    @staticmethod
+    def _moderation_origin_name(locale: str, origin_code: str) -> str:
+        if origin_code == REPORT_ORIGIN_AUTOMATED_SPAM:
+            key = "admin-moderation-origin-automatic"
+        elif origin_code == REPORT_ORIGIN_MANUAL:
+            key = "admin-moderation-origin-manual"
+        else:
+            return Localization.get(locale, "admin-moderation-value-unknown")
+        return Localization.get(locale, key)
+
+    @staticmethod
+    def _moderation_scope_name(locale: str, scope: str) -> str:
+        if scope not in REPORT_CONTEXT_CODES:
+            return Localization.get(locale, "admin-moderation-value-unknown")
+        return Localization.get(locale, f"admin-moderation-scope-{scope}")
+
+    def _automated_report_evidence_items(
+        self, user: NetworkUser, report: ModerationReportRecord
+    ) -> list[MenuItem]:
+        """Render structured System evidence without exposing storage JSON."""
+        if report.origin_code != REPORT_ORIGIN_AUTOMATED_SPAM:
+            return []
+        evidence = (
+            AutomatedSpamEvidence.from_json(report.evidence_json)
+            if report.evidence_json is not None
+            else None
+        )
+        if evidence is not None and evidence.scope != report.context_code:
+            evidence = None
+        if evidence is None:
+            text = Localization.get(
+                user.locale,
+                "admin-moderation-automatic-evidence-unavailable",
+            )
+        else:
+            text = Localization.get(
+                user.locale,
+                "admin-moderation-automatic-evidence",
+                scope=self._moderation_scope_name(user.locale, evidence.scope),
+                detection=Localization.get(
+                    user.locale,
+                    f"admin-moderation-detection-{evidence.detection_kind.replace('_', '-')}",
+                ),
+                incidents=evidence.incident_count,
+                rejected=evidence.rejected_attempt_count,
+                accepted=evidence.accepted_message_count,
+                window=ServerPowerManager.format_duration(
+                    user.locale,
+                    evidence.observation_window_seconds,
+                ),
+                sample=evidence.sample_message,
+            )
+        return [MenuItem(text=text, id="automatic_evidence", read_only=True)]
+
+    def _require_developer_moderation_access(self, user: NetworkUser) -> bool:
+        """Protect irreversible evidence cleanup at display and action time."""
+        if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+            return True
+        user.speak_l("dev-only-action", buffer="system")
+        self._return_to_admin_root(user, "moderation")
+        return False
+
+    def _show_moderation_menu(self, user: NetworkUser) -> None:
+        """Show report review, history lookup, and explicit retention controls."""
+        open_reports = self.server.db.count_moderation_reports(status="open")
+        all_reports = self.server.db.count_moderation_reports()
+        message_count = self.server.db.count_global_chat_messages()
+        closed_reports = self.server.db.count_moderation_reports(
+            statuses=CLOSED_REPORT_STATUSES
+        )
+        global_chat_enabled = self.server.global_chat_sending_enabled
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-global-chat-toggle",
+                    status=Localization.get(
+                        user.locale,
+                        "option-on" if global_chat_enabled else "option-off",
+                    ),
+                ),
+                id="toggle_global_chat",
+                description_key=(
+                    "admin-moderation-global-chat-toggle-description"
+                    if user.trust_level >= DEVELOPER_TRUST_LEVEL
+                    else "admin-moderation-global-chat-status-description"
+                ),
+                read_only=user.trust_level < DEVELOPER_TRUST_LEVEL,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-section-reports",
+                ),
+                id="reports_heading",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-open-reports",
+                    count=open_reports,
+                ),
+                id="reports_open",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-closed-reports",
+                    count=closed_reports,
+                ),
+                id="reports_closed",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-all-reports",
+                    count=all_reports,
+                ),
+                id="reports_all",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-section-messages",
+                ),
+                id="messages_heading",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-browse-messages",
+                ),
+                id="browse_messages",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-find-history",
+                ),
+                id="find_history",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-retained-summary",
+                    messages=message_count,
+                    closed=closed_reports,
+                ),
+                id="retained_summary",
+                read_only=True,
+            ),
+        ]
+        if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+            items.extend(
+                [
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-moderation-section-retention",
+                        ),
+                        id="retention_heading",
+                        read_only=True,
+                    ),
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-moderation-clear-history",
+                            count=message_count,
+                        ),
+                        id="clear_history",
+                    ),
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-moderation-clear-closed-reports",
+                            count=closed_reports,
+                        ),
+                        id="clear_closed_reports",
+                    ),
+                ]
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {"menu": ADMIN_MODERATION_MENU}
+
+    def _moderation_reports_page(
+        self, report_filter: str, page: int
+    ) -> PaginatedMenuPage[ModerationReportRecord]:
+        status = "open" if report_filter == "open" else None
+        statuses = (
+            CLOSED_REPORT_STATUSES
+            if report_filter == "closed"
+            else None
+        )
+        total = self.server.db.count_moderation_reports(
+            status=status,
+            statuses=statuses,
+        )
+        safe_page = clamp_page(page, total, MODERATION_REVIEW_PAGE_SIZE)
+        offset = (safe_page - 1) * MODERATION_REVIEW_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self.server.db.list_moderation_reports(
+                status=status,
+                statuses=statuses,
+                limit=MODERATION_REVIEW_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=MODERATION_REVIEW_PAGE_SIZE,
+        )
+
+    def _report_list_row(
+        self, user: NetworkUser, report: ModerationReportRecord
+    ) -> str:
+        return Localization.get(
+            user.locale,
+            "admin-moderation-report-row",
+            id=report.id,
+            time=self._format_moderation_timestamp(
+                user.locale,
+                report.reported_at_utc,
+            ),
+            target=report.reported_username,
+            target_id=report.reported_uuid,
+            reason=self._moderation_reason_name(user.locale, report.reason_code),
+            reporter=self._moderation_reporter_name(user.locale, report),
+            status=self._moderation_status_name(user.locale, report.status),
+        )
+
+    def _show_moderation_reports_menu(
+        self,
+        user: NetworkUser,
+        report_filter: str = "open",
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show a paginated report queue using stable report IDs."""
+        if report_filter not in {"open", "closed", "all"}:
+            report_filter = "open"
+        reports = self._moderation_reports_page(report_filter, page)
+        items: list[MenuItem] = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    {
+                        "open": "admin-moderation-open-report-list",
+                        "closed": "admin-moderation-closed-report-list",
+                        "all": "admin-moderation-all-report-list",
+                    }[report_filter],
+                ),
+                id="report_list_heading",
+                read_only=True,
+            )
+        ]
+        focus_position: int | None = None
+        if reports.items:
+            if reports.total_pages > 1:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "menu-page-summary",
+                            start=reports.start_index,
+                            end=reports.end_index,
+                            total=reports.total,
+                            page=reports.page,
+                            pages=reports.total_pages,
+                        ),
+                        id="page_summary",
+                        read_only=True,
+                    )
+                )
+            if focus_page_start:
+                focus_position = len(items) + 1
+            items.extend(
+                MenuItem(
+                    text=self._report_list_row(user, report),
+                    id=f"moderation_report_{report.id}",
+                )
+                for report in reports.items
+            )
+            items.extend(
+                pagination_menu_items(user.locale, reports, include_refresh=True)
+            )
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-moderation-no-reports"
+                    ),
+                    id="no_reports",
+                    read_only=True,
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_REPORTS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=focus_position,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_REPORTS_MENU,
+            "report_filter": report_filter,
+            "moderation_page": reports.page,
+            "moderation_page_count": reports.total_pages,
+        }
+
+    def _show_moderation_report_detail_menu(
+        self, user: NetworkUser, report_id: int
+    ) -> None:
+        """Show every immutable identity and review field for one report."""
+        report = self.server.db.get_moderation_report(report_id)
+        if report is None:
+            items = [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-moderation-report-unavailable"
+                    ),
+                    id="report_unavailable",
+                    read_only=True,
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ]
+        else:
+            has_global_history = report.context_code == REPORT_CONTEXT_GLOBAL
+            items = [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-moderation-report-id", id=report.id
+                    ),
+                    id="report_id",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-time",
+                        time=self._format_moderation_timestamp(
+                            user.locale,
+                            report.reported_at_utc
+                        ),
+                    ),
+                    id="report_time",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-status",
+                        status=self._moderation_status_name(
+                            user.locale, report.status
+                        ),
+                    ),
+                    id="report_status",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-origin",
+                        origin=self._moderation_origin_name(
+                            user.locale, report.origin_code
+                        ),
+                    ),
+                    id="report_origin",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-reporter",
+                        username=self._moderation_reporter_name(
+                            user.locale, report
+                        ),
+                        uuid=report.reporter_uuid,
+                    ),
+                    id="reporter_identity",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-target",
+                        username=report.reported_username,
+                        uuid=report.reported_uuid,
+                    ),
+                    id="target_identity",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-report-reason",
+                        reason=self._moderation_reason_name(
+                            user.locale, report.reason_code
+                        ),
+                    ),
+                    id="report_reason",
+                    read_only=True,
+                ),
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        (
+                            "admin-moderation-report-scope"
+                            if report.origin_code
+                            == REPORT_ORIGIN_AUTOMATED_SPAM
+                            else "admin-moderation-report-channel"
+                        ),
+                        **(
+                            {
+                                "scope": self._moderation_scope_name(
+                                    user.locale,
+                                    report.context_code,
+                                )
+                            }
+                            if report.origin_code
+                            == REPORT_ORIGIN_AUTOMATED_SPAM
+                            else {
+                                "channel": self._moderation_channel_name(
+                                    user.locale, report.channel_code
+                                )
+                            }
+                        ),
+                    ),
+                    id="report_channel",
+                    read_only=True,
+                ),
+            ]
+            if has_global_history:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            (
+                                "admin-moderation-report-anchor"
+                                if report.context_anchor_message_id is not None
+                                else "admin-moderation-report-anchor-unavailable"
+                            ),
+                            id=report.context_anchor_message_id,
+                        ),
+                        id="report_anchor",
+                        read_only=True,
+                    )
+                )
+            items.extend(self._automated_report_evidence_items(user, report))
+            if report.details:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-moderation-report-details",
+                            details=report.details,
+                        ),
+                        id="report_details",
+                        read_only=True,
+                    )
+                )
+            if report.reviewed_at_utc:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "admin-moderation-report-review",
+                            reviewer=(
+                                report.reviewed_by_username
+                                or Localization.get(
+                                    user.locale,
+                                    "admin-moderation-value-unknown",
+                                )
+                            ),
+                            reviewer_id=(
+                                report.reviewed_by_uuid
+                                or Localization.get(
+                                    user.locale,
+                                    "admin-moderation-value-unknown",
+                                )
+                            ),
+                            time=self._format_moderation_timestamp(
+                                user.locale,
+                                report.reviewed_at_utc
+                            ),
+                        ),
+                        id="report_review",
+                        read_only=True,
+                    )
+                )
+            if has_global_history:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale, "admin-moderation-view-context"
+                        ),
+                        id="view_context",
+                    )
+                )
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale, "admin-moderation-view-target-history"
+                        ),
+                        id="view_target_history",
+                    )
+                )
+            if report.status == "open":
+                items.extend(
+                    [
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "admin-moderation-mark-reviewed"
+                            ),
+                            id="set_status_reviewed",
+                        ),
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "admin-moderation-dismiss-report"
+                            ),
+                            id="set_status_dismissed",
+                        ),
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "admin-moderation-mark-actioned"
+                            ),
+                            id="set_status_actioned",
+                        ),
+                    ]
+                )
+            items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_REPORT_DETAIL_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_REPORT_DETAIL_MENU,
+            "report_id": int(report_id),
+        }
+
+    def _context_message_row(
+        self,
+        user: NetworkUser,
+        message: GlobalChatMessageRecord,
+        target_uuid: str,
+        anchor_message_id: int | None,
+    ) -> str:
+        if message.id == anchor_message_id:
+            key = "admin-moderation-context-anchor-message"
+        elif message.sender_uuid == target_uuid:
+            key = "admin-moderation-context-target-message"
+        else:
+            key = "admin-moderation-context-message"
+        return Localization.get(
+            user.locale,
+            key,
+            id=message.id,
+            time=self._format_moderation_timestamp(
+                user.locale,
+                message.sent_at_utc,
+            ),
+            username=message.sender_username,
+            uuid=message.sender_uuid,
+            channel=self._moderation_channel_name(
+                user.locale, message.channel_code
+            ),
+            message=self._single_line_moderation_message(message.message),
+        )
+
+    @staticmethod
+    def _single_line_moderation_message(message: str) -> str:
+        """Keep untrusted audit text on one line without bidi spoofing."""
+        safe_characters: list[str] = []
+        for character in str(message):
+            category = unicodedata.category(character)
+            if category in {"Cc", "Zl", "Zp"}:
+                safe_characters.append(" ")
+            elif character not in UNSAFE_BIDI_CONTROLS:
+                safe_characters.append(character)
+        return "".join(safe_characters)
+
+    def _moderation_copy_page_item(
+        self,
+        user: NetworkUser,
+        rows: list[str],
+    ) -> MenuItem:
+        """Build one consistent local copy action for rendered audit rows."""
+        count = len(rows)
+        return MenuItem(
+            text=Localization.get(
+                user.locale,
+                "admin-moderation-copy-page",
+                count=count,
+            ),
+            id="copy_page",
+            copy_directive=CopyDirective(
+                text="\n".join(rows),
+                success_text=Localization.get(
+                    user.locale,
+                    "admin-moderation-copy-page-success",
+                    count=count,
+                ),
+                failure_text=Localization.get(
+                    user.locale,
+                    "admin-moderation-copy-page-failed",
+                ),
+            ),
+        )
+
+    def _show_moderation_context_menu(
+        self,
+        user: NetworkUser,
+        report_id: int,
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show bounded chronological chat context around a report instant."""
+        report = self.server.db.get_moderation_report(report_id)
+        items: list[MenuItem] = []
+        safe_page = 1
+        page_count = 1
+        focus_position: int | None = None
+        if report is None:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-moderation-report-unavailable"
+                    ),
+                    id="report_unavailable",
+                    read_only=True,
+                )
+            )
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-context-heading",
+                        id=report.id,
+                        time=self._format_moderation_timestamp(
+                            user.locale,
+                            report.reported_at_utc
+                        ),
+                        channel=self._moderation_channel_name(
+                            user.locale, report.channel_code
+                        ),
+                    ),
+                    id="context_heading",
+                    read_only=True,
+                )
+            )
+            all_messages = self.server.db.get_global_chat_context(
+                report.reported_at_utc,
+                anchor_message_id=report.context_anchor_message_id,
+                channel_code=report.channel_code,
+                before_count=REPORT_CONTEXT_MESSAGES_BEFORE,
+                after_count=REPORT_CONTEXT_MESSAGES_AFTER,
+            )
+            messages = paginate_sequence(
+                all_messages,
+                page,
+                page_size=MODERATION_CONTEXT_PAGE_SIZE,
+            )
+            safe_page = messages.page
+            page_count = messages.total_pages
+            if messages.items:
+                if messages.total_pages > 1:
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale,
+                                "menu-page-summary",
+                                start=messages.start_index,
+                                end=messages.end_index,
+                                total=messages.total,
+                                page=messages.page,
+                                pages=messages.total_pages,
+                            ),
+                            id="page_summary",
+                            read_only=True,
+                        )
+                    )
+                rows = [
+                    self._context_message_row(
+                        user,
+                        message,
+                        report.reported_uuid,
+                        report.context_anchor_message_id,
+                    )
+                    for message in messages.items
+                ]
+                items.append(self._moderation_copy_page_item(user, rows))
+                if focus_page_start:
+                    focus_position = len(items) + 1
+                items.extend(
+                    MenuItem(
+                        text=row,
+                        id=f"context_message_{message.id}",
+                        read_only=True,
+                    )
+                    for message, row in zip(messages.items, rows, strict=True)
+                )
+                items.extend(
+                    pagination_menu_items(
+                        user.locale,
+                        messages,
+                        include_refresh=True,
+                    )
+                )
+            else:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale, "admin-moderation-context-empty"
+                        ),
+                        id="context_empty",
+                        read_only=True,
+                    )
+                )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_CONTEXT_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=focus_position,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_CONTEXT_MENU,
+            "report_id": int(report_id),
+            "moderation_page": safe_page,
+            "moderation_page_count": page_count,
+        }
+
+    def _show_moderation_history_input(self, user: NetworkUser) -> None:
+        user.show_editbox(
+            ADMIN_MODERATION_HISTORY_INPUT,
+            Localization.get(user.locale, "admin-moderation-history-prompt"),
+            multiline=False,
+        )
+        self.server.enter_input_state(user, ADMIN_MODERATION_HISTORY_INPUT)
+
+    def _moderation_sender_results_page(
+        self, username: str, page: int
+    ) -> PaginatedMenuPage[Any]:
+        total = self.server.db.count_global_chat_sender_identities(username)
+        safe_page = clamp_page(page, total, MODERATION_REVIEW_PAGE_SIZE)
+        offset = (safe_page - 1) * MODERATION_REVIEW_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self.server.db.find_global_chat_sender_summaries(
+                username,
+                limit=MODERATION_REVIEW_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=MODERATION_REVIEW_PAGE_SIZE,
+        )
+
+    def _show_moderation_sender_results_menu(
+        self,
+        user: NetworkUser,
+        username: str,
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Disambiguate historical identities before showing their messages."""
+        sender_results = self._moderation_sender_results_page(username, page)
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-sender-results-heading",
+                    username=username,
+                ),
+                id="sender_results_heading",
+                read_only=True,
+            )
+        ]
+        focus_position: int | None = None
+        if sender_results.items:
+            if sender_results.total_pages > 1:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "menu-page-summary",
+                            start=sender_results.start_index,
+                            end=sender_results.end_index,
+                            total=sender_results.total,
+                            page=sender_results.page,
+                            pages=sender_results.total_pages,
+                        ),
+                        id="page_summary",
+                        read_only=True,
+                    )
+                )
+            if focus_page_start:
+                focus_position = len(items) + 1
+            items.extend(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-sender-result",
+                        username=summary.sender_username,
+                        uuid=summary.sender_uuid,
+                        count=summary.message_count,
+                        first=self._format_moderation_timestamp(
+                            user.locale,
+                            summary.first_sent_at_utc
+                        ),
+                        last=self._format_moderation_timestamp(
+                            user.locale,
+                            summary.last_sent_at_utc
+                        ),
+                    ),
+                    id=f"history_sender_{summary.sender_uuid}",
+                )
+                for summary in sender_results.items
+            )
+            items.extend(
+                pagination_menu_items(
+                    user.locale, sender_results, include_refresh=True
+                )
+            )
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-no-sender-history",
+                        username=username,
+                    ),
+                    id="no_sender_history",
+                    read_only=True,
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_SENDER_RESULTS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=focus_position,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_SENDER_RESULTS_MENU,
+            "history_username": username,
+            "moderation_page": sender_results.page,
+            "moderation_page_count": sender_results.total_pages,
+        }
+
+    def _moderation_history_page(
+        self, sender_uuid: str, page: int
+    ) -> PaginatedMenuPage[GlobalChatMessageRecord]:
+        total = self.server.db.count_global_chat_messages(sender_uuid=sender_uuid)
+        safe_page = clamp_page(page, total, MODERATION_REVIEW_PAGE_SIZE)
+        offset = (safe_page - 1) * MODERATION_REVIEW_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self.server.db.list_global_chat_messages(
+                sender_uuid=sender_uuid,
+                limit=MODERATION_REVIEW_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=MODERATION_REVIEW_PAGE_SIZE,
+        )
+
+    def _show_moderation_history_menu(
+        self,
+        user: NetworkUser,
+        sender_uuid: str,
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show one immutable sender identity's retained global messages."""
+        history = self._moderation_history_page(sender_uuid, page)
+        sender_name = (
+            history.items[0].sender_username
+            if history.items
+            else Localization.get(
+                user.locale, "admin-moderation-value-unknown"
+            )
+        )
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-history-heading",
+                    username=sender_name,
+                    uuid=sender_uuid,
+                    count=history.total,
+                ),
+                id="history_heading",
+                read_only=True,
+            )
+        ]
+        focus_position: int | None = None
+        if history.items:
+            if history.total_pages > 1:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "menu-page-summary",
+                            start=history.start_index,
+                            end=history.end_index,
+                            total=history.total,
+                            page=history.page,
+                            pages=history.total_pages,
+                        ),
+                        id="page_summary",
+                        read_only=True,
+                    )
+                )
+            rows = [
+                Localization.get(
+                    user.locale,
+                    "admin-moderation-history-message",
+                    id=message.id,
+                    time=self._format_moderation_timestamp(
+                        user.locale,
+                        message.sent_at_utc,
+                    ),
+                    username=message.sender_username,
+                    channel=self._moderation_channel_name(
+                        user.locale, message.channel_code
+                    ),
+                    message=self._single_line_moderation_message(
+                        message.message
+                    ),
+                )
+                for message in history.items
+            ]
+            items.append(self._moderation_copy_page_item(user, rows))
+            if focus_page_start:
+                focus_position = len(items) + 1
+            items.extend(
+                MenuItem(
+                    text=row,
+                    id=f"history_message_{message.id}",
+                    read_only=True,
+                )
+                for message, row in zip(history.items, rows, strict=True)
+            )
+            items.extend(
+                pagination_menu_items(user.locale, history, include_refresh=True)
+            )
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "admin-moderation-history-empty"
+                    ),
+                    id="history_empty",
+                    read_only=True,
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_HISTORY_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=focus_position,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_HISTORY_MENU,
+            "history_sender_uuid": sender_uuid,
+            "moderation_page": history.page,
+            "moderation_page_count": history.total_pages,
+        }
+
+    def _moderation_message_sort_name(
+        self,
+        locale: str,
+        sort_order: str,
+    ) -> str:
+        return Localization.get(
+            locale,
+            f"admin-moderation-message-sort-{sort_order}",
+        )
+
+    def _moderation_message_period_name(
+        self,
+        locale: str,
+        period: str,
+    ) -> str:
+        return Localization.get(
+            locale,
+            f"admin-moderation-message-period-{period.replace('_', '-')}",
+        )
+
+    def _moderation_message_channel_name(
+        self,
+        locale: str,
+        channel_code: str | None,
+    ) -> str:
+        if channel_code is None:
+            return Localization.get(
+                locale,
+                "admin-moderation-message-language-all",
+            )
+        return self._moderation_channel_name(locale, channel_code)
+
+    @staticmethod
+    def _moderation_message_filter_from_state(
+        state: dict[str, Any],
+    ) -> GlobalChatHistoryFilter:
+        return GlobalChatHistoryFilter.from_values(
+            channel_code=state.get("message_channel"),
+            period=state.get("message_period"),
+            sort_order=state.get("message_sort"),
+        )
+
+    def _moderation_messages_page(
+        self,
+        history_filter: GlobalChatHistoryFilter,
+        page: int,
+    ) -> PaginatedMenuPage[GlobalChatMessageRecord]:
+        started_at, ended_before = history_filter.utc_bounds()
+        started_text = (
+            started_at.isoformat(timespec="microseconds")
+            if started_at is not None
+            else None
+        )
+        ended_text = (
+            ended_before.isoformat(timespec="microseconds")
+            if ended_before is not None
+            else None
+        )
+        total = self.server.db.count_global_chat_messages(
+            channel_code=history_filter.channel_code,
+            started_at_utc=started_text,
+            ended_before_utc=ended_text,
+        )
+        safe_page = clamp_page(page, total, MODERATION_REVIEW_PAGE_SIZE)
+        offset = (safe_page - 1) * MODERATION_REVIEW_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self.server.db.list_global_chat_messages(
+                channel_code=history_filter.channel_code,
+                started_at_utc=started_text,
+                ended_before_utc=ended_text,
+                sort_order=history_filter.sort_order,
+                limit=MODERATION_REVIEW_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=MODERATION_REVIEW_PAGE_SIZE,
+        )
+
+    def _show_moderation_messages_menu(
+        self,
+        user: NetworkUser,
+        channel_code: str | None = None,
+        period: str = "all",
+        sort_order: str = "newest",
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show all retained global messages with exposed, composable filters."""
+        history_filter = GlobalChatHistoryFilter.from_values(
+            channel_code=channel_code,
+            period=period,
+            sort_order=sort_order,
+        )
+        messages = self._moderation_messages_page(history_filter, page)
+        channel_name = self._moderation_message_channel_name(
+            user.locale,
+            history_filter.channel_code,
+        )
+        period_name = self._moderation_message_period_name(
+            user.locale,
+            history_filter.period,
+        )
+        sort_name = self._moderation_message_sort_name(
+            user.locale,
+            history_filter.sort_order,
+        )
+        items: list[MenuItem] = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-list-heading",
+                    count=messages.total,
+                    sort=sort_name,
+                    channel=channel_name,
+                    period=period_name,
+                ),
+                id="message_list_heading",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-filter-sort",
+                    sort=sort_name,
+                ),
+                id="message_filter_sort",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-filter-language",
+                    channel=channel_name,
+                ),
+                id="message_filter_language",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-filter-period",
+                    period=period_name,
+                ),
+                id="message_filter_period",
+            ),
+        ]
+        if not history_filter.is_default:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-message-filter-reset",
+                    ),
+                    id="message_filter_reset",
+                )
+            )
+
+        focus_position: int | None = None
+        if messages.items:
+            if messages.total_pages > 1:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "menu-page-summary",
+                            start=messages.start_index,
+                            end=messages.end_index,
+                            total=messages.total,
+                            page=messages.page,
+                            pages=messages.total_pages,
+                        ),
+                        id="page_summary",
+                        read_only=True,
+                    )
+                )
+            rows = [
+                Localization.get(
+                    user.locale,
+                    "admin-moderation-message-row",
+                    id=message.id,
+                    time=self._format_moderation_timestamp(
+                        user.locale,
+                        message.sent_at_utc,
+                    ),
+                    username=message.sender_username,
+                    uuid=message.sender_uuid,
+                    channel=self._moderation_channel_name(
+                        user.locale,
+                        message.channel_code,
+                    ),
+                    message=self._single_line_moderation_message(
+                        message.message
+                    ),
+                )
+                for message in messages.items
+            ]
+            items.append(self._moderation_copy_page_item(user, rows))
+            if focus_page_start:
+                focus_position = len(items) + 1
+            items.extend(
+                MenuItem(
+                    text=row,
+                    id=f"moderation_message_{message.id}",
+                    read_only=True,
+                )
+                for message, row in zip(messages.items, rows, strict=True)
+            )
+            items.extend(
+                pagination_menu_items(
+                    user.locale,
+                    messages,
+                    include_refresh=True,
+                )
+            )
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-moderation-message-list-empty",
+                    ),
+                    id="message_list_empty",
+                    read_only=True,
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_MESSAGES_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=focus_position,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_MESSAGES_MENU,
+            "message_channel": history_filter.channel_code,
+            "message_period": history_filter.period,
+            "message_sort": history_filter.sort_order,
+            "moderation_page": messages.page,
+            "moderation_page_count": messages.total_pages,
+        }
+
+    def _show_moderation_message_language_menu(
+        self,
+        user: NetworkUser,
+        channel_code: str | None = None,
+        period: str = "all",
+        sort_order: str = "newest",
+    ) -> None:
+        """Show the language facet for the global message browser."""
+        history_filter = GlobalChatHistoryFilter.from_values(
+            channel_code=channel_code,
+            period=period,
+            sort_order=sort_order,
+        )
+        current_name = self._moderation_message_channel_name(
+            user.locale,
+            history_filter.channel_code,
+        )
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-language-menu",
+                    channel=current_name,
+                ),
+                id="message_language_heading",
+                read_only=True,
+            )
+        ]
+        all_languages = Localization.get(
+            user.locale,
+            "admin-moderation-message-language-all",
+        )
+        items.append(
+            MenuItem(
+                text=(
+                    Localization.get(
+                        user.locale,
+                        "admin-moderation-message-filter-current",
+                        value=all_languages,
+                    )
+                    if history_filter.channel_code is None
+                    else all_languages
+                ),
+                id="message_language_all",
+            )
+        )
+        for channel in GLOBAL_CHAT_CHANNELS:
+            channel_name = self._moderation_channel_name(
+                user.locale,
+                channel.code,
+            )
+            items.append(
+                MenuItem(
+                    text=(
+                        Localization.get(
+                            user.locale,
+                            "admin-moderation-message-filter-current",
+                            value=channel_name,
+                        )
+                        if history_filter.channel_code == channel.code
+                        else channel_name
+                    ),
+                    id=f"message_language_{channel.code}",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU,
+            "message_channel": history_filter.channel_code,
+            "message_period": history_filter.period,
+            "message_sort": history_filter.sort_order,
+        }
+
+    def _show_moderation_message_period_menu(
+        self,
+        user: NetworkUser,
+        channel_code: str | None = None,
+        period: str = "all",
+        sort_order: str = "newest",
+    ) -> None:
+        """Show the UTC time facet for the global message browser."""
+        history_filter = GlobalChatHistoryFilter.from_values(
+            channel_code=channel_code,
+            period=period,
+            sort_order=sort_order,
+        )
+        current_name = self._moderation_message_period_name(
+            user.locale,
+            history_filter.period,
+        )
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-moderation-message-period-menu",
+                    period=current_name,
+                ),
+                id="message_period_heading",
+                read_only=True,
+            )
+        ]
+        for period_code in GLOBAL_CHAT_HISTORY_PERIODS:
+            period_name = self._moderation_message_period_name(
+                user.locale,
+                period_code,
+            )
+            items.append(
+                MenuItem(
+                    text=(
+                        Localization.get(
+                            user.locale,
+                            "admin-moderation-message-filter-current",
+                            value=period_name,
+                        )
+                        if history_filter.period == period_code
+                        else period_name
+                    ),
+                    id=f"message_period_{period_code}",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            ADMIN_MODERATION_MESSAGE_PERIOD_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_MESSAGE_PERIOD_MENU,
+            "message_channel": history_filter.channel_code,
+            "message_period": history_filter.period,
+            "message_sort": history_filter.sort_order,
+        }
+
+    def _apply_moderation_message_filter(
+        self,
+        user: NetworkUser,
+        history_filter: GlobalChatHistoryFilter,
+    ) -> None:
+        """Apply a child selector value and restore its message-list parent."""
+        state = self.server.user_states.get(user.username, {})
+        stack = list(state.get("_stack", []))
+        if not stack or stack[-1].get("menu") != ADMIN_MODERATION_MESSAGES_MENU:
+            self._return_to_admin_root(user, "moderation")
+            return
+        parent = dict(stack[-1])
+        parent.update(
+            {
+                "message_channel": history_filter.channel_code,
+                "message_period": history_filter.period,
+                "message_sort": history_filter.sort_order,
+                "moderation_page": 1,
+            }
+        )
+        stack[-1] = parent
+        state["_stack"] = stack
+        self.server._nav_back(user)
+
+    def _show_moderation_clear_confirm_menu(
+        self, user: NetworkUser, clear_kind: str
+    ) -> None:
+        """Require a developer-only confirmation before deleting evidence."""
+        if not self._require_developer_moderation_access(user):
+            return
+        if clear_kind == "history":
+            count = self.server.db.count_global_chat_messages()
+            open_reports = self.server.db.count_moderation_reports(status="open")
+            prompt_key = "admin-moderation-clear-history-confirm"
+            prompt_kwargs = {"count": count, "open": open_reports}
+        elif clear_kind == "closed_reports":
+            count = self.server.db.count_moderation_reports(
+                statuses=CLOSED_REPORT_STATUSES
+            )
+            prompt_key = "admin-moderation-clear-closed-confirm"
+            prompt_kwargs = {"count": count}
+        else:
+            self._return_to_admin_root(user, "moderation")
+            return
+        show_confirmation_menu(
+            user,
+            ADMIN_MODERATION_CLEAR_CONFIRM_MENU,
+            prompt_key=prompt_key,
+            prompt_kwargs=prompt_kwargs,
+            confirm_choice=ConfirmationChoice("confirm", "confirm-yes"),
+            cancel_choice=ConfirmationChoice("back", "confirm-no"),
+            buffer="system",
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_MODERATION_CLEAR_CONFIRM_MENU,
+            "moderation_clear_kind": clear_kind,
+        }
+
     # ==================== Menu Display Functions ====================
 
     def _show_admin_menu(self, user: NetworkUser) -> None:
         """Show administration menu."""
         items = [
+            MenuItem(
+                text=Localization.get(user.locale, "admin-moderation"),
+                id="moderation",
+            ),
             MenuItem(
                 text=Localization.get(user.locale, "account-approval"),
                 id="account_approval",
@@ -601,11 +2547,20 @@ class AdministrationManager:
                 id="manage_motd",
             ),
         ]
-        if user.trust_level >= 3:
+        if user.trust_level >= DEVELOPER_TRUST_LEVEL:
             items.append(
                 MenuItem(
                     text=Localization.get(user.locale, "server-power-management"),
                     id="server_power",
+                )
+            )
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-database-management",
+                    ),
+                    id="database_management",
                 )
             )
             items.append(
@@ -682,6 +2637,7 @@ class AdministrationManager:
                             pages=pending.total_pages,
                         ),
                         id="page_summary",
+                        read_only=True,
                     )
                 )
             items.extend(
@@ -762,16 +2718,12 @@ class AdministrationManager:
 
     def _show_promote_confirm_menu(self, user: NetworkUser, target_username: str) -> None:
         """Show confirmation menu for promoting a user to admin."""
-        user.speak_l("confirm-promote", buffer="system", player=target_username)
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "promote_confirm_menu",
-            items,
-            multiletter=True,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="confirm-promote",
+            prompt_kwargs={"player": target_username},
+            buffer="system",
         )
         self.server.user_states[user.username] = {
             "menu": "promote_confirm_menu",
@@ -780,16 +2732,12 @@ class AdministrationManager:
 
     def _show_demote_confirm_menu(self, user: NetworkUser, target_username: str) -> None:
         """Show confirmation menu for demoting an admin."""
-        user.speak_l("confirm-demote", buffer="system", player=target_username)
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "demote_confirm_menu",
-            items,
-            multiletter=True,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="confirm-demote",
+            prompt_kwargs={"player": target_username},
+            buffer="system",
         )
         self.server.user_states[user.username] = {
             "menu": "demote_confirm_menu",
@@ -824,6 +2772,64 @@ class AdministrationManager:
         """Main entry point for handling admin-related menu selections."""
         if current_menu == "admin_menu":
             await self._handle_admin_menu_selection(user, selection_id)
+        elif current_menu == ADMIN_MODERATION_MENU:
+            await self._handle_moderation_selection(user, selection_id)
+        elif current_menu == ADMIN_MODERATION_REPORTS_MENU:
+            await self._handle_moderation_reports_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_REPORT_DETAIL_MENU:
+            await self._handle_moderation_report_detail_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_CONTEXT_MENU:
+            await self._handle_moderation_context_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_SENDER_RESULTS_MENU:
+            await self._handle_moderation_sender_results_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_HISTORY_MENU:
+            await self._handle_moderation_history_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_MESSAGES_MENU:
+            await self._handle_moderation_messages_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU:
+            await self._handle_moderation_message_language_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_MESSAGE_PERIOD_MENU:
+            await self._handle_moderation_message_period_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_MODERATION_CLEAR_CONFIRM_MENU:
+            await self._handle_moderation_clear_confirm_selection(
+                user, selection_id, state
+            )
+        elif current_menu == ADMIN_DATABASE_MENU:
+            await self._handle_database_management_selection(
+                user, selection_id
+            )
+        elif current_menu == ADMIN_DATABASE_BACKUP_CONFIRM_MENU:
+            await self._handle_database_backup_confirm_selection(
+                user, selection_id
+            )
+        elif current_menu == ADMIN_DATABASE_STORAGE_ANALYSIS_MENU:
+            await self._handle_database_storage_analysis_selection(
+                user, selection_id
+            )
+        elif current_menu == ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU:
+            await self._handle_database_storage_cleanup_confirm_selection(
+                user, selection_id
+            )
+        elif current_menu == ADMIN_DATABASE_COMPACT_CONFIRM_MENU:
+            await self._handle_database_compact_confirm_selection(
+                user, selection_id
+            )
         elif current_menu == "account_approval_menu":
             await self._handle_account_approval_selection(user, selection_id, state)
         elif current_menu == "pending_user_actions_menu":
@@ -871,6 +2877,8 @@ class AdministrationManager:
              await self._handle_server_power_reason_selection(user, selection_id, state)
         elif current_menu == "server_power_confirm_menu":
              await self._handle_server_power_confirm_selection(user, selection_id, state)
+        elif current_menu == ADMIN_LOCALIZED_TEXT_MENU:
+             await self._handle_admin_localized_text_selection(user, selection_id, state)
         elif current_menu == "smtp_settings_menu":
              await self._handle_smtp_settings_selection(user, selection_id)
         elif current_menu == "smtp_encryption_menu":
@@ -882,6 +2890,8 @@ class AdministrationManager:
         """Handle admin menu selection."""
         if selection_id == "account_approval":
             self.server._nav_push(user, self._show_account_approval_menu)
+        elif selection_id == "moderation":
+            self.server._nav_push(user, self._show_moderation_menu)
         elif selection_id == "promote_admin":
             self.server._nav_push(user, self._show_promote_admin_menu)
         elif selection_id == "demote_admin":
@@ -901,19 +2911,939 @@ class AdministrationManager:
         elif selection_id == "manage_motd":
             self.server._nav_push(user, self._show_manage_motd_menu)
         elif selection_id == "server_power":
-            if user.trust_level >= 3:
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL:
                 self.server._nav_push(user, self._show_server_power_menu)
             else:
                 user.speak_l("dev-only-action", buffer="system")
                 self.server._nav_refresh(user, self._show_admin_menu)
+        elif selection_id == "database_management":
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+                self.server._nav_push(
+                    user,
+                    self._show_database_management_menu,
+                )
+            else:
+                user.speak_l("dev-only-action", buffer="system")
+                self.server._nav_refresh(user, self._show_admin_menu)
         elif selection_id == "smtp_settings":
-            if user.trust_level >= 3:
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL:
                 self.server._nav_push(user, self._show_smtp_settings_menu)
             else:
                 user.speak_l("dev-only-action", buffer="system")
                 self.server._nav_refresh(user, self._show_admin_menu)
         elif selection_id == "back":
             self.server._nav_back(user)
+
+    def _require_developer_database_access(self, user: NetworkUser) -> bool:
+        """Protect database maintenance at display and action time."""
+        if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+            return True
+        user.speak_l("dev-only-action", buffer="system")
+        self._return_to_admin_root(user, "database_management")
+        return False
+
+    def _show_database_management_menu(self, user: NetworkUser) -> None:
+        """Show the extensible developer-only database maintenance section."""
+        if not self._require_developer_database_access(user):
+            return
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-management-summary",
+                ),
+                id="database_management_summary",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-backup",
+                ),
+                id="backup_database",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-storage-analyze",
+                ),
+                id="analyze_storage",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-storage-cleanup",
+                ),
+                id="cleanup_storage",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-compact",
+                ),
+                id="compact_database",
+            ),
+            MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+        ]
+        user.show_menu(
+            ADMIN_DATABASE_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {"menu": ADMIN_DATABASE_MENU}
+
+    def _show_database_backup_confirm_menu(self, user: NetworkUser) -> None:
+        """Confirm an exclusive, validated SQLite backup operation."""
+        if not self._require_developer_database_access(user):
+            return
+        show_confirmation_menu(
+            user,
+            ADMIN_DATABASE_BACKUP_CONFIRM_MENU,
+            prompt_key="admin-database-backup-confirm",
+            confirm_choice=ConfirmationChoice("confirm", "confirm-yes"),
+            cancel_choice=ConfirmationChoice("back", "confirm-no"),
+            buffer="system",
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_DATABASE_BACKUP_CONFIRM_MENU
+        }
+
+    def _database_storage_analysis_rows(
+        self,
+        user: NetworkUser,
+        analysis: DatabaseStorageAnalysis,
+        *,
+        include_all_categories: bool,
+    ) -> list[MenuItem]:
+        """Build stable read-only rows from one structured cleanup preview."""
+        rows = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-storage-analysis-summary",
+                    size=_localized_database_size(
+                        user.locale,
+                        analysis.database_size_bytes,
+                    ),
+                    reusable=_localized_database_size(
+                        user.locale,
+                        analysis.reusable_database_bytes,
+                    ),
+                    records=analysis.total_candidate_records,
+                ),
+                id="storage_analysis_summary",
+                read_only=True,
+            )
+        ]
+        visible_categories = (
+            analysis.categories
+            if include_all_categories
+            else tuple(
+                category for category in analysis.categories if category.count
+            )
+        )
+        for category in visible_categories:
+            label = Localization.get(
+                user.locale,
+                "admin-database-storage-category-"
+                + category.code.replace("_", "-"),
+                days=category.retention_days or 0,
+            )
+            rows.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-database-storage-category-row",
+                        category=label,
+                        count=category.count,
+                    ),
+                    id=f"storage_category_{category.code}",
+                    read_only=True,
+                )
+            )
+        if not visible_categories:
+            rows.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-database-storage-no-record-candidates",
+                    ),
+                    id="storage_no_record_candidates",
+                    read_only=True,
+                )
+            )
+        rows.append(
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-storage-temporary-files",
+                    count=analysis.incomplete_backup_file_count,
+                    size=_localized_database_size(
+                        user.locale,
+                        analysis.incomplete_backup_file_bytes,
+                    ),
+                ),
+                id="storage_temporary_files",
+                read_only=True,
+            )
+        )
+        if analysis.invalid_timestamp_values:
+            rows.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-database-storage-invalid-timestamps",
+                        count=analysis.invalid_timestamp_values,
+                    ),
+                    id="storage_invalid_timestamps",
+                    read_only=True,
+                )
+            )
+        rows.append(
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "admin-database-storage-exclusions",
+                ),
+                id="storage_exclusions",
+                read_only=True,
+            )
+        )
+        return rows
+
+    def _show_database_storage_analysis_menu(
+        self,
+        user: NetworkUser,
+        analysis: DatabaseStorageAnalysis,
+    ) -> None:
+        """Show a non-mutating, refreshable storage-cleanup preview."""
+        if not self._require_developer_database_access(user):
+            return
+        items = self._database_storage_analysis_rows(
+            user,
+            analysis,
+            include_all_categories=True,
+        )
+        items.extend(
+            (
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "admin-database-storage-refresh-analysis",
+                    ),
+                    id="refresh",
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            )
+        )
+        user.show_menu(
+            ADMIN_DATABASE_STORAGE_ANALYSIS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_DATABASE_STORAGE_ANALYSIS_MENU,
+            "storage_analysis": analysis,
+        }
+
+    def _show_database_storage_cleanup_confirm_menu(
+        self,
+        user: NetworkUser,
+        analysis: DatabaseStorageAnalysis,
+    ) -> None:
+        """Confirm the exclusive cleanup using a recent eligibility preview."""
+        if not self._require_developer_database_access(user):
+            return
+        show_confirmation_menu(
+            user,
+            ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU,
+            prompt_key="admin-database-storage-cleanup-confirm",
+            context_items=self._database_storage_analysis_rows(
+                user,
+                analysis,
+                include_all_categories=False,
+            ),
+            confirm_choice=ConfirmationChoice("confirm", "confirm-yes"),
+            cancel_choice=ConfirmationChoice("back", "confirm-no"),
+            buffer="system",
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU,
+            "storage_analysis": analysis,
+        }
+
+    def _show_database_compact_confirm_menu(self, user: NetworkUser) -> None:
+        """Confirm an exclusive SQLite compaction operation."""
+        if not self._require_developer_database_access(user):
+            return
+        show_confirmation_menu(
+            user,
+            ADMIN_DATABASE_COMPACT_CONFIRM_MENU,
+            prompt_key="admin-database-compact-confirm",
+            confirm_choice=ConfirmationChoice("confirm", "confirm-yes"),
+            cancel_choice=ConfirmationChoice("back", "confirm-no"),
+            buffer="system",
+        )
+        self.server.user_states[user.username] = {
+            "menu": ADMIN_DATABASE_COMPACT_CONFIRM_MENU
+        }
+
+    async def _handle_database_management_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+    ) -> None:
+        if not self._require_developer_database_access(user):
+            return
+        if selection_id == "backup_database":
+            self.server._nav_push(
+                user,
+                self._show_database_backup_confirm_menu,
+            )
+        elif selection_id in {"analyze_storage", "cleanup_storage"}:
+            analysis = await self._analyze_database_storage(user)
+            if analysis is None:
+                return
+            show_fn = (
+                self._show_database_storage_analysis_menu
+                if selection_id == "analyze_storage"
+                else self._show_database_storage_cleanup_confirm_menu
+            )
+            self.server._nav_push(user, show_fn, analysis)
+        elif selection_id == "compact_database":
+            self.server._nav_push(
+                user,
+                self._show_database_compact_confirm_menu,
+            )
+        elif selection_id == "back":
+            self.server._nav_back(user)
+
+    async def _analyze_database_storage(
+        self,
+        user: NetworkUser,
+    ) -> DatabaseStorageAnalysis | None:
+        try:
+            return await self.server.maintenance_manager.analyze_storage()
+        except DatabaseMaintenanceBusyError:
+            user.speak_l(
+                "admin-database-maintenance-busy",
+                buffer="system",
+            )
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Developer-requested storage analysis failed"
+            )
+            user.speak_l(
+                "admin-database-storage-analysis-failed",
+                buffer="system",
+            )
+        return None
+
+    async def _handle_database_storage_analysis_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+    ) -> None:
+        if not self._require_developer_database_access(user):
+            return
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id != "refresh":
+            return
+        analysis = await self._analyze_database_storage(user)
+        if analysis is not None:
+            self.server._nav_refresh(
+                user,
+                self._show_database_storage_analysis_menu,
+                analysis,
+            )
+
+    async def _handle_database_storage_cleanup_confirm_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+    ) -> None:
+        if not self._require_developer_database_access(user):
+            return
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id != "confirm":
+            return
+
+        current_analysis = await self._analyze_database_storage(user)
+        if current_analysis is None:
+            return
+        if not current_analysis.has_candidates:
+            user.speak_l(
+                "admin-database-storage-cleanup-not-needed",
+                buffer="system",
+            )
+            self.server._nav_back(user)
+            return
+
+        try:
+            operation_result = await self.server.maintenance_manager.clean_storage(
+                requested_by=user.username,
+            )
+        except DatabaseMaintenanceBusyError:
+            user.speak_l(
+                "admin-database-maintenance-busy",
+                buffer="system",
+            )
+        except DatabaseMaintenanceUnavailableError:
+            # The manager delivered the critical notice and deliberately keeps
+            # the server frozen for operator recovery.
+            pass
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Developer-requested storage cleanup failed"
+            )
+            user.speak_l(
+                "admin-database-storage-cleanup-failed",
+                buffer="system",
+            )
+        else:
+            result = operation_result.cleanup
+            backup = operation_result.safety_backup
+            user.speak_l(
+                "admin-database-storage-cleanup-success",
+                buffer="system",
+                records=result.total_deleted_records,
+                files=backup.incomplete_files_removed,
+                file_size=_localized_database_size(
+                    user.locale,
+                    backup.incomplete_file_bytes_removed,
+                ),
+                reusable=_localized_database_size(
+                    user.locale,
+                    result.reusable_database_bytes,
+                ),
+                filename=backup.path.name,
+            )
+        if not self.server.maintenance_manager.is_active:
+            self.server._nav_back(user)
+
+    async def _handle_database_backup_confirm_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+    ) -> None:
+        if not self._require_developer_database_access(user):
+            return
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id != "confirm":
+            return
+
+        try:
+            result = await self.server.maintenance_manager.back_up_database(
+                requested_by=user.username,
+            )
+        except DatabaseMaintenanceBusyError:
+            user.speak_l(
+                "admin-database-maintenance-busy",
+                buffer="system",
+            )
+        except DatabaseMaintenanceUnavailableError:
+            # The manager already delivered an immediate critical notice and
+            # intentionally keeps all queued output frozen.
+            pass
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Developer-requested database backup failed"
+            )
+            user.speak_l(
+                "admin-database-backup-failed",
+                buffer="system",
+            )
+        else:
+            user.speak_l(
+                "admin-database-backup-success",
+                buffer="system",
+                filename=result.path.name,
+                size=_localized_database_size(user.locale, result.size_bytes),
+            )
+        if not self.server.maintenance_manager.is_active:
+            self.server._nav_back(user)
+
+    async def _handle_database_compact_confirm_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+    ) -> None:
+        if not self._require_developer_database_access(user):
+            return
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id != "confirm":
+            return
+
+        try:
+            operation_result = await self.server.maintenance_manager.compact_database(
+                requested_by=user.username,
+            )
+        except DatabaseMaintenanceBusyError:
+            user.speak_l(
+                "admin-database-maintenance-busy",
+                buffer="system",
+            )
+        except DatabaseMaintenanceUnavailableError:
+            # The manager already delivered an immediate critical notice and
+            # intentionally keeps all queued output frozen.
+            pass
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Developer-requested database compaction failed"
+            )
+            user.speak_l(
+                "admin-database-compact-failed",
+                buffer="system",
+            )
+        else:
+            result = operation_result.compaction
+            user.speak_l(
+                "admin-database-compact-success",
+                buffer="system",
+                before=_localized_database_size(user.locale, result.before_bytes),
+                after=_localized_database_size(user.locale, result.after_bytes),
+                reclaimed=_localized_database_size(
+                    user.locale,
+                    result.reclaimed_bytes,
+                ),
+                filename=operation_result.safety_backup.path.name,
+            )
+        if not self.server.maintenance_manager.is_active:
+            self.server._nav_back(user)
+
+    async def _handle_moderation_selection(
+        self, user: NetworkUser, selection_id: str
+    ) -> None:
+        if selection_id == "toggle_global_chat":
+            if user.trust_level < DEVELOPER_TRUST_LEVEL:
+                user.speak_l("dev-only-action", buffer="system")
+                self.server._nav_refresh(user, self._show_moderation_menu)
+                return
+            enabled = not self.server.global_chat_sending_enabled
+            try:
+                self.server.set_global_chat_sending_enabled(enabled)
+            except Exception:
+                logging.getLogger("playaural").exception(
+                    "Failed to persist the global-chat availability setting"
+                )
+                user.speak_l(
+                    "admin-moderation-global-chat-update-failed",
+                    buffer="system",
+                )
+                return
+            announcement_key = (
+                "global-chat-availability-enabled"
+                if enabled
+                else "global-chat-availability-disabled"
+            )
+            for recipient in tuple(self.server.users.values()):
+                recipient.play_sound_family("notify", buffer="system")
+                recipient.speak_l(announcement_key, buffer="system")
+                recipient_state = self.server.user_states.get(
+                    recipient.username,
+                    {},
+                )
+                if recipient_state.get("menu") == ADMIN_MODERATION_MENU:
+                    self.server._nav_refresh(
+                        recipient,
+                        self._show_moderation_menu,
+                    )
+        elif selection_id == "reports_open":
+            self.server._nav_push(
+                user, self._show_moderation_reports_menu, "open"
+            )
+        elif selection_id == "reports_closed":
+            self.server._nav_push(
+                user, self._show_moderation_reports_menu, "closed"
+            )
+        elif selection_id == "reports_all":
+            self.server._nav_push(
+                user, self._show_moderation_reports_menu, "all"
+            )
+        elif selection_id == "browse_messages":
+            self.server._nav_push(user, self._show_moderation_messages_menu)
+        elif selection_id == "find_history":
+            self._show_moderation_history_input(user)
+        elif selection_id == "clear_history":
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+                self.server._nav_push(
+                    user,
+                    self._show_moderation_clear_confirm_menu,
+                    "history",
+                )
+            else:
+                user.speak_l("dev-only-action", buffer="system")
+                self.server._nav_refresh(user, self._show_moderation_menu)
+        elif selection_id == "clear_closed_reports":
+            if user.trust_level >= DEVELOPER_TRUST_LEVEL:
+                self.server._nav_push(
+                    user,
+                    self._show_moderation_clear_confirm_menu,
+                    "closed_reports",
+                )
+            else:
+                user.speak_l("dev-only-action", buffer="system")
+                self.server._nav_refresh(user, self._show_moderation_menu)
+        elif selection_id == "back":
+            self.server._nav_back(user)
+
+    async def _handle_moderation_reports_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        report_filter = str(state.get("report_filter", "open"))
+        if report_filter not in {"open", "closed", "all"}:
+            report_filter = "open"
+        if selection_id in MENU_PAGE_IDS:
+            next_page = page_for_selection(
+                selection_id,
+                state.get("moderation_page", 1),
+                state.get("moderation_page_count", 1),
+            )
+            if next_page is None:
+                return
+            if is_page_refresh(selection_id):
+                announce_page_refresh(user)
+            self.server._nav_refresh(
+                user,
+                self._show_moderation_reports_menu,
+                report_filter,
+                next_page,
+                focus_page_start=is_page_navigation(selection_id),
+            )
+            return
+        prefix = "moderation_report_"
+        if not selection_id.startswith(prefix):
+            return
+        try:
+            report_id = int(selection_id[len(prefix):])
+        except ValueError:
+            return
+        if self.server.db.get_moderation_report(report_id) is None:
+            user.speak_l(
+                "admin-moderation-report-unavailable", buffer="system"
+            )
+            self.server._nav_refresh(
+                user,
+                self._show_moderation_reports_menu,
+                report_filter,
+                int(state.get("moderation_page", 1) or 1),
+            )
+            return
+        self.server._nav_push(
+            user, self._show_moderation_report_detail_menu, report_id
+        )
+
+    async def _handle_moderation_report_detail_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        try:
+            report_id = int(state.get("report_id", 0) or 0)
+        except (TypeError, ValueError):
+            report_id = 0
+        report = self.server.db.get_moderation_report(report_id)
+        if report is None:
+            user.speak_l(
+                "admin-moderation-report-unavailable", buffer="system"
+            )
+            self.server._nav_back(user)
+            return
+        if selection_id == "view_context":
+            self.server._nav_push(
+                user, self._show_moderation_context_menu, report.id
+            )
+            return
+        if selection_id == "view_target_history":
+            self.server._nav_push(
+                user,
+                self._show_moderation_history_menu,
+                report.reported_uuid,
+            )
+            return
+        prefix = "set_status_"
+        if not selection_id.startswith(prefix):
+            return
+        status = selection_id[len(prefix):]
+        if status not in CLOSED_REPORT_STATUSES:
+            return
+        if report.status != "open":
+            user.speak_l(
+                "admin-moderation-report-already-closed", buffer="system"
+            )
+            self.server._nav_refresh(
+                user, self._show_moderation_report_detail_menu, report.id
+            )
+            return
+        updated = self.server.db.set_moderation_report_status(
+            report.id,
+            status,
+            reviewer_uuid=user.uuid,
+            reviewer_username=user.username,
+        )
+        if updated:
+            user.speak_l(
+                "admin-moderation-report-status-updated",
+                buffer="system",
+                id=report.id,
+                status=self._moderation_status_name(user.locale, status),
+            )
+        else:
+            user.speak_l(
+                "admin-moderation-report-already-closed", buffer="system"
+            )
+        self.server._nav_refresh(
+            user, self._show_moderation_report_detail_menu, report.id
+        )
+
+    async def _handle_moderation_sender_results_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        username = str(state.get("history_username", ""))
+        if selection_id in MENU_PAGE_IDS:
+            next_page = page_for_selection(
+                selection_id,
+                state.get("moderation_page", 1),
+                state.get("moderation_page_count", 1),
+            )
+            if next_page is None:
+                return
+            if is_page_refresh(selection_id):
+                announce_page_refresh(user)
+            self.server._nav_refresh(
+                user,
+                self._show_moderation_sender_results_menu,
+                username,
+                next_page,
+                focus_page_start=is_page_navigation(selection_id),
+            )
+            return
+        prefix = "history_sender_"
+        if selection_id.startswith(prefix):
+            sender_uuid = selection_id[len(prefix):]
+            if not sender_uuid:
+                return
+            self.server._nav_push(
+                user, self._show_moderation_history_menu, sender_uuid
+            )
+
+    async def _handle_moderation_context_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        """Navigate one bounded page of retained report context."""
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id not in MENU_PAGE_IDS:
+            return
+        try:
+            report_id = int(state.get("report_id", 0) or 0)
+        except (TypeError, ValueError):
+            report_id = 0
+        if report_id <= 0:
+            self.server._nav_back(user)
+            return
+        next_page = page_for_selection(
+            selection_id,
+            state.get("moderation_page", 1),
+            state.get("moderation_page_count", 1),
+        )
+        if next_page is None:
+            return
+        if is_page_refresh(selection_id):
+            announce_page_refresh(user)
+        self.server._nav_refresh(
+            user,
+            self._show_moderation_context_menu,
+            report_id,
+            next_page,
+            focus_page_start=is_page_navigation(selection_id),
+        )
+
+    async def _handle_moderation_history_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id not in MENU_PAGE_IDS:
+            return
+        sender_uuid = str(state.get("history_sender_uuid", ""))
+        if not sender_uuid:
+            self.server._nav_back(user)
+            return
+        next_page = page_for_selection(
+            selection_id,
+            state.get("moderation_page", 1),
+            state.get("moderation_page_count", 1),
+        )
+        if next_page is None:
+            return
+        if is_page_refresh(selection_id):
+            announce_page_refresh(user)
+        self.server._nav_refresh(
+            user,
+            self._show_moderation_history_menu,
+            sender_uuid,
+            next_page,
+            focus_page_start=is_page_navigation(selection_id),
+        )
+
+    async def _handle_moderation_messages_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        """Handle the paginated message browser and its exposed filters."""
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        history_filter = self._moderation_message_filter_from_state(state)
+        if selection_id == "message_filter_sort":
+            next_sort = (
+                "oldest"
+                if history_filter.sort_order == "newest"
+                else "newest"
+            )
+            self.server._nav_refresh(
+                user,
+                self._show_moderation_messages_menu,
+                history_filter.channel_code,
+                history_filter.period,
+                next_sort,
+                1,
+            )
+            return
+        if selection_id == "message_filter_language":
+            self.server._nav_push(
+                user,
+                self._show_moderation_message_language_menu,
+                history_filter.channel_code,
+                history_filter.period,
+                history_filter.sort_order,
+            )
+            return
+        if selection_id == "message_filter_period":
+            self.server._nav_push(
+                user,
+                self._show_moderation_message_period_menu,
+                history_filter.channel_code,
+                history_filter.period,
+                history_filter.sort_order,
+            )
+            return
+        if selection_id == "message_filter_reset":
+            self.server._nav_refresh(
+                user,
+                self._show_moderation_messages_menu,
+            )
+            return
+        if selection_id not in MENU_PAGE_IDS:
+            return
+        next_page = page_for_selection(
+            selection_id,
+            state.get("moderation_page", 1),
+            state.get("moderation_page_count", 1),
+        )
+        if next_page is None:
+            return
+        if is_page_refresh(selection_id):
+            announce_page_refresh(user)
+        self.server._nav_refresh(
+            user,
+            self._show_moderation_messages_menu,
+            history_filter.channel_code,
+            history_filter.period,
+            history_filter.sort_order,
+            next_page,
+            focus_page_start=is_page_navigation(selection_id),
+        )
+
+    async def _handle_moderation_message_language_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        """Apply one language facet without adding redundant stack frames."""
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        prefix = "message_language_"
+        if not selection_id.startswith(prefix):
+            return
+        selected = selection_id[len(prefix):]
+        channel_code = None if selected == "all" else selected
+        history_filter = GlobalChatHistoryFilter.from_values(
+            channel_code=channel_code,
+            period=state.get("message_period"),
+            sort_order=state.get("message_sort"),
+        )
+        if selected != "all" and history_filter.channel_code != selected:
+            return
+        self._apply_moderation_message_filter(user, history_filter)
+
+    async def _handle_moderation_message_period_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        """Apply one UTC date facet without adding redundant stack frames."""
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        prefix = "message_period_"
+        if not selection_id.startswith(prefix):
+            return
+        period = selection_id[len(prefix):]
+        if period not in GLOBAL_CHAT_HISTORY_PERIODS:
+            return
+        history_filter = GlobalChatHistoryFilter.from_values(
+            channel_code=state.get("message_channel"),
+            period=period,
+            sort_order=state.get("message_sort"),
+        )
+        self._apply_moderation_message_filter(user, history_filter)
+
+    async def _handle_moderation_clear_confirm_selection(
+        self, user: NetworkUser, selection_id: str, state: dict[str, Any]
+    ) -> None:
+        if selection_id == "back":
+            self.server._nav_back(user)
+            return
+        if selection_id != "confirm":
+            return
+        if not self._require_developer_moderation_access(user):
+            return
+        clear_kind = str(state.get("moderation_clear_kind", ""))
+        if clear_kind == "history":
+            count = self.server.db.clear_global_chat_messages()
+            user.speak_l(
+                "admin-moderation-history-cleared",
+                buffer="system",
+                count=count,
+            )
+        elif clear_kind == "closed_reports":
+            count = self.server.db.clear_closed_moderation_reports()
+            user.speak_l(
+                "admin-moderation-closed-reports-cleared",
+                buffer="system",
+                count=count,
+            )
+        else:
+            self._return_to_admin_root(user, "moderation")
+            return
+        self.server._nav_back(user)
 
     async def _handle_account_approval_selection(
         self, user: NetworkUser, selection_id: str, state: dict[str, Any]
@@ -922,13 +3852,15 @@ class AdministrationManager:
         if selection_id == "back":
             self.server._nav_back(user)
         elif selection_id in MENU_PAGE_IDS:
-            current_page = int(state.get("account_approval_page", 1) or 1)
-            page_count = max(1, int(state.get("account_approval_page_count", 1) or 1))
-            next_page = page_for_selection(selection_id, current_page, page_count)
+            next_page = page_for_selection(
+                selection_id,
+                state.get("account_approval_page", 1),
+                state.get("account_approval_page_count", 1),
+            )
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self.server._nav_refresh(
                 user,
                 self._show_account_approval_menu,
@@ -1084,8 +4016,10 @@ class AdministrationManager:
             admin.speak_l("account-approved", buffer="system", player=username)
 
             # Notify other admins of the account action
-            self._notify_admins(
-                "account-action", "accountactionnotify.ogg", exclude_username=admin.username
+            self.server._notify_admins(
+                "account-action",
+                "accountactionnotify.ogg",
+                exclude_username=admin.username,
             )
 
             # Check if the user is online and waiting for approval
@@ -1099,6 +4033,7 @@ class AdministrationManager:
                     # User is online and waiting - welcome them and show main menu
                     waiting_user.speak_l("account-approved-welcome", buffer="system")
                     waiting_user.play_sound("accountapprove.ogg")
+                    waiting_user.complete_session_handover()
                     self.server._show_main_menu(waiting_user)
 
         self.refresh_account_approval_menus(exclude_username=admin.username)
@@ -1107,37 +4042,70 @@ class AdministrationManager:
     @require_admin
     async def _decline_user(self, admin: NetworkUser, username: str) -> None:
         """Decline and delete a pending user account."""
-        # Check if the user is online first
-        waiting_user = self.server.users.get(username)
-
-        if self.server.db.delete_user(username):
+        target_record = self.server.db.get_user(username)
+        target_locale = target_record.locale if target_record else "en"
+        deleted = await self.server._delete_account_and_evict(
+            username,
+            {
+                "type": "disconnect",
+                "reason": Localization.get(
+                    target_locale,
+                    "account-declined-goodbye",
+                ),
+                "reconnect": False,
+            },
+        )
+        if deleted:
             admin.speak_l("account-declined", buffer="system", player=username)
 
             # Notify other admins of the account action
-            self._notify_admins(
-                "account-action", "accountactionnotify.ogg", exclude_username=admin.username
+            self.server._notify_admins(
+                "account-action",
+                "accountactionnotify.ogg",
+                exclude_username=admin.username,
             )
-
-            # If user is online, disconnect them
-            if waiting_user:
-                waiting_user.speak_l("account-declined-goodbye", buffer="system")
-                await waiting_user.connection.send({"type": "disconnect", "reconnect": False})
 
         self.refresh_account_approval_menus(exclude_username=admin.username)
         self.server._nav_back(admin)
+
+    def _reject_stale_role_target(
+        self,
+        admin: NetworkUser,
+        username: str,
+        focus_id: str,
+    ) -> None:
+        """Explain and safely exit an outdated role-confirmation workflow."""
+        admin.speak_l(
+            "admin-role-target-changed",
+            buffer="system",
+            player=username,
+        )
+        self._return_to_admin_root(admin, focus_id)
 
     @require_admin
     async def _promote_to_admin(
         self, admin: NetworkUser, username: str, broadcast_scope: str
     ) -> None:
         """Promote a user to admin."""
-        # Update trust level in database
-        self.server.db.update_user_trust_level(username, 2)
+        try:
+            change = self.server.db.update_user_trust_level(
+                username,
+                ADMIN_TRUST_LEVEL,
+                expected_trust_level=USER_TRUST_LEVEL,
+            )
+        except ValueError:
+            self._reject_stale_role_target(admin, username, "promote_admin")
+            return
+        if change is None:
+            self._reject_stale_role_target(admin, username, "promote_admin")
+            return
+        username = change.username
 
         # Update the user's trust level if they are online
         target_user = self.server.users.get(username)
         if target_user:
-            target_user.set_trust_level(2)
+            target_user.set_trust_level(ADMIN_TRUST_LEVEL)
+            self.server.on_user_presence_changed()
 
         # Always notify the target user with personalized message
         if target_user:
@@ -1166,23 +4134,25 @@ class AdministrationManager:
         self, admin: NetworkUser, username: str, broadcast_scope: str
     ) -> None:
         """Demote an admin to regular user."""
-        # Check target trust level first
-        target_record = self.server.db.get_user(username)
-        if not target_record:
+        try:
+            change = self.server.db.update_user_trust_level(
+                username,
+                USER_TRUST_LEVEL,
+                expected_trust_level=ADMIN_TRUST_LEVEL,
+            )
+        except ValueError:
+            self._reject_stale_role_target(admin, username, "demote_admin")
             return
-            
-        if target_record.trust_level >= 3:
-            # Cannot demote developer
-            admin.speak_l("permission-denied", buffer="system") # Fallback or new key
+        if change is None:
+            self._reject_stale_role_target(admin, username, "demote_admin")
             return
-
-        # Update trust level in database
-        self.server.db.update_user_trust_level(username, 1)
+        username = change.username
 
         # Update the user's trust level if they are online
         target_user = self.server.users.get(username)
         if target_user:
-            target_user.set_trust_level(1)
+            target_user.set_trust_level(USER_TRUST_LEVEL)
+            self.server.on_user_presence_changed()
 
         # Always notify the target user with personalized message
         if target_user:
@@ -1220,7 +4190,10 @@ class AdministrationManager:
                 continue  # Don't send broadcasts to unapproved users
             if exclude_username and username == exclude_username:
                 continue  # Skip the excluded user
-            if broadcast_scope == "admins" and user.trust_level < 2:
+            if (
+                broadcast_scope == "admins"
+                and user.trust_level < ADMIN_TRUST_LEVEL
+            ):
                 continue  # Only admins if broadcasting to admins only
             user.speak_l(message_id, buffer="system", player=player_name)
             user.play_sound(sound)
@@ -1245,13 +4218,13 @@ class AdministrationManager:
         input_id = packet.get("input_id")
         value = packet.get("text", packet.get("value")) # Support both just in case
 
-        if menu_id in ADMIN_MENU_IDS and user.trust_level < 2:
+        if menu_id in ADMIN_MENU_IDS and user.trust_level < ADMIN_TRUST_LEVEL:
             user.speak_l("not-admin-anymore", buffer="system")
             self.server._show_main_menu(user)
             return True
 
         if menu_id == "smtp_setting_input":
-            if user.trust_level < 3:
+            if user.trust_level < DEVELOPER_TRUST_LEVEL:
                 user.speak_l("dev-only-action", buffer="system")
                 self.server._nav_back(user)
                 return True
@@ -1297,6 +4270,24 @@ class AdministrationManager:
                 user.speak_l("admin-smtp-updated-success", buffer="system")
             self.server._restore_input_parent(user, state)
             return True
+        elif menu_id == ADMIN_MODERATION_HISTORY_INPUT:
+            if input_id != ADMIN_MODERATION_HISTORY_INPUT:
+                self.server._restore_input_parent(user, state)
+                return True
+            username = str(value or "").strip()
+            if not username:
+                self.server._restore_input_parent(user, state)
+                return True
+            self.server._nav_push_from_input(
+                user,
+                self._show_moderation_sender_results_menu,
+                username,
+                fallback_parent={
+                    "menu": ADMIN_MODERATION_MENU,
+                    "_last_selection_id": "find_history",
+                },
+            )
+            return True
         elif menu_id == ADMIN_TARGET_SEARCH_INPUT and input_id == ADMIN_TARGET_SEARCH_INPUT:
             mode = state.get("target_mode")
             if not mode:
@@ -1340,146 +4331,72 @@ class AdministrationManager:
                 delay_seconds,
             )
             return True
-        elif (
-            menu_id == "server_power_custom_reason_input"
-            and input_id.startswith("server_power_reason_")
-        ):
-            if not self._require_dev_power(user):
+        elif menu_id == ADMIN_LOCALIZED_TEXT_INPUT:
+            parent = dict(state.get("_parent_frame") or {})
+            if parent.get("menu") != ADMIN_LOCALIZED_TEXT_MENU:
+                self._return_to_admin_root(user)
                 return True
-            language = input_id.split("server_power_reason_", 1)[1]
-            action = str(state.get("power_action") or "")
-            delay_seconds = int(state.get("power_delay_seconds") or 0)
-            pending_languages = list(state.get("pending_languages", []))
-            translations = dict(state.get("translations", {}))
-            if not value:
+            purpose = str(parent.get("localized_text_purpose") or "")
+            spec = ADMIN_LOCALIZED_TEXT_SPECS.get(purpose)
+            if spec is None or purpose != state.get("localized_text_purpose"):
+                self._return_to_admin_root(user)
+                return True
+            if not self._require_localized_text_access(user, spec):
+                return True
+            if input_id != ADMIN_LOCALIZED_TEXT_INPUT:
                 self.server._restore_input_parent(user, state)
                 return True
-            translations[language] = str(value).strip()
-            if language in pending_languages:
-                pending_languages.remove(language)
-            if pending_languages:
-                self._prompt_power_reason_language(
-                    user,
-                    pending_languages[0],
-                    pending_languages,
-                    translations,
-                    action,
-                    delay_seconds,
-                )
-            else:
-                self.server._restore_input_parent(user, state)
-                self.server._nav_push(
-                    user,
-                    self._show_server_power_confirm_menu,
-                    action,
-                    delay_seconds,
-                    "custom",
-                    translations,
-                )
-            return True
-        elif menu_id == "ban_custom_reason_input" and input_id == "ban_custom_reason_input":
-            if value:
-                target_username = state.get("target_username")
-                duration = state.get("duration")
-                if target_username and duration:
-                    # Prefix with CUSTOM_ to easily identify raw strings later
-                    await self._perform_ban(user, target_username, duration, f"CUSTOM_{value}")
-                else:
-                    self._return_to_admin_root(user, "ban_user")
-            else:
-                # Go back to reason selection if cancelled or empty
-                target_username = state.get("target_username")
-                duration = state.get("duration")
-                if target_username and duration:
-                    self.server._restore_input_parent(user, state)
-                else:
-                    self._return_to_admin_root(user, "ban_user")
-            return True
-        elif menu_id == "mute_custom_reason_input" and input_id == "mute_custom_reason_input":
-            if value:
-                target_username = state.get("target_username")
-                duration = state.get("duration")
-                if target_username and duration:
-                    await self._perform_mute(user, target_username, duration, f"CUSTOM_{value}")
-                else:
-                    self._return_to_admin_root(user, "mute_user")
-            else:
-                target_username = state.get("target_username")
-                duration = state.get("duration")
-                if target_username and duration:
-                    self.server._restore_input_parent(user, state)
-                else:
-                    self._return_to_admin_root(user, "mute_user")
-            return True
-        elif menu_id == "admin_motd_version_input" and input_id == "motd_version":
-            if value:
+            field = str(state.get("localized_text_field") or "")
+            context = dict(parent.get("localized_text_context") or {})
+            translations = dict(parent.get("localized_text_translations") or {})
+            raw_value = str(value or "")
+
+            if field == "version" and purpose == "motd":
                 try:
-                    version = int(value)
+                    version = int(raw_value.strip())
                     if version <= 0:
                         raise ValueError
-
-                    # Start prompting languages
-                    languages = Localization.get_available_languages()
-                    lang_codes = list(languages.keys())
-
-                    if lang_codes:
-                        first_lang = lang_codes[0]
-                        self._prompt_motd_language(user, first_lang, lang_codes, {}, version)
-                    else:
-                        user.speak_l("error-no-languages", buffer="system")
-                        self.server._restore_input_parent(user, state)
                 except ValueError:
                     user.speak_l("invalid-motd-version", buffer="system")
                     self.server._restore_input_parent(user, state)
-            else:
-                user.speak_l("motd-cancelled", buffer="system")
-                self.server._restore_input_parent(user, state)
-            return True
-        elif menu_id == "admin_motd_input" and input_id.startswith("motd_message_"):
-            language = input_id.split("motd_message_")[1]
-            if value:
-                # Save input
-                translations = state.get("translations", {})
-                translations[language] = value
-                state["translations"] = translations
-
-                version = state.get("version", 1)
-
-                # Get remaining languages
-                pending_languages = state.get("pending_languages", [])
-                if language in pending_languages:
-                    pending_languages.remove(language)
-
-                if pending_languages:
-                    # Prompt for next language
-                    next_lang = pending_languages[0]
-                    self._prompt_motd_language(user, next_lang, pending_languages, translations, version)
-                else:
-                    # All languages completed, save MOTD
-                    self.server.db.create_motd(version, translations)
-                    user.speak_l("motd-created", buffer="system", version=version)
-
-                    # Live Broadcast to all approved online users
-                    for u in self.server.users.values():
-                        if u.approved:
-                            motd_text = translations.get(u.locale, translations.get("en", list(translations.values())[0]))
-                            u.play_sound("notify.ogg")
-                            # We prefix it explicitly for clarity, but standard speak is fine
-                            # Use "system" buffer
-                            u.speak_l("motd-broadcast", buffer="system", message=motd_text)
-
+                    return True
+                context["version"] = version
+                parent["localized_text_context"] = context
+            elif field == "locale":
+                language = str(state.get("localized_text_language") or "")
+                if language not in Localization.available_locale_codes():
                     self.server._restore_input_parent(user, state)
+                    return True
+                text = normalize_localized_value(
+                    raw_value,
+                    multiline=spec.multiline,
+                )
+                if len(text) > spec.max_length:
+                    user.speak_l(
+                        "admin-localized-text-too-long",
+                        buffer="system",
+                        max=spec.max_length,
+                    )
+                    self.server._restore_input_parent(user, state)
+                    return True
+                if text:
+                    translations[language] = text
+                else:
+                    translations.pop(language, None)
+                parent["localized_text_translations"] = translations
             else:
-                # Cancelled
-                user.speak_l("motd-cancelled", buffer="system")
                 self.server._restore_input_parent(user, state)
+                return True
+
+            state["_parent_frame"] = parent
+            self.server._restore_input_parent(user, state)
             return True
 
         return False
 
     def _show_smtp_settings_menu(self, user: NetworkUser) -> None:
         """Show SMTP configuration menu. Dev-only."""
-        if user.trust_level < 3:
+        if user.trust_level < DEVELOPER_TRUST_LEVEL:
             user.speak_l("dev-only-action", buffer="system")
             self.server._nav_back(user)
             return
@@ -1520,7 +4437,7 @@ class AdministrationManager:
 
     async def _handle_smtp_settings_selection(self, user: NetworkUser, selection_id: str) -> None:
         """Handle selection in the SMTP settings menu. Dev-only."""
-        if user.trust_level < 3:
+        if user.trust_level < DEVELOPER_TRUST_LEVEL:
             user.speak_l("dev-only-action", buffer="system")
             self.server._nav_back(user)
             return
@@ -1593,7 +4510,7 @@ class AdministrationManager:
 
     async def _handle_smtp_encryption_selection(self, user: NetworkUser, selection_id: str) -> None:
         """Handle selection in the SMTP encryption menu. Dev-only."""
-        if user.trust_level < 3:
+        if user.trust_level < DEVELOPER_TRUST_LEVEL:
             user.speak_l("dev-only-action", buffer="system")
             self.server._nav_back(user)
             return
@@ -1631,7 +4548,7 @@ class AdministrationManager:
 
 
     def _require_dev_power(self, user: NetworkUser) -> bool:
-        if user.trust_level >= 3:
+        if user.trust_level >= DEVELOPER_TRUST_LEVEL:
             return True
         user.speak_l("dev-only-action", buffer="system")
         self._return_to_admin_root(user)
@@ -1862,19 +4779,15 @@ class AdministrationManager:
             self._return_to_admin_root(user, "server_power")
             return
         if selection_id == "reason_custom":
-            languages = Localization.get_available_languages()
-            pending = list(languages.keys())
-            if not pending:
-                user.speak_l("error-no-languages", buffer="system")
-                self.server._nav_back(user)
-                return
-            self._prompt_power_reason_language(
+            self.server._nav_push(
                 user,
-                pending[0],
-                pending,
+                self._show_admin_localized_text_menu,
+                "power",
                 {},
-                action,
-                delay_seconds,
+                {
+                    "power_action": action,
+                    "power_delay_seconds": delay_seconds,
+                },
             )
             return
         if selection_id.startswith("reason_"):
@@ -1887,35 +4800,6 @@ class AdministrationManager:
                 reason_id,
                 {},
             )
-
-    def _prompt_power_reason_language(
-        self,
-        user: NetworkUser,
-        language: str,
-        pending_languages: list[str],
-        translations: dict[str, str],
-        action: str,
-        delay_seconds: int,
-    ) -> None:
-        languages = Localization.get_available_languages(user.locale)
-        language_name = languages.get(language, language)
-        user.show_editbox(
-            f"server_power_reason_{language}",
-            Localization.get(
-                user.locale,
-                "server-power-custom-reason-prompt",
-                language=language_name,
-            ),
-            multiline=True,
-        )
-        self.server.enter_input_state(
-            user,
-            "server_power_custom_reason_input",
-            pending_languages=list(pending_languages),
-            translations=dict(translations),
-            power_action=action,
-            power_delay_seconds=delay_seconds,
-        )
 
     def _show_server_power_confirm_menu(
         self,
@@ -1933,29 +4817,22 @@ class AdministrationManager:
             if reason_id == "custom"
             else Localization.get(user.locale, f"server-power-reason-{reason_id}")
         )
-        items = [
-            MenuItem(
-                text=Localization.get(
-                    user.locale,
-                    "server-power-confirm-summary",
-                    action=self.server.power_manager.format_action(
-                        user.locale, action_enum
-                    ),
-                    duration=ServerPowerManager.format_duration(
-                        user.locale, delay_seconds
-                    ),
-                    reason=reason_text,
-                ),
-                id="",
-            ),
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="confirm"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="back"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "server_power_confirm_menu",
-            items,
-            multiletter=True,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="server-power-confirm-summary",
+            prompt_kwargs={
+                "action": self.server.power_manager.format_action(
+                    user.locale, action_enum
+                ),
+                "duration": ServerPowerManager.format_duration(
+                    user.locale, delay_seconds
+                ),
+                "reason": reason_text,
+            },
+            confirm_choice=ConfirmationChoice("confirm", "confirm-yes"),
+            cancel_choice=ConfirmationChoice("back", "confirm-no"),
+            buffer="system",
         )
         self.server.user_states[user.username] = {
             "menu": "server_power_confirm_menu",
@@ -1979,6 +4856,10 @@ class AdministrationManager:
             user.speak_l("server-power-already-scheduled", buffer="system")
             self._return_to_admin_root(user, "server_power")
             return
+        if self.server.maintenance_manager.is_active:
+            user.speak_l("server-power-maintenance-active", buffer="system")
+            self._return_to_admin_root(user, "server_power")
+            return
         try:
             action = PowerAction(str(state.get("power_action") or ""))
         except ValueError:
@@ -1987,13 +4868,18 @@ class AdministrationManager:
         delay_seconds = int(state.get("power_delay_seconds") or 0)
         reason_id = str(state.get("power_reason_id") or "unspecified")
         custom_reasons = dict(state.get("power_custom_reasons") or {})
-        operation = self.server.power_manager.schedule(
-            action=action,
-            delay_seconds=delay_seconds,
-            requested_by=user.username,
-            reason_id=reason_id,
-            custom_reasons=custom_reasons,
-        )
+        try:
+            operation = self.server.power_manager.schedule(
+                action=action,
+                delay_seconds=delay_seconds,
+                requested_by=user.username,
+                reason_id=reason_id,
+                custom_reasons=custom_reasons,
+            )
+        except RuntimeError:
+            user.speak_l("server-power-maintenance-active", buffer="system")
+            self._return_to_admin_root(user, "server_power")
+            return
         user.speak_l(
             "server-power-scheduled",
             buffer="system",
@@ -2029,11 +4915,11 @@ class AdministrationManager:
             else ""
         )
         if not motd_text:
-            motd_text = "Missing MOTD"
+            motd_text = Localization.get(user.locale, "motd-not-exists")
 
         items = [
-            MenuItem(text=line, id=f"line_{index}")
-            for index, line in enumerate(motd_text.split("\n"))
+            MenuItem(text=line, id="")
+            for line in motd_text.split("\n")
         ]
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
 
@@ -2050,13 +4936,13 @@ class AdministrationManager:
     ) -> None:
         """Handle MOTD management selection."""
         if selection_id == "create_update":
-            # First prompt for version number
-            user.show_editbox(
-                "motd_version",
-                Localization.get(user.locale, "motd-version-prompt"),
-                multiline=False,
+            self.server._nav_push(
+                user,
+                self._show_admin_localized_text_menu,
+                "motd",
+                {},
+                {"version": self.server.db.get_highest_motd_version() + 1},
             )
-            self.server.enter_input_state(user, "admin_motd_version_input")
 
         elif selection_id == "view":
             active_version = self.server.db.get_highest_motd_version()
@@ -2077,23 +4963,6 @@ class AdministrationManager:
         elif selection_id == "back":
             self.server._nav_back(user)
 
-    def _prompt_motd_language(self, user: NetworkUser, current_lang: str, pending_languages: list[str], translations: dict, version: int) -> None:
-        """Prompt admin for MOTD text for a specific language."""
-        languages = Localization.get_available_languages(user.locale)
-        lang_name = languages.get(current_lang, current_lang)
-
-        user.show_editbox(
-            f"motd_message_{current_lang}",
-            Localization.get(user.locale, "motd-prompt", language=lang_name),
-            multiline=True,
-        )
-        self.server.enter_input_state(
-            user, "admin_motd_input",
-            pending_languages=pending_languages,
-            translations=translations,
-            version=version,
-        )
-
     @require_admin
     async def perform_broadcast(self, admin: NetworkUser, message: str, show_menu: bool = True) -> None:
         """Perform the broadcast action."""
@@ -2112,11 +4981,9 @@ class AdministrationManager:
             "message": message, # Raw message, client adds prefix
         }
         
-        # Sound packet is no longer needed as client plays sound for "announcement" convo
-        # But we previously added it to force sound. Since we updated client, we can remove it.
-        # However, to support older clients (if any), we could keep it, but user said "Ensure System Announcement exists in en and vi".
-        # This implies client update is expected. Let's remove the redundancy to be clean.
-        
+        # Current clients own the single announcement cue; the server sends no
+        # duplicate sound packet.
+
         count = 0
         total_online = len(self.server.users)
         
@@ -2136,7 +5003,6 @@ class AdministrationManager:
         admin.speak_l("admin-broadcast-sent", buffer="system", count=count)
         
         # Also play a confirmation sound for admin locally via queue
-        # admin.play_sound("notify.ogg") 
         
         if show_menu:
             self._return_to_admin_root(admin, "broadcast_announcement")
@@ -2165,16 +5031,12 @@ class AdministrationManager:
 
     def _show_kick_confirm_menu(self, user: NetworkUser, target_username: str) -> None:
         """Show confirmation menu for kicking a user."""
-        user.speak_l("kick-confirm", buffer="system", player=target_username)
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "kick_confirm_menu",
-            items,
-            multiletter=True,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="kick-confirm",
+            prompt_kwargs={"player": target_username},
+            buffer="system",
         )
         self.server.user_states[user.username] = {
             "menu": "kick_confirm_menu",
@@ -2184,6 +5046,20 @@ class AdministrationManager:
     @require_admin
     async def kick_user(self, admin: NetworkUser, target_username: str, show_menu: bool = True) -> None:
         """Kick a user from the server."""
+        resolution = self.server.db.resolve_user(target_username)
+        if resolution.ambiguous:
+            admin.speak_l(
+                "username-ambiguous",
+                buffer="system",
+                username=target_username,
+            )
+            if show_menu:
+                self.server._nav_back(admin)
+            return
+        target_record = resolution.user
+        if target_record:
+            target_username = target_record.username
+
         # Check if user is online
         target_user = self.server.users.get(target_username)
         if not target_user:
@@ -2193,50 +5069,38 @@ class AdministrationManager:
             return
 
         # Check immunity
-        if target_user.trust_level >= 3:
+        if target_user.trust_level >= DEVELOPER_TRUST_LEVEL:
             admin.speak_l("permission-denied", buffer="system")
             if show_menu:
                 self.server._nav_back(admin)
             return
         
-        if admin.trust_level < 3 and target_user.trust_level >= 2:
+        if (
+            admin.trust_level < DEVELOPER_TRUST_LEVEL
+            and target_user.trust_level >= ADMIN_TRUST_LEVEL
+        ):
             admin.speak_l("permission-denied", buffer="system")
             if show_menu:
                 self.server._nav_back(admin)
             return
 
-        # Logic
-        # 1. Broadcast Global Message (Chat + Sound)
-        # "kick-broadcast" = "{target} was kicked by {actor}."
-        kick_msg = Localization.get(admin.locale, "kick-broadcast", target=target_username, actor=admin.username) # Use admin locale for raw log, or better: localize per client
-        
-        # We need a broadcast method that handles parameters. _broadcast_presence_l is close but fixed keys.
-        # Let's manually iterate to localize properly.
-        
+        # Broadcast the moderation event in each listener's locale.
         for u in self.server.users.values():
             if u.approved:
                 u.speak_l("kick-broadcast", buffer="system", target=target_username, actor=admin.username)
                 u.play_sound("kick.ogg")
 
-        # 2. Notify Target
-        # "you-were-kicked"
-        target_user.speak_l("you-were-kicked", buffer="system", actor=admin.username)
-        
-        # 3. Force Exit Target
-        await target_user.connection.send({"type": "force_exit", "reason": "kicked"})
-        # Failsafe disconnect
-        asyncio.create_task(self._kick_disconnect_delay(target_user))
+        # 2. Atomically evict the exact current account owner. This serializes
+        # moderation against a simultaneous device handover and makes the old
+        # socket incapable of mutating game/session state before it closes.
+        await self.server._evict_account_session(
+            target_username,
+            {"type": "force_exit", "reason": "kicked"},
+        )
 
-        # 4. Return Admin to Menu
+        # 3. Return Admin to Menu
         if show_menu:
             self._return_to_admin_root(admin, "kick_user")
-
-    async def _kick_disconnect_delay(self, user):
-         await asyncio.sleep(1.0)
-         try:
-             await user.connection.close(1000, "Kicked")
-         except Exception:
-             pass
 
     # ==================== Ban System ====================
 
@@ -2354,15 +5218,12 @@ class AdministrationManager:
             return
 
         if selection_id == "reason_custom":
-            user.show_editbox(
-                "ban_custom_reason_input",
-                Localization.get(user.locale, "enter-custom-ban-reason"),
-                multiline=False,
-            )
-            self.server.enter_input_state(
-                user, "ban_custom_reason_input",
-                target_username=target_username,
-                duration=duration,
+            self.server._nav_push(
+                user,
+                self._show_admin_localized_text_menu,
+                "ban",
+                {},
+                {"target_username": target_username, "duration": duration},
             )
         elif selection_id.startswith("reason_"):
             # Internal reason keys are formatted like "reason-spam"
@@ -2400,8 +5261,12 @@ class AdministrationManager:
             admin.speak_l("user-not-online", buffer="system", target=target_username)
             self._return_to_admin_root(admin, "ban_user")
             return
+        target_username = target_record.username
 
-        if target_record.trust_level >= 3 or (admin.trust_level < 3 and target_record.trust_level >= 2):
+        if target_record.trust_level >= DEVELOPER_TRUST_LEVEL or (
+            admin.trust_level < DEVELOPER_TRUST_LEVEL
+            and target_record.trust_level >= ADMIN_TRUST_LEVEL
+        ):
             admin.speak_l("permission-denied", buffer="system")
             self._return_to_admin_root(admin, "ban_user")
             return
@@ -2412,34 +5277,20 @@ class AdministrationManager:
         # Broadcast
         for u in self.server.users.values():
             if u.approved:
-                if reason_key.startswith("CUSTOM_"):
-                    loc_reason = reason_key[7:].strip().replace("\n", " ")[:200]
-                else:
-                    loc_reason = Localization.get(u.locale, reason_key)
+                loc_reason = localized_penalty_reason_for_locale(
+                    u.locale, reason_key
+                )
 
                 loc_duration = Localization.get(u.locale, duration_locale_key)
                 u.speak_l("ban-broadcast", buffer="system", target=target_username, actor=admin.username, reason=loc_reason, duration=loc_duration)
                 u.play_sound("accountban.ogg")
 
-        # If the banned player is mid-game, substitute with a bot NOW — before
-        # popping them from _users.  _on_client_disconnect guards bot substitution
-        # with `if user:`, which will be False once we pop, so we must do it here.
-        target_user = self.server.users.get(target_username)
-        if target_user:
-            table = self.server._tables.find_user_table(target_username)
-            if table and table.game and table.game.status == "playing":
-                table.game.on_player_disconnect(target_user.uuid)
-
-        # Evict from memory immediately so the user cannot receive further broadcasts
-        # or be treated as online, regardless of whether the network send succeeds.
-        target_user = self.server.users.pop(target_username, None)
-        # _on_client_disconnect skips _user_states.pop when user is already gone from
-        # _users (its guard is `if user and user.connection == client`).  Clean it up
-        # here so the entry does not linger until the next server restart.
-        self.server._user_states.pop(target_username, None)
-        if target_user:
-            await target_user.connection.send({"type": "force_exit", "reason": "banned"})
-            asyncio.create_task(self._kick_disconnect_delay(target_user))
+        # Centralized eviction serializes this moderation action against device
+        # handover and prevents stale close callbacks from touching a successor.
+        await self.server._evict_account_session(
+            target_username,
+            {"type": "force_exit", "reason": "banned"},
+        )
 
         self._return_to_admin_root(admin, "ban_user")
 
@@ -2607,15 +5458,12 @@ class AdministrationManager:
             return
 
         if selection_id == "reason_custom":
-            user.show_editbox(
-                "mute_custom_reason_input",
-                Localization.get(user.locale, "enter-custom-mute-reason"),
-                multiline=False,
-            )
-            self.server.enter_input_state(
-                user, "mute_custom_reason_input",
-                target_username=target_username,
-                duration=duration,
+            self.server._nav_push(
+                user,
+                self._show_admin_localized_text_menu,
+                "mute",
+                {},
+                {"target_username": target_username, "duration": duration},
             )
         elif selection_id.startswith("reason_"):
             reason_key = selection_id.replace("_", "-")
@@ -2649,8 +5497,12 @@ class AdministrationManager:
             admin.speak_l("user-not-found", buffer="system")
             self._return_to_admin_root(admin, "mute_user")
             return
+        target_username = target_record.username
 
-        if target_record.trust_level >= 3 or (admin.trust_level < 3 and target_record.trust_level >= 2):
+        if target_record.trust_level >= DEVELOPER_TRUST_LEVEL or (
+            admin.trust_level < DEVELOPER_TRUST_LEVEL
+            and target_record.trust_level >= ADMIN_TRUST_LEVEL
+        ):
             admin.speak_l("permission-denied", buffer="system")
             self._return_to_admin_root(admin, "mute_user")
             return
@@ -2660,25 +5512,23 @@ class AdministrationManager:
 
         # Broadcast to admins
         for u in self.server.users.values():
-            if u.trust_level >= 2:
-                if reason_key.startswith("CUSTOM_"):
-                    loc_reason = reason_key[7:].strip().replace("\n", " ")[:200]
-                else:
-                    loc_reason = Localization.get(u.locale, reason_key)
+            if u.trust_level >= ADMIN_TRUST_LEVEL:
+                loc_reason = localized_penalty_reason_for_locale(
+                    u.locale, reason_key
+                )
                 loc_duration = Localization.get(u.locale, duration_locale_key)
                 u.speak_l("mute-broadcast", buffer="system", target=target_username, actor=admin.username, reason=loc_reason, duration=loc_duration)
 
         # Notify the muted user if they are online
         target_user = self.server.users.get(target_username)
         if target_user:
-            if reason_key.startswith("CUSTOM_"):
-                loc_reason = reason_key[7:].strip().replace("\n", " ")[:200]
-            else:
-                loc_reason = Localization.get(target_user.locale, reason_key)
+            loc_reason = localized_penalty_reason_for_locale(
+                target_user.locale, reason_key
+            )
             loc_duration = Localization.get(target_user.locale, duration_locale_key)
             target_user.speak_l("you-have-been-muted", buffer="system", reason=loc_reason, duration=loc_duration)
             target_user.play_sound("accountban.ogg")
-            await self.server._disconnect_user_from_voice(
+            await self.server.force_voice_context_leave(
                 target_username,
                 message_key="voice-status-disconnected",
             )
@@ -2723,7 +5573,7 @@ class AdministrationManager:
         if self.server.db.unmute_user(target_username):
             # Broadcast to admins
             for u in self.server.users.values():
-                if u.trust_level >= 2:
+                if u.trust_level >= ADMIN_TRUST_LEVEL:
                     u.speak_l("unmute-broadcast", buffer="system", target=target_username, actor=admin.username)
 
             # Notify the unmuted user if they are online

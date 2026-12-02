@@ -42,21 +42,26 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .player import Player
     from ..users.base import User
+    from .player import Player
 
-from ..users.base import MenuItem, EscapeBehavior
 from ..messages.localization import Localization
+from ..users.base import EscapeBehavior, MenuItem
+from .actions import EditboxInput, MenuInput
 from .client_types import is_touch_client
-
 
 #: Menu orchestrator methods that games must not override. Enforced at class
 #: creation time by ``MenuManagementMixin.__init_subclass__``.
 SEALED_MENU_ORCHESTRATORS = (
     "refresh_menus",
     "flush_menus",
+    "restore_session_ui",
     "_paint_player_menu",
     "_is_menu_refresh_blocked",
+    "_request_action_input",
+    "_paint_action_menu_input",
+    "_restore_pending_action_input",
+    "_discard_pending_action_input",
 )
 
 
@@ -135,6 +140,10 @@ class MenuManagementMixin:
                     "before any menu paint\n"
                     "  - build_menu_items(player, user): supply custom "
                     "MenuItem lists / grid layouts\n"
+                    "  - _build_action_menu_input_items(...): supply a "
+                    "specialized declarative selector surface\n"
+                    "  - _on_action_menu_input_opened(...): emit one-time "
+                    "selector TTS or sound\n"
                     "  - request_menu_focus(player, action_id): queue a "
                     "one-shot focus jump for the next flush\n"
                     "See server/game_utils/menu_management_mixin.py for the "
@@ -165,7 +174,7 @@ class MenuManagementMixin:
         """
         items: list[MenuItem] = []
         for resolved in self.get_all_visible_actions(player):
-            items.append(MenuItem(text=resolved.label, id=resolved.action.id))
+            items.append(resolved.to_menu_item())
 
         # Touch clients get static table controls in the turn menu.
         if is_touch_client(user):
@@ -213,6 +222,21 @@ class MenuManagementMixin:
         """
         self._pending_menu_focus[player.id] = action_id
         self._menu_dirty.add(player.id)
+
+    def _consume_refresh_for_direct_menu_overlay(self, player: "Player") -> None:
+        """Mark an immediately painted selector as satisfying queued UI intent."""
+
+        self._pending_menu_focus.pop(player.id, None)
+        if self._menu_dirty_all:
+            self._menu_dirty_all = False
+            self._menu_dirty.discard(player.id)
+            self._menu_dirty.update(
+                candidate.id
+                for candidate in self.players
+                if candidate.id != player.id
+            )
+        else:
+            self._menu_dirty.discard(player.id)
 
     # ------------------------------------------------------------------
     # Sealed orchestrators — do not override in games
@@ -262,16 +286,148 @@ class MenuManagementMixin:
         3. Pending action input (action_input_menu, action_input_editbox,
            leave_game_confirm): any pending action implies an open input UI.
         """
+        if self._is_non_action_menu_refresh_blocked(player, user):
+            return True
+
+        pending_action_id = self._pending_actions.get(player.id)
+        if pending_action_id and not self._is_pending_action_current(player):
+            self._discard_pending_action_input(player, user)
+            return False
+        return bool(pending_action_id)
+
+    def _is_non_action_menu_refresh_blocked(
+        self,
+        player: "Player",
+        user: "User",
+    ) -> bool:
+        """Whether a status or server overlay owns the client's surface."""
+
         if player.id in self._status_box_open:
             return True
 
         server = getattr(getattr(self, "_table", None), "_server", None)
-        if server is not None:
-            state = server._user_states.get(user.username, {})
-            if state.get("menu") in server.GLOBAL_SYSTEM_MENUS or state.get("_transient"):
-                return True
+        if server is None:
+            return False
+        state = server._user_states.get(user.username, {})
+        return bool(
+            state.get("menu") in server.GLOBAL_SYSTEM_MENUS
+            or state.get("_transient")
+        )
 
-        return bool(self._pending_actions.get(player.id))
+    def _is_pending_action_current(self, player: "Player") -> bool:
+        """Whether a pending input still belongs to an enabled action.
+
+        Action inputs are runtime UI intent. A public state transition can make
+        that intent obsolete before the player submits it; retaining the old
+        modal would then block every later turn-menu repaint for that player.
+        """
+        action_id = self._pending_actions.get(player.id)
+        if not action_id:
+            return False
+        if action_id == "leave_game_confirm":
+            return True
+        action = self.find_action(player, action_id)
+        if not action or action.input_request is None:
+            return False
+        resolved = self.resolve_action(player, action)
+        # Inputs can originate from the actions menu or a keybind, where a
+        # deliberately turn-menu-hidden action is still valid.
+        if not resolved.enabled:
+            return False
+        request = action.input_request
+        if isinstance(request, MenuInput):
+            if request.pre_input_check:
+                pre_input_check = getattr(self, request.pre_input_check, None)
+                if pre_input_check and pre_input_check(player, action.id):
+                    return False
+            return bool(self._get_menu_options_for_action(action, player))
+        if isinstance(request, EditboxInput):
+            return self._should_prompt_for_action_input(action, player)
+        return True
+
+    def _discard_pending_action_input(
+        self,
+        player: "Player",
+        user: "User | None" = None,
+    ) -> None:
+        """Dismiss an obsolete action-input overlay and its runtime intent."""
+        action_id = self._pending_actions.pop(player.id, None)
+        self._pending_action_return_focus.pop(player.id, None)
+        if not action_id:
+            return
+
+        action = self.find_action(player, action_id)
+        request = action.input_request if action else None
+        if action_id != "leave_game_confirm":
+            # Stale authoritative state closes the same game-owned draft data
+            # as an explicit Cancel. This keeps auxiliary selection state from
+            # surviving after its input surface has ceased to be valid.
+            self._on_action_input_cancelled(player, action_id)
+        if isinstance(request, MenuInput) and request.locks_gameplay:
+            self.refresh_menus()
+
+        if user is None:
+            user = self.get_user(player)
+        if not user:
+            return
+
+        if action_id == "leave_game_confirm":
+            user.remove_menu("leave_game_confirm", send_packet=False)
+        elif isinstance(request, MenuInput):
+            # A fresh authoritative menu always follows this discard. Avoid an
+            # empty intermediary menu, which can drop touch/screen-reader focus.
+            user.remove_menu("action_input_menu", send_packet=False)
+        elif isinstance(request, EditboxInput):
+            user.remove_editbox("action_input_editbox")
+        else:
+            # If the action itself disappeared, its input type is unknowable.
+            # Clear both possible framework overlays before repainting. Menus
+            # replace each other directly; editboxes require an explicit packet.
+            user.remove_menu("action_input_menu", send_packet=False)
+            user.remove_editbox("action_input_editbox")
+
+    def _restore_pending_action_input(self, player: "Player") -> None:
+        """Repaint the authoritative input after a stale client event."""
+        action_id = self._pending_actions.get(player.id)
+        if not action_id:
+            return
+        if action_id == "leave_game_confirm":
+            self._action_leave_game(player, action_id)
+            return
+
+        action = self.find_action(player, action_id)
+        if not action or action.input_request is None:
+            return
+        if isinstance(action.input_request, MenuInput):
+            user = self.get_user(player)
+            if user:
+                # This path repairs a client which submitted from a stale
+                # surface or chose an option that has since disappeared.
+                # Invalidate the server-side content snapshot first: an
+                # identical authoritative prompt must still be sent because
+                # the client's visible state can no longer be trusted.
+                user.remove_menu("action_input_menu", send_packet=False)
+            if self._paint_action_menu_input(
+                action,
+                player,
+                apply_initial_selection=False,
+            ):
+                self._consume_refresh_for_direct_menu_overlay(player)
+            else:
+                self._discard_pending_action_input(player)
+                self.refresh_menus(player)
+            return
+        return_focus = self._pending_action_return_focus.get(player.id)
+        self._request_action_input(action, player)
+        if return_focus and player.id in self._pending_actions:
+            self._pending_action_return_focus[player.id] = return_focus
+
+    def _force_turn_menu_resync(self, player: "Player") -> None:
+        """Force a full authoritative repaint after a stale menu selection."""
+        user = self.get_user(player)
+        if user:
+            user.remove_menu("turn_menu", send_packet=False)
+        self.refresh_menus(player)
 
     def _paint_player_menu(self, player: "Player", focus: str | None) -> None:
         """Build and send one player's turn menu (sealed; flush-internal).
@@ -325,11 +481,33 @@ class MenuManagementMixin:
             return
 
         if player.id in self._status_box_open and player.id in self._live_status_boxes:
-            self._paint_live_status_box(player, focus_id=None)
+            # Passive refreshes arrive with no focus intent. When an action has
+            # explicitly requested focus while opening or replacing a live
+            # panel, carry that one-shot semantic id into the panel repaint.
+            self._paint_live_status_box(player, focus_id=focus)
             return
 
-        if self._is_menu_refresh_blocked(player, user):
+        if self._is_non_action_menu_refresh_blocked(player, user):
             return
+
+        pending_action_id = self._pending_actions.get(player.id)
+        if pending_action_id:
+            if not self._is_pending_action_current(player):
+                self._discard_pending_action_input(player, user)
+            else:
+                action = self.find_action(player, pending_action_id)
+                if action and isinstance(action.input_request, MenuInput):
+                    if self._paint_action_menu_input(
+                        action,
+                        player,
+                        apply_initial_selection=False,
+                    ):
+                        return
+                    self._discard_pending_action_input(player, user)
+                else:
+                    # Editboxes and confirmation overlays are not safe to
+                    # repaint: doing so would erase typed text or reset focus.
+                    return
 
         if player.id in self._actions_menu_open:
             painter = getattr(self, "_paint_actions_menu", None)
@@ -346,6 +524,49 @@ class MenuManagementMixin:
             selection_id=focus,
             **build.grid_kwargs,
         )
+
+    def restore_session_ui(self, player: "Player") -> None:
+        """Rebuild the current gameplay UI for a replacement client session.
+
+        Runtime intent is authoritative; rendered client state is not copied
+        between devices. Reconstructable overlays are painted again against the
+        new user's capabilities. A static status box has no retained builder, so
+        it is dismissed and gameplay resumes at its recorded opener.
+        """
+        if self._destroyed:
+            return
+
+        if player.id in self._status_box_open:
+            if player.id in self._live_status_boxes:
+                self._paint_live_status_box(player, focus_id=None)
+                return
+            self._status_box_open.discard(player.id)
+            focus = self._status_box_return_focus.pop(player.id, None)
+            if focus:
+                self.request_menu_focus(player, focus)
+
+        pending_action_id = self._pending_actions.get(player.id)
+        if pending_action_id == "leave_game_confirm":
+            self._action_leave_game(player, pending_action_id)
+            return
+        if pending_action_id:
+            if not self._is_pending_action_current(player):
+                self._discard_pending_action_input(player)
+                pending_action_id = None
+        if pending_action_id:
+            action = self.find_action(player, pending_action_id)
+            if action and action.input_request is not None:
+                self._request_action_input(action, player)
+                if player.id in self._pending_actions:
+                    return
+            self._pending_actions.pop(player.id, None)
+            self._pending_action_return_focus.pop(player.id, None)
+
+        if player.id in self._actions_menu_open:
+            self._paint_actions_menu(player)
+            return
+
+        self.refresh_menus(player)
 
     # ------------------------------------------------------------------
     # Status boxes
@@ -373,6 +594,10 @@ class MenuManagementMixin:
                     text=raw_item.text,
                     id=raw_item.id or f"{fallback_id_prefix}:line:{index}",
                     sound=raw_item.sound,
+                    description=raw_item.description,
+                    description_key=raw_item.description_key,
+                    description_kwargs=raw_item.description_kwargs,
+                    label=raw_item.label,
                 )
             else:
                 item = MenuItem(

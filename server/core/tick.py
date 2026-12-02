@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from typing import Callable
 
 
@@ -23,6 +24,8 @@ class TickScheduler:
 
     async def start(self) -> None:
         """Start the tick scheduler."""
+        if self._task is not None and not self._task.done():
+            return
         self._running = True
         self._task = asyncio.create_task(self._tick_loop())
 
@@ -35,9 +38,12 @@ class TickScheduler:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            finally:
+                self._task = None
 
     async def _tick_loop(self) -> None:
         """Main tick loop."""
+        deadline = time.perf_counter()
         while self._running:
             try:
                 # Call tick callback synchronously
@@ -45,5 +51,21 @@ class TickScheduler:
             except Exception as e:
                 logging.error(f"Error in tick: {e}", exc_info=True)
 
-            # Sleep for tick interval
-            await asyncio.sleep(self.TICK_INTERVAL_S)
+            # Sleep until the next deadline rather than for a fixed interval,
+            # so ordinary tick work and coarse timers (about 15 ms on Windows)
+            # do not accumulate. If the event loop or callback misses a whole
+            # deadline, skip that elapsed slot instead of replaying it with
+            # back-to-back ticks: game sequences treat every tick as 50 ms and
+            # must never run faster merely because a busy server fell behind.
+            deadline += self.TICK_INTERVAL_S
+            now = time.perf_counter()
+            if deadline <= now:
+                deadline = now + self.TICK_INTERVAL_S
+            # Windows timers may wake before a requested deadline. Recheck the
+            # monotonic clock so a coarse or early wake can never accelerate
+            # gameplay ticks.
+            while self._running:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(remaining)

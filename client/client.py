@@ -12,8 +12,9 @@ import wx
 import logging
 import sys
 import os
+from pathlib import Path
 
-# Fix CWD before importing modules that depend on it (sound_lib, etc)
+# Fix CWD before importing modules that resolve paths relative to it
 if getattr(sys, 'frozen', False):
     os.chdir(os.path.dirname(sys.executable))
 else:
@@ -27,13 +28,12 @@ logging.basicConfig(
     # We do not output to a file to prevent cluttering the user directory
 )
 
-version = "1.0.4.8"
-
 def main():
     """Main entry point for the PlayAural client."""
     # Move imports here to ensure CWD is set first
     from ui import MainWindow
     from ui.login_dialog import LoginDialog
+    from version import VERSION
     
     app = wx.App(False)
     
@@ -47,15 +47,39 @@ def main():
     
     from localization import Localization
     logging.getLogger("playaural").info(
-        f"Starting PlayAural Client v{version} (Locale: {locale})"
+        f"Starting PlayAural Client v{VERSION} (Locale: {locale})"
     )
     Localization.init(locale=locale)
+
+    # The updater keeps the prior installation rollback-capable until the new
+    # executable has imported its runtime and initialized wx/config/locales.
+    from update_bootstrap import (
+        cleanup_stale_update_files,
+        consume_update_helper_cleanup_path,
+        mark_update_ready,
+        schedule_update_helper_cleanup,
+        update_token_from_arguments,
+    )
+    from update_engine import cleanup_stale_transaction_directories
+    from update_contract import packaged_sounds_directory
+    cleanup_stale_update_files()
+    schedule_update_helper_cleanup(consume_update_helper_cleanup_path())
+    is_update_startup = bool(update_token_from_arguments())
 
     disconnect_message = None
     
     while True:
         # Show login dialog
-        login_dialog = LoginDialog(disconnect_message=disconnect_message, version=version)
+        login_dialog = LoginDialog(disconnect_message=disconnect_message)
+        # Constructing the first interactive window verifies that the packaged
+        # UI and its native dependencies load before the updater commits.
+        mark_update_ready(client_version=VERSION)
+        if getattr(sys, "frozen", False) and not is_update_startup:
+            installation_directory = Path(sys.executable).resolve().parent
+            cleanup_stale_transaction_directories(installation_directory)
+            cleanup_stale_transaction_directories(
+                packaged_sounds_directory(installation_directory)
+            )
 
         credentials = None
         came_from_failure = bool(disconnect_message)

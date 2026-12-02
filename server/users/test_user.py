@@ -3,7 +3,15 @@
 from dataclasses import dataclass
 from typing import Any
 
-from .base import User, MenuItem, EscapeBehavior, generate_uuid
+from .base import (
+    User,
+    MenuItem,
+    EscapeBehavior,
+    generate_uuid,
+    validate_menu_focus_context_id,
+)
+from ..audio import AudioCommand
+from ..gender import Gender, normalize_gender, require_gender
 
 
 @dataclass
@@ -21,12 +29,20 @@ class MockUser(User):
     Used in unit tests and play tests to verify game behavior.
     """
 
-    def __init__(self, username: str, locale: str = "en", uuid: str | None = None, approved: bool = True):
+    def __init__(
+        self,
+        username: str,
+        locale: str = "en",
+        uuid: str | None = None,
+        approved: bool = True,
+        gender: Gender | str = Gender.UNSPECIFIED,
+    ):
         from .preferences import UserPreferences
         self._uuid = uuid or generate_uuid()
         self._username = username
         self._locale = locale
         self._approved = approved
+        self._gender = normalize_gender(gender)
         self.client_type = "python"
         self._trust_level = 1
         self._preferences = UserPreferences()
@@ -37,6 +53,13 @@ class MockUser(User):
     @property
     def preferences(self):
         return self._preferences
+
+    @property
+    def gender(self) -> Gender:
+        return self._gender
+
+    def set_gender(self, gender: Gender | str) -> None:
+        self._gender = require_gender(gender)
 
     @property
     def uuid(self) -> str:
@@ -58,36 +81,89 @@ class MockUser(User):
     def locale(self) -> str:
         return self._locale
 
+    def set_locale(self, locale: str) -> None:
+        """Mirror the production user's validated locale mutation."""
+        from ..messages.localization import Localization
+
+        self._locale = Localization.resolve_locale(locale, fallback=self._locale)
+
     @property
     def approved(self) -> bool:
         return self._approved
 
-    def speak(self, text: str, buffer: str = "misc") -> None:
-        self.messages.append(Message("speak", {"text": text, "buffer": buffer}))
-
-    def play_sound(
-        self, name: str, volume: int = 100, pan: int = 0, pitch: int = 100
+    def speak(
+        self,
+        text: str,
+        buffer: str = "misc",
+        *,
+        history: bool = True,
     ) -> None:
-        self.messages.append(
-            Message(
-                "play_sound",
-                {"name": name, "volume": volume, "pan": pan, "pitch": pitch},
+        data = {"text": text, "buffer": buffer}
+        if not history:
+            data["history"] = False
+        self.messages.append(Message("speak", data))
+
+    def send_audio_command(self, command: AudioCommand) -> None:
+        """Capture commands while keeping legacy game assertions concise."""
+        self._record_audio_command(command)
+        packet = command.to_packet()
+        operation = command.command
+        if operation == "play" and command.kind == "sfx" and not command.loop:
+            self.messages.append(
+                Message(
+                    "play_sound",
+                    {
+                        **packet,
+                        "name": command.asset or command.family,
+                        "volume": command.volume,
+                        "pan": command.pan,
+                        "pitch": command.pitch,
+                    },
+                )
             )
-        )
-
-    def play_music(self, name: str, looping: bool = True) -> None:
-        self.messages.append(Message("play_music", {"name": name, "looping": looping}))
-
-    def stop_music(self) -> None:
-        self.messages.append(Message("stop_music", {}))
-
-    def play_ambience(self, loop: str, intro: str = "", outro: str = "") -> None:
-        self.messages.append(
-            Message("play_ambience", {"loop": loop, "intro": intro, "outro": outro})
-        )
-
-    def stop_ambience(self) -> None:
-        self.messages.append(Message("stop_ambience", {}))
+            return
+        if operation == "play" and command.kind == "music":
+            self.messages.append(
+                Message(
+                    "play_music",
+                    {
+                        **packet,
+                        "name": command.asset,
+                        "looping": command.loop,
+                    },
+                )
+            )
+            return
+        if operation == "stop" and command.kind == "music":
+            self.messages.append(Message("stop_music", packet))
+            return
+        if (
+            operation == "play"
+            and command.kind == "ambience"
+            and command.scope == "global"
+            and not command.context
+            and command.layer == "environment"
+        ):
+            self.messages.append(
+                Message(
+                    "play_ambience",
+                    {
+                        **packet,
+                        "loop": command.asset,
+                    },
+                )
+            )
+            return
+        if (
+            operation == "stop"
+            and command.kind == "ambience"
+            and command.scope == "global"
+            and not command.context
+            and command.layer == "environment"
+        ):
+            self.messages.append(Message("stop_ambience", packet))
+            return
+        self.messages.append(Message("audio", packet))
 
     def show_menu(
         self,
@@ -101,9 +177,24 @@ class MockUser(User):
         grid_enabled: bool = False,
         grid_height: int = 0,
         grid_width: int = 1,
+        capture_focus_context_id: str | None = None,
     ) -> None:
+        if capture_focus_context_id is not None:
+            capture_focus_context_id = validate_menu_focus_context_id(
+                capture_focus_context_id
+            )
+        restore_focus_context_id = self._consume_menu_focus_restore_context()
+        rendered_items = [
+            item.rendered(
+                self.locale,
+                show_description=self.preferences.show_menu_hints,
+            )
+            if isinstance(item, MenuItem)
+            else item
+            for item in items
+        ]
         menu_data = {
-            "items": items,
+            "items": rendered_items,
             "multiletter": multiletter,
             "escape_behavior": escape_behavior,
             "position": position,
@@ -111,6 +202,8 @@ class MockUser(User):
             "grid_enabled": grid_enabled,
             "grid_height": grid_height,
             "grid_width": grid_width,
+            "capture_focus_context_id": capture_focus_context_id,
+            "restore_focus_context_id": restore_focus_context_id,
         }
         self.menus[menu_id] = menu_data
         self.messages.append(Message("show_menu", {"menu_id": menu_id, **menu_data}))
@@ -126,8 +219,18 @@ class MockUser(User):
         grid_height: int = 0,
         grid_width: int = 1,
     ) -> None:
+        restore_focus_context_id = self._consume_menu_focus_restore_context()
+        rendered_items = [
+            item.rendered(
+                self.locale,
+                show_description=self.preferences.show_menu_hints,
+            )
+            if isinstance(item, MenuItem)
+            else item
+            for item in items
+        ]
         if menu_id in self.menus:
-            self.menus[menu_id]["items"] = items
+            self.menus[menu_id]["items"] = rendered_items
             if position is not None:
                 self.menus[menu_id]["position"] = position
             self.menus[menu_id]["grid_enabled"] = grid_enabled
@@ -138,12 +241,13 @@ class MockUser(User):
                 "update_menu",
                 {
                     "menu_id": menu_id,
-                    "items": items,
+                    "items": rendered_items,
                     "position": position,
                     "selection_id": selection_id,
                     "grid_enabled": grid_enabled,
                     "grid_height": grid_height,
                     "grid_width": grid_width,
+                    "restore_focus_context_id": restore_focus_context_id,
                 },
             )
         )
@@ -161,12 +265,14 @@ class MockUser(User):
         *,
         multiline: bool = False,
         read_only: bool = False,
+        max_length: int | None = None,
     ) -> None:
         editbox_data = {
             "prompt": prompt,
             "default_value": default_value,
             "multiline": multiline,
             "read_only": read_only,
+            "max_length": max_length,
         }
         self.editboxes[input_id] = editbox_data
         self.messages.append(
@@ -180,6 +286,7 @@ class MockUser(User):
     def clear_ui(self) -> None:
         self.menus.clear()
         self.editboxes.clear()
+        self._next_menu_focus_restore_context_id = None
         self.messages.append(Message("clear_ui", {}))
 
     def set_table_context(self, table_id: str) -> None:

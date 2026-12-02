@@ -40,6 +40,16 @@ class ActionVisibilityMixin:
         """Get the number of active (non-spectator) players."""
         return len(self.get_active_players())
 
+    def get_active_human_players(self) -> list["Player"]:
+        """Get non-spectator seats currently represented by human players."""
+        return [
+            player for player in self.get_active_players() if not player.is_bot
+        ]
+
+    def get_active_human_player_count(self) -> int:
+        """Get the number of non-spectator seats represented by humans."""
+        return len(self.get_active_human_players())
+
     # --- Lobby actions ---
 
     def _is_start_game_enabled(self, player: "Player") -> str | None:
@@ -198,7 +208,32 @@ class ActionVisibilityMixin:
         """Remove bot is always hidden (actions menu/keybind only)."""
         return Visibility.HIDDEN
 
-    def _is_toggle_spectator_enabled(self, player: "Player") -> str | None:
+    def _role_change_rate_limit_reason(
+        self,
+        player: "Player",
+        *,
+        consume: bool,
+    ) -> tuple[str, dict] | None:
+        """Return localized feedback when this account is changing roles too often."""
+        table = getattr(self, "_table", None)
+        server = getattr(table, "_server", None) if table else None
+        limiter = getattr(server, "_table_interaction_rate_limiter", None)
+        if not limiter:
+            return None
+        key = limiter.role_change_key(player.id, table.table_id)
+        rejection = (
+            limiter.try_consume((key,))
+            if consume
+            else limiter.check((key,))
+        )
+        if rejection:
+            return "action-role-change-rate-limited", {"seconds": rejection.seconds}
+        return None
+
+    def _is_toggle_spectator_enabled(
+        self,
+        player: "Player",
+    ) -> str | tuple[str, dict] | None:
         """Check if toggle_spectator action is enabled."""
         if self.status != "waiting":
             return "action-game-in-progress"
@@ -206,7 +241,7 @@ class ActionVisibilityMixin:
             return "team-arrangement-in-progress"
         if player.is_bot:
             return "action-bots-cannot"
-        return None
+        return self._role_change_rate_limit_reason(player, consume=False)
 
     def _is_toggle_spectator_hidden(self, player: "Player") -> Visibility:
         """Toggle spectator is always hidden (actions menu/keybind only)."""
@@ -253,6 +288,8 @@ class ActionVisibilityMixin:
     def _is_option_hidden(self, player: "Player") -> Visibility:
         """Options are visible in waiting state only."""
         if self.status != "waiting" or self.team_arrangement_active:
+            return Visibility.HIDDEN
+        if player.is_spectator and player.name != self.host:
             return Visibility.HIDDEN
         return Visibility.VISIBLE
 
@@ -316,22 +353,6 @@ class ActionVisibilityMixin:
 
     def _is_check_scores_detailed_hidden(self, player: "Player") -> Visibility:
         """Check scores detailed is always hidden (keybind only)."""
-        return Visibility.HIDDEN
-
-    def _is_predict_outcomes_enabled(self, player: "Player") -> str | None:
-        """Check if predict_outcomes action is enabled."""
-        if self.status != "playing":
-            return "action-not-playing"
-        if "rating" not in self.get_supported_leaderboards():
-            return "action-not-available"
-        # Need at least 2 human players for meaningful predictions
-        human_count = sum(1 for p in self.players if not p.is_bot and not p.is_spectator)
-        if human_count < 2:
-            return "action-need-more-humans"
-        return None
-
-    def _is_predict_outcomes_hidden(self, player: "Player") -> Visibility:
-        """Predict outcomes is always hidden (keybind only)."""
         return Visibility.HIDDEN
 
     def _is_game_info_enabled(self, player: "Player") -> str | None:

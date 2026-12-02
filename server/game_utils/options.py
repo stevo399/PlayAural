@@ -38,6 +38,16 @@ if TYPE_CHECKING:
     from .player import Player
 
 
+def _option_action(**kwargs: Any) -> Action:
+    """Create an option action available to the owning spectator host.
+
+    Visibility and enabled callbacks still enforce waiting-state and host-only
+    access.  Keeping the spectator transport flag here prevents individual
+    option types and nested selectors from drifting apart.
+    """
+    return Action(include_spectators=True, **kwargs)
+
+
 @dataclass
 class OptionMeta:
     """Metadata for a game option."""
@@ -135,7 +145,7 @@ class IntOption(OptionMeta):
         label = Localization.get(
             locale, self.label, **self.get_label_kwargs(current_value)
         )
-        return Action(
+        return _option_action(
             id=f"set_{option_name}",
             label=label,
             handler="_action_set_option",  # Generic handler extracts option_name from action_id
@@ -207,7 +217,7 @@ class FloatOption(OptionMeta):
         label = Localization.get(
             locale, self.label, **self.get_label_kwargs(current_value)
         )
-        return Action(
+        return _option_action(
             id=f"set_{option_name}",
             label=label,
             handler="_action_set_option",  # Generic handler extracts option_name from action_id
@@ -301,7 +311,7 @@ class MenuOption(OptionMeta):
             locale, self.label, **self.get_label_kwargs_localized(current_value, locale)
         )
 
-        return Action(
+        return _option_action(
             id=f"set_{option_name}",
             label=label,
             handler="_action_set_option",  # Generic handler extracts option_name from action_id
@@ -419,7 +429,7 @@ class BoolOption(OptionMeta):
         on_off_key = "option-on" if current_value else "option-off"
         on_off = Localization.get(locale, on_off_key)
         label = Localization.get(locale, self.label, **{self.value_key: on_off})
-        return Action(
+        return _option_action(
             id=f"toggle_{option_name}",
             label=label,
             handler="_action_toggle_option",  # Generic handler extracts option_name from action_id
@@ -467,6 +477,7 @@ class MultiSelectOption(OptionMeta):
         min_selected: Minimum number of choices that must remain selected.
         max_selected: Maximum number of choices that can be selected (0 = no limit).
         choice_labels: Optional mapping of choice -> localization key for display.
+        group_labels: Optional mapping of group id -> localization key for display.
         show_bulk_actions: If True, show "Select all" / "Deselect all" in the toggle list.
         groups: Optional grouping of choices. When set, the top-level multi-select
             shows group names as navigable sub-menus instead of individual choices.
@@ -478,6 +489,7 @@ class MultiSelectOption(OptionMeta):
     min_selected: int = 1
     max_selected: int = 0  # 0 = no limit (all choices can be selected)
     choice_labels: dict[str, str] | None = None
+    group_labels: dict[str, str] | None = None
     show_bulk_actions: bool = False
     groups: dict[str, list[str]] | Callable[[], dict[str, list[str]]] | None = None
 
@@ -499,6 +511,12 @@ class MultiSelectOption(OptionMeta):
         """Get the localized display text for a choice value."""
         if self.choice_labels and value in self.choice_labels:
             return Localization.get(locale, self.choice_labels[value])
+        return value
+
+    def get_localized_group(self, value: str, locale: str) -> str:
+        """Get the localized display text for a stable group id."""
+        if self.group_labels and value in self.group_labels:
+            return Localization.get(locale, self.group_labels[value])
         return value
 
     def get_label(self, locale: str, value: Any) -> str:
@@ -530,7 +548,7 @@ class MultiSelectOption(OptionMeta):
         label = Localization.get(
             locale, self.label, **self.get_label_kwargs(current_value)
         )
-        return Action(
+        return _option_action(
             id=f"multiselect_{option_name}",
             label=label,
             handler="_action_open_multiselect",
@@ -761,12 +779,15 @@ class GameOptions(DataClassJSONMixin):
                             1 for c in group_choices if c in current_selections
                         )
                         total_count = len(group_choices)
-                        label = (
-                            f"{group_name} "
-                            f"({selected_count} of {total_count} selected)"
+                        label = Localization.get(
+                            locale,
+                            "option-multiselect-group",
+                            group=meta.get_localized_group(group_name, locale),
+                            count=selected_count,
+                            total=total_count,
                         )
                         action_set.add(
-                            Action(
+                            _option_action(
                                 id=f"msgroup_{current_level}_{group_name}",
                                 label=label,
                                 handler="_action_open_ms_group",
@@ -796,6 +817,21 @@ class GameOptions(DataClassJSONMixin):
                 continue
             current_value = getattr(self, name)
             action = meta.create_action(name, game, player, current_value, locale)
+            description_getter = getattr(
+                game,
+                "_option_description_text",
+                None,
+            )
+            action.description = (
+                description_getter(player, name)
+                if description_getter
+                else meta.get_description(
+                    locale,
+                    current_value,
+                    game=game,
+                    player=player,
+                )
+            )
             action_set.add(action)
 
     @staticmethod
@@ -814,7 +850,7 @@ class GameOptions(DataClassJSONMixin):
             on_off = Localization.get(locale, on_off_key)
             display = meta.get_localized_choice(choice, locale)
             action_set.add(
-                Action(
+                _option_action(
                     id=f"mstoggle_{option_name}_{choice}",
                     label=f"{display}: {on_off}",
                     handler="_action_toggle_multiselect",
@@ -830,7 +866,7 @@ class GameOptions(DataClassJSONMixin):
     ) -> None:
         """Add Select all / Deselect all actions for the current view."""
         action_set.add(
-            Action(
+            _option_action(
                 id=f"mselectall_{option_name}",
                 label=Localization.get(locale, "option-select-all"),
                 handler="_action_select_all_multiselect",
@@ -840,7 +876,7 @@ class GameOptions(DataClassJSONMixin):
             )
         )
         action_set.add(
-            Action(
+            _option_action(
                 id=f"mdeselectall_{option_name}",
                 label=Localization.get(locale, "option-deselect-all"),
                 handler="_action_deselect_all_multiselect",
@@ -856,7 +892,7 @@ class GameOptions(DataClassJSONMixin):
     ) -> None:
         """Add a Back action that pops one level of options navigation."""
         action_set.add(
-            Action(
+            _option_action(
                 id="options_back",
                 label=Localization.get(locale, "option-back"),
                 handler=handler,
@@ -939,48 +975,52 @@ class OptionsHandlerMixin:
         """Return the standard custom description key for a game option."""
         return f"{game_type}-desc-{option_name.replace('_', '-')}"
 
-    def _speak_option_description(self, player: "Player", menu_item_id: str) -> bool:
-        """Speak an option's description when space is pressed on it.
-
-        Extracts the option name from the focused menu item id (e.g. set_X /
-        toggle_X) and speaks explicit, convention-based, or generated help.
-        Returns True if help was spoken.
-        """
+    def _option_description_text(
+        self,
+        player: "Player",
+        menu_item_id: str,
+    ) -> str | None:
+        """Resolve localized option help for the shared menu-hint API."""
         if not hasattr(self, "options"):
-            return False
+            return None
         option_name = None
         for prefix in ("set_", "toggle_", "group_", "multiselect_"):
             if menu_item_id.startswith(prefix):
                 option_name = menu_item_id[len(prefix):]
                 break
+        if option_name is None and get_option_meta(
+            type(self.options),
+            menu_item_id,
+        ):
+            option_name = menu_item_id
         if option_name is None:
-            return False
+            return None
         meta = get_option_meta(type(self.options), option_name)
         if meta is None:
-            return False
+            return None
         user = self.get_user(player)
         if not user:
-            return False
+            return None
         current_value = getattr(self.options, option_name, meta.default)
         if meta.description:
-            user.speak_l(meta.description, buffer="system")
-        else:
-            description_key = self._conventional_option_description_key(
-                self.get_type(), option_name
+            return meta.get_description(
+                user.locale,
+                current_value,
+                game=self,
+                player=player,
             )
-            if Localization.has_message(user.locale, description_key):
-                user.speak_l(description_key, buffer="system")
-            else:
-                user.speak(
-                    meta.get_description(
-                        user.locale,
-                        current_value,
-                        game=self,
-                        player=player,
-                    ),
-                    buffer="system",
-                )
-        return True
+        description_key = self._conventional_option_description_key(
+            self.get_type(),
+            option_name,
+        )
+        if Localization.has_message(user.locale, description_key):
+            return Localization.get(user.locale, description_key)
+        return meta.get_description(
+            user.locale,
+            current_value,
+            game=self,
+            player=player,
+        )
 
     def _option_description_key(self, option_name: str) -> str | None:
         """Return the explicit or conventional description key for an option."""

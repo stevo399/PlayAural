@@ -1,3 +1,7 @@
+import { isMenuItemActionable } from "./ui/menus.js";
+
+const MENU_DESCRIPTION_KEY = "F1";
+
 function keyFromEvent(event) {
   if (event.key === " ") {
     return "space";
@@ -25,6 +29,10 @@ function keyFromEvent(event) {
   return null;
 }
 
+function actionableMenuItemId(item) {
+  return isMenuItemActionable(item) ? item.id : null;
+}
+
 function isTypingTarget(element) {
   if (!element) {
     return false;
@@ -50,6 +58,7 @@ export function installKeybinds({
   store,
   menuView,
   sendMenuSelection,
+  sendMenuDescription,
   sendEscape,
   sendKeybind,
   sendListOnline,
@@ -89,7 +98,8 @@ export function installKeybinds({
     const activeElement = document.activeElement;
     const typing = isTypingTarget(activeElement);
     const editing = isEditableTarget(activeElement);
-    const menuFocused = activeElement === menuView.getElement();
+    const menuElement = menuView.getElement();
+    const menuFocused = activeElement === menuElement || Boolean(menuElement?.contains(activeElement));
     const connected = store.state.connection.authenticated;
 
     if (
@@ -165,7 +175,7 @@ export function installKeybinds({
 
     if (
       connected
-      && event.key === "F1"
+      && event.key === MENU_DESCRIPTION_KEY
       && event.ctrlKey
       && !event.altKey
       && !event.shiftKey
@@ -179,7 +189,7 @@ export function installKeybinds({
         shift: false,
         menu_id: menu.menuId,
         menu_index: menu.items.length ? menu.selection + 1 : null,
-        menu_item_id: menu.items[menu.selection]?.id ?? null,
+        menu_item_id: actionableMenuItemId(menu.items[menu.selection]),
       });
       return;
     }
@@ -202,9 +212,15 @@ export function installKeybinds({
         }
         return;
       }
-      if (event.key === "F1" && !event.shiftKey) {
+      if (event.key === MENU_DESCRIPTION_KEY && !event.shiftKey) {
         event.preventDefault();
-        onPing?.();
+        if (menuFocused) {
+          const item = menu.items[menu.selection] || null;
+          const itemId = typeof item?.id === "string" ? item.id : "";
+          if (itemId) {
+            sendMenuDescription?.(menu.menuId, itemId);
+          }
+        }
         return;
       }
       if (menuFocused && event.key === "F4" && !event.shiftKey) {
@@ -260,7 +276,7 @@ export function installKeybinds({
         shift: event.shiftKey,
         menu_id: menu.menuId,
         menu_index: menuIndex,
-        menu_item_id: currentItem?.id ?? null,
+        menu_item_id: actionableMenuItemId(currentItem),
       });
       return;
     }
@@ -433,7 +449,7 @@ export function installKeybinds({
         shift: event.shiftKey,
         menu_id: menu.menuId,
         menu_index: menuIndex,
-        menu_item_id: currentItem?.id ?? null,
+        menu_item_id: actionableMenuItemId(currentItem),
       });
       return;
     }
@@ -484,7 +500,7 @@ export function installKeybinds({
       shift: event.shiftKey,
       menu_id: menu.menuId,
       menu_index: menuIndex,
-      menu_item_id: currentItem?.id ?? null,
+      menu_item_id: actionableMenuItemId(currentItem),
     });
   });
 }

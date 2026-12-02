@@ -2,7 +2,9 @@
 
 import wx
 from . import uisound
+from .text_direction import apply_text_layout_direction
 from localization import Localization
+from sound_manager import SPATIAL_MODES, normalize_spatial_mode
 
 
 class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
@@ -12,10 +14,8 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         self,
         parent,
         config_manager,
-        server_id,
         lang_codes,
         sound_manager=None,
-        client_options=None,
         voice_manager=None,
     ):
         """Initialize the client options dialog.
@@ -23,10 +23,8 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         Args:
             parent: Parent window
             config_manager: ConfigManager instance
-            server_id: Legacy argument, kept for compatibility but not used for overrides
             lang_codes: The iso language codes
             sound_manager: SoundManager instance (optional, for applying volume changes)
-            client_options: Reference to main window's client_options dict (optional, will be updated on save)
             voice_manager: VoiceManager instance (optional, for applying voice volume changes)
         """
         super().__init__(
@@ -36,7 +34,6 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         )
 
         self.config_manager = config_manager
-        self.server_id = server_id
         self.lang_codes = lang_codes
         self.sound_manager = sound_manager
         self.voice_manager = voice_manager
@@ -52,6 +49,7 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         })
 
         self._create_ui()
+        apply_text_layout_direction(self, Localization.current_locale())
         self.CenterOnScreen()
 
     def _create_ui(self):
@@ -122,7 +120,7 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         self.sound_spin = wx.SpinCtrl(
             panel,
             value=str(int(self.preferences.sound_volume * 100)),
-            min=10, max=100,
+            min=0, max=100,
         )
         self.sound_spin.Bind(wx.EVT_SPINCTRL, self.on_sound_spin_change)
         self.sound_spin.Bind(wx.EVT_TEXT, self.on_sound_spin_change)
@@ -150,6 +148,25 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         self.voice_spin.Bind(wx.EVT_SPINCTRL, self.on_voice_spin_change)
         self.voice_spin.Bind(wx.EVT_TEXT, self.on_voice_spin_change)
         sizer.Add(self.voice_spin, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+
+        sizer.Add(wx.StaticText(panel, label=Localization.get("options-spatial-audio-label")),
+                  0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+        self.spatial_choice = wx.Choice(
+            panel,
+            choices=[
+                Localization.get(f"options-spatial-audio-{mode}")
+                for mode in SPATIAL_MODES
+            ],
+        )
+        self.spatial_choice.SetSelection(
+            SPATIAL_MODES.index(
+                normalize_spatial_mode(
+                    self.options.get("audio", {}).get("spatial_audio")
+                )
+            )
+        )
+        self.spatial_choice.Bind(wx.EVT_CHOICE, self.on_spatial_choice_change)
+        sizer.Add(self.spatial_choice, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
         sizer.Add(wx.StaticText(panel, label=Localization.get("options-audio-hotkeys-note")),
                   0, wx.ALL, 10)
@@ -217,6 +234,17 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         if self.voice_manager:
             self.voice_manager.set_voice_volume(value / 100.0)
 
+    def _selected_spatial_mode(self) -> str:
+        index = self.spatial_choice.GetSelection()
+        if index == wx.NOT_FOUND:
+            return normalize_spatial_mode(None)
+        return SPATIAL_MODES[index]
+
+    def on_spatial_choice_change(self, event):
+        """Handle spatial audio mode change - apply to sounds started from now."""
+        if self.sound_manager:
+            self.sound_manager.set_spatial_mode(self._selected_spatial_mode())
+
     def _reset_current_tab_fields(self, data_source):
         """Reset fields in the current tab to values from the given data source."""
         current_page = self.notebook.GetSelection()
@@ -227,11 +255,14 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
             self.sound_spin.SetValue(int(audio.get("sound_volume", 100)))
             self.ambience_spin.SetValue(int(audio.get("ambience_volume", 20)))
             self.voice_spin.SetValue(int(audio.get("voice_volume", 80)))
+            spatial_mode = normalize_spatial_mode(audio.get("spatial_audio"))
+            self.spatial_choice.SetSelection(SPATIAL_MODES.index(spatial_mode))
 
             if self.sound_manager:
                 self.sound_manager.set_music_volume(audio.get("music_volume", 20) / 100.0)
                 self.sound_manager.set_sound_volume(audio.get("sound_volume", 100) / 100.0)
                 self.sound_manager.set_ambience_volume(audio.get("ambience_volume", 20) / 100.0)
+                self.sound_manager.set_spatial_mode(spatial_mode)
             if self.voice_manager:
                 self.voice_manager.set_voice_volume(audio.get("voice_volume", 80) / 100.0)
 
@@ -269,6 +300,9 @@ class ClientOptionsDialog(wx.Dialog, uisound.SoundBindingsMixin):
         self.config_manager.set_client_option("audio/sound_volume", sound_volume, create_mode=True)
         self.config_manager.set_client_option("audio/ambience_volume", ambience_volume, create_mode=True)
         self.config_manager.set_client_option("audio/voice_volume", voice_volume, create_mode=True)
+        self.config_manager.set_client_option(
+            "audio/spatial_audio", self._selected_spatial_mode(), create_mode=True
+        )
 
         mute_global = self.mute_global_check.GetValue()
         mute_table = self.mute_table_check.GetValue()

@@ -1,318 +1,305 @@
-"""Tests for the token bucket chat rate limiter with auto-moderation."""
+"""Tests for scope-aware chat throttling and conservative escalation."""
+
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch
-from server.auth.chat_rate_limit import ChatRateLimiter, _UserBucket
+
+from server.auth.chat_rate_limit import ChatRateLimiter, normalize_chat_content
 
 
-class TestTokenBucket:
-    """Test basic token bucket consumption and refill."""
+def _consume_capacity(
+    limiter: ChatRateLimiter,
+    scope: str,
+    account_id: str = "account-a",
+) -> None:
+    policy = limiter.POLICIES[scope]
+    for index in range(policy.capacity):
+        assert limiter.try_consume(
+            account_id,
+            f"message {index}",
+            scope=scope,
+        )[0]
 
-    def test_initial_burst_allowed(self):
+
+class TestScopedPolicies:
+    def test_global_burst_is_limited_without_account_mute(self) -> None:
         limiter = ChatRateLimiter()
-        for _ in range(5):
-            allowed, reason = limiter.try_consume("alice")
-            assert allowed is True
-            assert reason is None
+        _consume_capacity(limiter, "global")
 
-    def test_sixth_message_denied(self):
+        allowed, rejection = limiter.try_consume(
+            "account-a", "one too many", scope="global"
+        )
+
+        assert not allowed
+        assert rejection is not None
+        assert rejection.kind == "rate_limited"
+        assert rejection.scope == "global"
+        assert rejection.seconds == 2
+        assert not hasattr(limiter, "is_muted")
+
+    def test_table_chat_is_substantially_looser_than_global_chat(self) -> None:
         limiter = ChatRateLimiter()
-        for _ in range(5):
-            limiter.try_consume("alice")
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is False
-        assert reason == "chat-rate-limited"
+
+        for index in range(limiter.GLOBAL_POLICY.capacity + 1):
+            global_allowed, _ = limiter.try_consume(
+                "account-a", f"global {index}", scope="global"
+            )
+        for index in range(limiter.GLOBAL_POLICY.capacity + 1):
+            table_allowed, _ = limiter.try_consume(
+                "account-a", f"table {index}", scope="table"
+            )
+
+        assert not global_allowed
+        assert table_allowed
+        assert limiter.TABLE_POLICY.capacity > limiter.GLOBAL_POLICY.capacity
+        assert (
+            limiter.TABLE_POLICY.sustained_limit
+            > limiter.GLOBAL_POLICY.sustained_limit
+        )
+
+    def test_scopes_and_accounts_have_independent_capacity(self) -> None:
+        limiter = ChatRateLimiter()
+        _consume_capacity(limiter, "global")
+
+        assert limiter.try_consume("account-a", "table", scope="table")[0]
+        assert limiter.try_consume("account-a", "direct", scope="direct")[0]
+        assert limiter.try_consume("account-b", "global", scope="global")[0]
+        assert not limiter.try_consume(
+            "account-a", "more global", scope="global"
+        )[0]
+
+    @pytest.mark.parametrize("account_id", ["", "   ", None])
+    def test_account_identity_is_required(self, account_id) -> None:
+        limiter = ChatRateLimiter()
+        with pytest.raises(ValueError):
+            limiter.try_consume(account_id, "message", scope="global")
+
+    def test_unknown_scope_is_rejected(self) -> None:
+        limiter = ChatRateLimiter()
+        with pytest.raises(ValueError):
+            limiter.try_consume("account-a", "message", scope="unknown")
+
+    @pytest.mark.parametrize("message", ["", "   ", "\u200b", None])
+    def test_message_text_is_required(self, message) -> None:
+        limiter = ChatRateLimiter()
+        with pytest.raises(ValueError):
+            limiter.try_consume("account-a", message, scope="global")
+
+
+class TestContentProtection:
+    def test_duplicate_fingerprint_normalizes_case_spacing_and_controls(self) -> None:
+        limiter = ChatRateLimiter()
+
+        assert limiter.try_consume(
+            "account-a", "Hello\u200b world", scope="global"
+        )[0]
+        assert limiter.try_consume(
+            "account-a", "  HELLO   WORLD  ", scope="global"
+        )[0]
+        allowed, rejection = limiter.try_consume(
+            "account-a", "hello world", scope="global"
+        )
+
+        assert not allowed
+        assert rejection is not None
+        assert rejection.kind == "repeated_message"
+        assert rejection.incident_count == 1
+        assert rejection.rejected_attempt_count == 1
+
+    def test_short_conversational_replies_receive_extra_tolerance(self) -> None:
+        limiter = ChatRateLimiter()
+        bucket = limiter.get_bucket("account-a", "global")
+        bucket.tokens = 100
+
+        for _ in range(limiter.GLOBAL_POLICY.short_duplicate_limit):
+            assert limiter.try_consume("account-a", "gg", scope="global")[0]
+        allowed, rejection = limiter.try_consume(
+            "account-a", "GG", scope="global"
+        )
+
+        assert not allowed
+        assert rejection is not None
+        assert rejection.kind == "repeated_message"
+
+    def test_table_duplicate_threshold_is_more_forgiving(self) -> None:
+        limiter = ChatRateLimiter()
+
+        for _ in range(limiter.TABLE_POLICY.duplicate_limit):
+            assert limiter.try_consume(
+                "account-a", "ready to begin", scope="table"
+            )[0]
+        allowed, rejection = limiter.try_consume(
+            "account-a", "ready to begin", scope="table"
+        )
+
+        assert not allowed
+        assert rejection is not None
+        assert rejection.kind == "repeated_message"
+
+    def test_unicode_compatibility_forms_share_a_fingerprint(self) -> None:
+        assert normalize_chat_content("ＴＥＳＴ") == normalize_chat_content("test")
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_token_refill(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_duplicate_window_expires(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        # Consume all 5 tokens
-        for _ in range(5):
-            limiter.try_consume("alice")
+        assert limiter.try_consume("account-a", "same", scope="global")[0]
+        assert limiter.try_consume("account-a", "same", scope="global")[0]
 
-        # Advance 4 seconds → 2 tokens refilled (0.5/sec)
-        mock_time.return_value = 1004.0
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is True
+        mock_time.return_value = 1_031.0
+        assert limiter.try_consume("account-a", "same", scope="global")[0]
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_refill_capped_at_capacity(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_global_sustained_window_caps_alternating_messages(
+        self, mock_time
+    ) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        # Consume 1 token
-        limiter.try_consume("alice")
 
-        # Wait a very long time — tokens should cap at 5
-        mock_time.return_value = 2000.0
-        bucket = limiter.get_bucket("alice")
-        # Trigger refill via try_consume
-        limiter.try_consume("alice")
-        # Bucket should have 5 - 1 = 4 tokens (capped at 5 then consumed 1)
-        assert bucket.tokens <= ChatRateLimiter.BUCKET_CAPACITY
+        for index in range(limiter.GLOBAL_POLICY.sustained_limit):
+            mock_time.return_value = 1_000.0 + index * 4.0
+            assert limiter.try_consume(
+                "account-a", f"message {index}", scope="global"
+            )[0]
 
-    def test_separate_users_independent(self):
+        mock_time.return_value = 1_058.0
+        allowed, rejection = limiter.try_consume(
+            "account-a", "one too many", scope="global"
+        )
+        assert not allowed
+        assert rejection is not None
+        assert rejection.kind == "rate_limited"
+
+        mock_time.return_value = 1_060.1
+        assert limiter.try_consume(
+            "account-a", "oldest expired", scope="global"
+        )[0]
+
+
+class TestReportEscalation:
+    @patch("server.auth.chat_rate_limit.time.monotonic")
+    def test_rapid_retries_are_one_incident(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        for _ in range(5):
-            limiter.try_consume("alice")
+        bucket = limiter.get_bucket("account-a", "global")
+        bucket.recent_messages = [(999.0, "flood"), (999.0, "flood")]
 
-        # Alice is exhausted, Bob should still be fine
-        allowed, _ = limiter.try_consume("bob")
-        assert allowed is True
+        rejections = []
+        for attempt in range(20):
+            mock_time.return_value = 1_000.0 + attempt * 0.1
+            allowed, rejection = limiter.try_consume(
+                "account-a", "flood", scope="global"
+            )
+            assert not allowed
+            rejections.append(rejection)
 
-        # Alice is denied
-        allowed, _ = limiter.try_consume("alice")
-        assert allowed is False
-
-
-class TestStrikeEscalation:
-    """Test auto-moderation strike counting and escalation."""
-
-    def test_strikes_accumulate(self):
-        limiter = ChatRateLimiter()
-        # Exhaust tokens
-        for _ in range(5):
-            limiter.try_consume("alice")
-
-        # Each denied message adds a strike
-        limiter.try_consume("alice")
-        assert limiter.get_bucket("alice").strikes == 1
-
-        limiter.try_consume("alice")
-        assert limiter.get_bucket("alice").strikes == 2
-
-    def test_warning_before_mute(self):
-        limiter = ChatRateLimiter()
-        # Exhaust tokens
-        for _ in range(5):
-            limiter.try_consume("alice")
-
-        # Strikes 1-3 should return warning
-        for i in range(3):
-            allowed, reason = limiter.try_consume("alice")
-            assert allowed is False
-            assert reason == "chat-rate-limited"
-
-    def test_first_auto_mute_at_strike_4(self):
-        limiter = ChatRateLimiter()
-        # Exhaust tokens
-        for _ in range(5):
-            limiter.try_consume("alice")
-
-        # Accumulate 3 strikes (warnings)
-        for _ in range(3):
-            limiter.try_consume("alice")
-
-        # Strike 4 → auto-mute 30 seconds
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is False
-        assert reason == "__auto_muted_seconds:30"
-
-    def test_second_auto_mute_at_strike_5(self):
-        limiter = ChatRateLimiter()
-        for _ in range(5):
-            limiter.try_consume("alice")
-
-        # Accumulate 3 strikes
-        for _ in range(3):
-            limiter.try_consume("alice")
-
-        # Strike 4 → mute 30s
-        limiter.try_consume("alice")
-
-        # Clear mute to allow next strike
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = None
-
-        # Strike 5 → mute 2 minutes
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is False
-        assert reason == "__auto_muted_minutes:2"
-
-    def test_severe_auto_mute_at_strike_6(self):
-        limiter = ChatRateLimiter()
-        for _ in range(5):
-            limiter.try_consume("alice")
-
-        for _ in range(3):
-            limiter.try_consume("alice")
-
-        # Strike 4
-        limiter.try_consume("alice")
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = None
-
-        # Strike 5
-        limiter.try_consume("alice")
-        bucket.muted_until = None
-
-        # Strike 6 → 5 minutes
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is False
-        assert reason == "__auto_muted_minutes:5"
-
-
-class TestAutoMuteBlocking:
-    """Test that auto-muted users are blocked until mute expires."""
+        assert rejections[-1] is not None
+        assert rejections[-1].incident_count == 1
+        assert rejections[-1].rejected_attempt_count == 20
+        assert not rejections[-1].report_recommended
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_muted_user_blocked(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_global_report_requires_time_separated_incidents(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = 1030.0  # Muted for 30 seconds
+        bucket = limiter.get_bucket("account-a", "global")
+        bucket.recent_messages = [(999.0, "flood"), (999.0, "flood")]
 
-        allowed, reason = limiter.try_consume("alice")
-        assert allowed is False
-        assert reason == "__auto_muted:31"
+        for index, now in enumerate((1_000.0, 1_010.0, 1_020.0), start=1):
+            mock_time.return_value = now
+            allowed, rejection = limiter.try_consume(
+                "account-a", "flood", scope="global"
+            )
+            assert not allowed
+            assert rejection is not None
+            assert rejection.incident_count == index
+
+        assert rejection.report_recommended
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_mute_expires(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_table_report_requires_more_incidents_than_global(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = 1030.0
-        bucket.tokens = 5.0  # Ensure tokens available
+        bucket = limiter.get_bucket("account-a", "table")
+        bucket.recent_messages = [(999.0, "flood")] * (
+            limiter.TABLE_POLICY.duplicate_limit
+        )
 
-        # Still muted
-        mock_time.return_value = 1029.0
-        allowed, _ = limiter.try_consume("alice")
-        assert allowed is False
+        for index in range(limiter.TABLE_POLICY.report_incident_threshold - 1):
+            mock_time.return_value = 1_000.0 + index * 10.0
+            bucket.recent_messages = [
+                (mock_time.return_value - 1.0, "flood")
+            ] * limiter.TABLE_POLICY.duplicate_limit
+            _, rejection = limiter.try_consume(
+                "account-a", "flood", scope="table"
+            )
+            assert rejection is not None
 
-        # Mute expired
-        mock_time.return_value = 1031.0
-        allowed, _ = limiter.try_consume("alice")
-        assert allowed is True
-
-
-class TestStrikeDecay:
-    """Test that strikes decay over time."""
+        assert not rejection.report_recommended
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_single_strike_decay(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_direct_messages_never_create_automatic_reports(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
+        bucket = limiter.get_bucket("account-a", "direct")
+        bucket.recent_messages = [(999.0, "direct flood")] * (
+            limiter.DIRECT_POLICY.duplicate_limit
+        )
 
-        # Exhaust tokens and get 1 strike
-        for _ in range(5):
-            limiter.try_consume("alice")
-        limiter.try_consume("alice")
-        assert limiter.get_bucket("alice").strikes == 1
-
-        # Wait 60 seconds → 1 strike decays
-        mock_time.return_value = 1061.0
-        # Refill tokens to allow the try_consume to reach decay logic
-        limiter.get_bucket("alice").tokens = 5.0
-        limiter.try_consume("alice")
-        assert limiter.get_bucket("alice").strikes == 0
+        for index in range(20):
+            mock_time.return_value = 1_000.0 + index * 10.0
+            bucket.recent_messages = [
+                (mock_time.return_value - 1.0, "direct flood")
+            ] * limiter.DIRECT_POLICY.duplicate_limit
+            _, rejection = limiter.try_consume(
+                "account-a", "direct flood", scope="direct"
+            )
+            assert rejection is not None
+            assert not rejection.report_recommended
 
     @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_multiple_strikes_decay(self, mock_time):
-        mock_time.return_value = 1000.0
+    def test_report_suppression_prevents_duplicate_escalation(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
+        bucket = limiter.get_bucket("account-a", "global")
+        bucket.recent_messages = [(999.0, "flood"), (999.0, "flood")]
+        bucket.incidents = [980.0, 990.0]
 
-        # Set up 3 strikes directly
-        bucket = limiter.get_bucket("alice")
-        bucket.strikes = 3
-        bucket.last_strike_time = 1000.0
-        bucket.tokens = 5.0
+        _, rejection = limiter.try_consume(
+            "account-a", "flood", scope="global"
+        )
+        assert rejection is not None and rejection.report_recommended
 
-        # Wait 120 seconds → 2 strikes decay
-        mock_time.return_value = 1121.0
-        limiter.try_consume("alice")
-        assert bucket.strikes == 1
-
-    @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_strikes_dont_go_negative(self, mock_time):
-        mock_time.return_value = 1000.0
-        limiter = ChatRateLimiter()
-
-        bucket = limiter.get_bucket("alice")
-        bucket.strikes = 1
-        bucket.last_strike_time = 1000.0
-        bucket.tokens = 5.0
-
-        # Wait way too long — should clamp at 0, not go negative
-        mock_time.return_value = 2000.0
-        limiter.try_consume("alice")
-        assert bucket.strikes == 0
-
-
-class TestIsMuted:
-    """Test the is_muted query method."""
-
-    @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_not_muted(self, mock_time):
-        mock_time.return_value = 1000.0
-        limiter = ChatRateLimiter()
-        muted, remaining = limiter.is_muted("alice")
-        assert muted is False
-        assert remaining == 0
-
-    @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_is_muted(self, mock_time):
-        mock_time.return_value = 1000.0
-        limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = 1030.0
-
-        muted, remaining = limiter.is_muted("alice")
-        assert muted is True
-        assert remaining == 31  # int(30) + 1
-
-    @patch("server.auth.chat_rate_limit.time.monotonic")
-    def test_mute_expired_clears(self, mock_time):
-        mock_time.return_value = 1000.0
-        limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.muted_until = 999.0
-
-        muted, remaining = limiter.is_muted("alice")
-        assert muted is False
-        assert remaining == 0
-        assert bucket.muted_until is None
-
-
-class TestAdminNotification:
-    """Test admin notification flags."""
-
-    def test_notify_at_6_strikes(self):
-        limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.strikes = 6
-        assert limiter.should_notify_admins("alice") is True
-
-    def test_no_notify_below_6(self):
-        limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.strikes = 5
-        assert limiter.should_notify_admins("alice") is False
-
-    def test_no_notify_after_marked(self):
-        limiter = ChatRateLimiter()
-        bucket = limiter.get_bucket("alice")
-        bucket.strikes = 6
-        limiter.mark_admin_notified("alice")
-        assert limiter.should_notify_admins("alice") is False
-
-    def test_no_notify_unknown_user(self):
-        limiter = ChatRateLimiter()
-        assert limiter.should_notify_admins("unknown") is False
+        limiter.suppress_report("account-a", "global", 60)
+        mock_time.return_value = 1_010.0
+        _, rejection = limiter.try_consume(
+            "account-a", "flood", scope="global"
+        )
+        assert rejection is not None
+        assert not rejection.report_recommended
 
 
 class TestCleanup:
-    """Test user removal."""
-
-    def test_remove_user(self):
+    @patch("server.auth.chat_rate_limit.time.monotonic")
+    def test_clock_rollback_does_not_create_refill_capacity(self, mock_time) -> None:
+        mock_time.return_value = 1_000.0
         limiter = ChatRateLimiter()
-        limiter.try_consume("alice")
-        limiter.remove_user("alice")
-        # After removal, user gets a fresh bucket
-        bucket = limiter.get_bucket("alice")
-        assert bucket.tokens == ChatRateLimiter.BUCKET_CAPACITY
-        assert bucket.strikes == 0
+        bucket = limiter.get_bucket("account-a", "global")
+        bucket.tokens = 0.0
 
-    def test_remove_nonexistent_user(self):
+        mock_time.return_value = 900.0
+        assert not limiter.try_consume(
+            "account-a", "message", scope="global"
+        )[0]
+        assert bucket.last_refill == 1_000.0
+
+    def test_remove_account_discards_every_scope(self) -> None:
         limiter = ChatRateLimiter()
-        # Should not raise
-        limiter.remove_user("nobody")
+        for scope in limiter.POLICIES:
+            limiter.try_consume("account-a", "message", scope=scope)
+        limiter.try_consume("account-b", "message", scope="global")
+
+        limiter.remove_user("account-a")
+
+        assert all(key[0] != "account-a" for key in limiter._buckets)
+        assert ("account-b", "global") in limiter._buckets

@@ -63,6 +63,7 @@ class TestDatabaseIntegration:
             game_type="pig",
             host="testhost",
             status="waiting",
+            is_private=True,
         )
         table.add_member("testhost", MockUser("testhost"))
 
@@ -75,6 +76,7 @@ class TestDatabaseIntegration:
         assert loaded.table_id == "test123"
         assert loaded.game_type == "pig"
         assert loaded.host == "testhost"
+        assert loaded.is_private
         assert len(loaded.members) == 1
         assert loaded.members[0].username == "testhost"
 
@@ -227,6 +229,75 @@ class TestGameRegistryIntegration:
             assert game_class.get_category() in GAME_CATEGORY_IDS
             assert set(game_class.get_categories()).issubset(GAME_CATEGORY_IDS)
 
+    def test_registered_games_share_active_human_start_validation(self):
+        """Every registered game must reject bots-only but allow a human seat."""
+        from .. import games as registered_games
+
+        assert registered_games.GameRegistry is GameRegistry
+
+        for game_class in GameRegistry.get_all():
+            game_type = game_class.get_type()
+            bot_only = game_class()
+            bot_only.setup_keybinds()
+            host = bot_only.add_player(
+                "AuditHost",
+                MockUser("AuditHost", uuid=f"bot-only-host-{game_type}"),
+            )
+            bot_only.host = host.name
+            host.is_spectator = True
+            for index in range(game_class.get_min_players()):
+                bot = Bot(f"Audit Bot {index + 1}")
+                bot_only.add_player(bot.username, bot)
+
+            assert "action-start-needs-human-player" in bot_only.validate_start(), (
+                game_type
+            )
+
+            mixed = game_class()
+            mixed.setup_keybinds()
+            mixed_host = mixed.add_player(
+                "AuditHost",
+                MockUser("AuditHost", uuid=f"mixed-host-{game_type}"),
+            )
+            mixed.host = mixed_host.name
+            for index in range(max(0, game_class.get_min_players() - 1)):
+                bot = Bot(f"Audit Bot {index + 1}")
+                mixed.add_player(bot.username, bot)
+
+            assert "action-start-needs-human-player" not in mixed.validate_start(), (
+                game_type
+            )
+
+    def test_registered_keybinds_match_action_spectator_permissions(self):
+        """Static keybinds and their actions must agree on spectator access."""
+        from .. import games as registered_games
+
+        assert registered_games.GameRegistry is GameRegistry
+
+        for game_class in GameRegistry.get_all():
+            game = game_class()
+            game.setup_keybinds()
+            player = game.add_player(
+                "AuditHost",
+                MockUser(
+                    "AuditHost",
+                    uuid=f"keybind-host-{game_class.get_type()}",
+                ),
+            )
+            game.host = player.name
+
+            for bindings in game._keybinds.values():
+                for keybind in bindings:
+                    for action_id in keybind.actions:
+                        action = game.find_action(player, action_id)
+                        if action is None:
+                            continue
+                        assert action.include_spectators == keybind.include_spectators, (
+                            game_class.get_type(),
+                            keybind.default_key,
+                            action_id,
+                        )
+
     def test_registered_game_category_assignments(self):
         """Test canonical backend category assignments for all registered games."""
         from .. import games as registered_games
@@ -236,9 +307,11 @@ class TestGameRegistryIntegration:
         expected_categories = {
             "ageofheroes": "cards",
             "backgammon": "board",
+            "bang": "cards",
             "battle": "arcade",
             "battleship": "board",
             "blackjack": "cards",
+            "breachpoint": "board",
             "bunko": "dice",
             "chaosbear": "arcade",
             "chess": "board",
@@ -247,10 +320,13 @@ class TestGameRegistryIntegration:
             "coup": "cards",
             "crazyeights": "cards",
             "deadmansdeck": "cards",
+            "deadmansdice": "dice",
             "deadmanspoker": "poker",
             "dominos": "cards",
+            "explodingkittens": "cards",
             "farkle": "dice",
             "fivecarddraw": "poker",
+            "flip7": "cards",
             "holdem": "poker",
             "humanitycards": "cards",
             "leftrightcenter": "dice",
@@ -259,14 +335,17 @@ class TestGameRegistryIntegration:
             "metalpipe": "misc",
             "midnight": "dice",
             "milebymile": "cards",
+            "monopoly": "board",
             "nine": "cards",
             "ninetynine": "cards",
             "pig": "dice",
             "pirates": "arcade",
             "pusoydos": "cards",
             "rollingballs": "misc",
+            "bingo": "misc",
             "scopa": "cards",
             "senet": "board",
+            "skipbo": "cards",
             "snakesandladders": "board",
             "sorry": "board",
             "threes": "dice",
@@ -277,6 +356,7 @@ class TestGameRegistryIntegration:
             "uno": "cards",
             "fivefieldkono": "board",
             "yahtzee": "dice",
+            "zombiedice": "dice",
         }
 
         actual_categories = {
@@ -382,27 +462,16 @@ class TestGameRegistryIntegration:
 class TestDocumentationIntegration:
     """Test documentation discovery and menu presentation."""
 
-    def test_contact_documentation_is_listed_and_localized(self):
-        """Test that the dedicated contact page is discoverable in both locales."""
+    def test_documentation_catalog_contains_only_available_documents(self):
         manager = DocumentationManager.get_instance()
-        categories = manager.get_all_categories("en")
+        assert all(entry.doc_id != "contact" for entry in manager.get_top_level_documents())
+        for locale in ("en", "vi"):
+            for entry in manager.get_top_level_documents():
+                assert manager.get_document(entry.doc_id, locale)
+                assert Localization.get(locale, entry.label_key) != entry.label_key
+            assert manager.get_document("contact", locale) is None
 
-        assert categories["contact"] == "contact"
-        assert Localization.get("en", categories["contact"]) == "Contact"
-        assert Localization.get("vi", categories["contact"]) == "Liên hệ"
-
-        en_doc = manager.get_document("contact", "en")
-        vi_doc = manager.get_document("contact", "vi")
-
-        assert en_doc is not None
-        assert vi_doc is not None
-        for doc in (en_doc, vi_doc):
-            assert "trung@ddt.one" in doc
-            assert "@daoductrung" in doc
-            assert "https://ddt.one/contact" in doc
-
-    def test_contact_page_appears_in_documentation_menu(self):
-        """Test that users can open the contact page from the documentation menu."""
+    def test_contact_page_is_removed_from_documentation_menu(self):
         server = Server(db_path=":memory:")
 
         en_user = MockUser("EnglishViewer")
@@ -411,7 +480,7 @@ class TestDocumentationIntegration:
         en_labels = {
             item.id: item.text for item in en_items if hasattr(item, "id")
         }
-        assert en_labels["contact"] == "Contact"
+        assert "contact" not in en_labels
 
         vi_user = MockUser("VietnameseViewer", locale="vi")
         server._show_documentation_menu(vi_user)
@@ -419,7 +488,7 @@ class TestDocumentationIntegration:
         vi_labels = {
             item.id: item.text for item in vi_items if hasattr(item, "id")
         }
-        assert vi_labels["contact"] == "Liên hệ"
+        assert "contact" not in vi_labels
 
 
 class TestFullGameFlow:

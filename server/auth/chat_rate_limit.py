@@ -1,145 +1,308 @@
-"""Token bucket chat rate limiter with auto-moderation escalation."""
+"""Scope-aware runtime chat throttling with conservative spam escalation."""
 
+import math
 import time
+import unicodedata
+from dataclasses import dataclass
+from typing import Literal
+
+
+ChatScope = Literal["global", "table", "direct"]
+ChatRejectionKind = Literal["rate_limited", "repeated_message"]
+
+
+@dataclass(frozen=True)
+class ChatRateLimitPolicy:
+    """One channel scope's burst, sustained, and escalation limits."""
+
+    capacity: int
+    refill_per_second: float
+    sustained_limit: int
+    duplicate_limit: int
+    short_duplicate_limit: int
+    report_incident_threshold: int | None
+
+
+@dataclass(frozen=True)
+class ChatRateLimitRejection:
+    """Structured explanation and review evidence for one rejected attempt."""
+
+    kind: ChatRejectionKind
+    scope: ChatScope
+    seconds: int
+    incident_count: int
+    rejected_attempt_count: int
+    accepted_message_count: int
+    report_recommended: bool
+
+
+def normalize_chat_content(message: str) -> str:
+    """Normalize text for bounded duplicate detection, not for display."""
+    normalized = unicodedata.normalize("NFKC", str(message)).casefold()
+    safe_characters = "".join(
+        " "
+        if character.isspace()
+        else character
+        if not unicodedata.category(character).startswith("C")
+        else ""
+        for character in normalized
+    )
+    return " ".join(safe_characters.split())
 
 
 class ChatRateLimiter:
-    """
-    Per-user token bucket rate limiter for chat messages.
+    """Reject spam-shaped sends without applying automated account penalties.
 
-    Each user has a bucket of tokens. Sending a message consumes 1 token.
-    Tokens refill at a fixed rate. When the bucket is empty, the message
-    is dropped and a strike is recorded.
-
-    Strikes escalate: warnings → auto-mute (30s) → longer auto-mutes.
-    Strikes decay over time so a single burst doesn't permanently escalate.
+    Buckets are isolated by immutable account ID and chat scope, so activity at
+    a table cannot consume global-chat capacity. Repeated rejected attempts are
+    coalesced into incidents before a review-only report is recommended. State
+    remains runtime-only, survives ordinary reconnects, and is removed when an
+    account is deleted.
     """
 
-    # Token bucket parameters
-    BUCKET_CAPACITY = 5       # Max burst size
-    REFILL_RATE = 0.5         # Tokens per second (1 token every 2 seconds)
-
-    # Auto-moderation escalation
-    STRIKE_WARN_THRESHOLD = 4     # Strikes 1-3 = warning, 4 = first mute
-    STRIKE_DECAY_INTERVAL = 60.0  # Seconds of clean behavior to decay 1 strike
-
-    # Auto-mute durations in seconds
-    AUTO_MUTE_DURATIONS = {
-        4: 30,    # First mute: 30 seconds
-        5: 120,   # Second mute: 2 minutes
+    GLOBAL_POLICY = ChatRateLimitPolicy(
+        capacity=5,
+        refill_per_second=0.5,
+        sustained_limit=15,
+        duplicate_limit=2,
+        short_duplicate_limit=5,
+        report_incident_threshold=3,
+    )
+    TABLE_POLICY = ChatRateLimitPolicy(
+        capacity=20,
+        refill_per_second=5.0,
+        sustained_limit=120,
+        duplicate_limit=8,
+        short_duplicate_limit=15,
+        report_incident_threshold=6,
+    )
+    DIRECT_POLICY = ChatRateLimitPolicy(
+        capacity=8,
+        refill_per_second=1.0,
+        sustained_limit=30,
+        duplicate_limit=4,
+        short_duplicate_limit=8,
+        report_incident_threshold=None,
+    )
+    POLICIES: dict[ChatScope, ChatRateLimitPolicy] = {
+        "global": GLOBAL_POLICY,
+        "table": TABLE_POLICY,
+        "direct": DIRECT_POLICY,
     }
-    AUTO_MUTE_SEVERE = 300  # 6+ strikes: 5 minutes
 
-    def __init__(self):
-        self._buckets: dict[str, _UserBucket] = {}
+    SUSTAINED_WINDOW_SECONDS = 60.0
+    DUPLICATE_WINDOW_SECONDS = 30.0
+    SHORT_MESSAGE_MAX_CHARACTERS = 4
+    INCIDENT_WINDOW_SECONDS = 10 * 60.0
+    INCIDENT_COALESCE_SECONDS = 10.0
+    MAX_REJECTED_ATTEMPTS_TRACKED = 1_000
+    REPORT_FAILURE_RETRY_SECONDS = 60.0
+    IDLE_RETENTION_SECONDS = 10 * 60.0
+    PRUNE_INTERVAL_SECONDS = 60.0
 
-    def get_bucket(self, username: str) -> "_UserBucket":
-        """Get or create a bucket for a user."""
-        if username not in self._buckets:
-            self._buckets[username] = _UserBucket(self.BUCKET_CAPACITY)
-        return self._buckets[username]
+    def __init__(self) -> None:
+        self._buckets: dict[tuple[str, ChatScope], _ScopeBucket] = {}
+        self._last_prune = time.monotonic()
 
-    def try_consume(self, username: str) -> tuple[bool, str | None]:
-        """
-        Try to consume a token for a chat message.
+    @classmethod
+    def _policy(cls, scope: ChatScope) -> ChatRateLimitPolicy:
+        try:
+            return cls.POLICIES[scope]
+        except KeyError as exc:
+            raise ValueError("Unsupported chat rate-limit scope") from exc
 
-        Returns:
-            (allowed, reason_key) — allowed=True if the message can be sent.
-            If not allowed, reason_key is the locale key to speak to the user.
-            Returns ("auto_muted", remaining_seconds) info via the bucket state.
-        """
-        bucket = self.get_bucket(username)
+    @classmethod
+    def _prune_bucket(cls, bucket: "_ScopeBucket", now: float) -> None:
+        message_cutoff = now - cls.SUSTAINED_WINDOW_SECONDS
+        bucket.recent_messages = [
+            entry for entry in bucket.recent_messages if entry[0] > message_cutoff
+        ]
+        incident_cutoff = now - cls.INCIDENT_WINDOW_SECONDS
+        bucket.incidents = [
+            occurred_at
+            for occurred_at in bucket.incidents
+            if occurred_at > incident_cutoff
+        ]
+        bucket.recent_rejections = [
+            occurred_at
+            for occurred_at in bucket.recent_rejections
+            if occurred_at > incident_cutoff
+        ]
+
+    def _prune_inactive(self, now: float) -> None:
+        """Bound runtime state without making reconnect a limiter bypass."""
+        if now - self._last_prune < self.PRUNE_INTERVAL_SECONDS:
+            return
+        self._last_prune = now
+        for key, bucket in list(self._buckets.items()):
+            self._prune_bucket(bucket, now)
+            if (
+                not bucket.recent_messages
+                and not bucket.incidents
+                and not bucket.recent_rejections
+                and now >= bucket.report_suppressed_until
+                and now - bucket.last_activity > self.IDLE_RETENTION_SECONDS
+            ):
+                self._buckets.pop(key, None)
+
+    @staticmethod
+    def _account_id(account_id: str) -> str:
+        normalized_id = str(account_id or "").strip()
+        if not normalized_id:
+            raise ValueError("Chat rate limiting requires an account identity")
+        return normalized_id
+
+    def get_bucket(
+        self,
+        account_id: str,
+        scope: ChatScope,
+    ) -> "_ScopeBucket":
+        """Get or create runtime state for one account and channel scope."""
+        normalized_id = self._account_id(account_id)
+        policy = self._policy(scope)
         now = time.monotonic()
+        self._prune_inactive(now)
+        key = (normalized_id, scope)
+        if key not in self._buckets:
+            self._buckets[key] = _ScopeBucket(policy.capacity)
+        bucket = self._buckets[key]
+        bucket.last_activity = max(bucket.last_activity, now)
+        return bucket
 
-        # Check if user is currently auto-muted
-        if bucket.muted_until and now < bucket.muted_until:
-            remaining = int(bucket.muted_until - now) + 1
-            return False, f"__auto_muted:{remaining}"
-
-        # Refill tokens
-        elapsed = now - bucket.last_refill
-        bucket.tokens = min(
-            self.BUCKET_CAPACITY,
-            bucket.tokens + elapsed * self.REFILL_RATE,
+    def _record_violation(
+        self,
+        bucket: "_ScopeBucket",
+        policy: ChatRateLimitPolicy,
+        scope: ChatScope,
+        kind: ChatRejectionKind,
+        now: float,
+    ) -> ChatRateLimitRejection:
+        bucket.recent_rejections.append(now)
+        if len(bucket.recent_rejections) > self.MAX_REJECTED_ATTEMPTS_TRACKED:
+            del bucket.recent_rejections[
+                : -self.MAX_REJECTED_ATTEMPTS_TRACKED
+            ]
+        if (
+            not bucket.incidents
+            or now - bucket.incidents[-1] >= self.INCIDENT_COALESCE_SECONDS
+        ):
+            bucket.incidents.append(now)
+        threshold = policy.report_incident_threshold
+        report_recommended = bool(
+            threshold is not None
+            and len(bucket.incidents) >= threshold
+            and now >= bucket.report_suppressed_until
         )
-        bucket.last_refill = now
+        retry_seconds = max(
+            1,
+            math.ceil((1.0 - bucket.tokens) / policy.refill_per_second),
+        )
+        return ChatRateLimitRejection(
+            kind=kind,
+            scope=scope,
+            seconds=retry_seconds,
+            incident_count=len(bucket.incidents),
+            rejected_attempt_count=len(bucket.recent_rejections),
+            accepted_message_count=len(bucket.recent_messages),
+            report_recommended=report_recommended,
+        )
 
-        # Decay strikes over time
-        if bucket.strikes > 0 and bucket.last_strike_time:
-            decay_elapsed = now - bucket.last_strike_time
-            decay_count = int(decay_elapsed / self.STRIKE_DECAY_INTERVAL)
-            if decay_count > 0:
-                bucket.strikes = max(0, bucket.strikes - decay_count)
-                bucket.last_strike_time = now
-
-        # Try to consume a token
-        if bucket.tokens >= 1.0:
-            bucket.tokens -= 1.0
-            return True, None
-
-        # No tokens — record a strike
-        bucket.strikes += 1
-        bucket.last_strike_time = now
-
-        # Determine escalation
-        if bucket.strikes >= self.STRIKE_WARN_THRESHOLD:
-            duration = self.AUTO_MUTE_DURATIONS.get(
-                bucket.strikes, self.AUTO_MUTE_SEVERE
-            )
-            bucket.muted_until = now + duration
-            if duration < 60:
-                return False, f"__auto_muted_seconds:{duration}"
-            else:
-                return False, f"__auto_muted_minutes:{duration // 60}"
-
-        return False, "chat-rate-limited"
-
-    def is_muted(self, username: str) -> tuple[bool, int]:
-        """Check if a user is currently auto-muted. Returns (muted, remaining_seconds)."""
-        if username not in self._buckets:
-            return False, 0
-        bucket = self._buckets[username]
-        if not bucket.muted_until:
-            return False, 0
+    def try_consume(
+        self,
+        account_id: str,
+        message: str,
+        *,
+        scope: ChatScope,
+    ) -> tuple[bool, ChatRateLimitRejection | None]:
+        """Consume capacity for one otherwise-sendable chat message."""
+        if not isinstance(message, str):
+            raise ValueError("Chat rate limiting requires message text")
+        fingerprint = normalize_chat_content(message)
+        if not fingerprint:
+            raise ValueError("Chat rate limiting requires message text")
+        policy = self._policy(scope)
+        bucket = self.get_bucket(account_id, scope)
         now = time.monotonic()
-        if now >= bucket.muted_until:
-            bucket.muted_until = None
-            return False, 0
-        return True, int(bucket.muted_until - now) + 1
+        self._prune_bucket(bucket, now)
 
-    def should_notify_admins(self, username: str) -> bool:
-        """Check if this user has hit the severe spam threshold (strike 6+)."""
-        if username not in self._buckets:
-            return False
-        bucket = self._buckets[username]
-        return bucket.strikes >= 6 and not bucket.admin_notified
+        if now >= bucket.last_refill:
+            elapsed = now - bucket.last_refill
+            bucket.tokens = min(
+                policy.capacity,
+                bucket.tokens + elapsed * policy.refill_per_second,
+            )
+            bucket.last_refill = now
 
-    def mark_admin_notified(self, username: str) -> None:
-        """Mark that admins have been notified about this user's spam."""
-        if username in self._buckets:
-            self._buckets[username].admin_notified = True
+        duplicate_cutoff = now - self.DUPLICATE_WINDOW_SECONDS
+        duplicate_count = sum(
+            1
+            for sent_at, prior_fingerprint in bucket.recent_messages
+            if sent_at > duplicate_cutoff and prior_fingerprint == fingerprint
+        )
+        duplicate_limit = (
+            policy.short_duplicate_limit
+            if len(fingerprint) <= self.SHORT_MESSAGE_MAX_CHARACTERS
+            else policy.duplicate_limit
+        )
+        if duplicate_count >= duplicate_limit:
+            return False, self._record_violation(
+                bucket, policy, scope, "repeated_message", now
+            )
+        if len(bucket.recent_messages) >= policy.sustained_limit:
+            return False, self._record_violation(
+                bucket, policy, scope, "rate_limited", now
+            )
 
-    def remove_user(self, username: str) -> None:
-        """Remove a user's bucket (on disconnect)."""
-        self._buckets.pop(username, None)
+        if bucket.tokens < 1.0:
+            return False, self._record_violation(
+                bucket, policy, scope, "rate_limited", now
+            )
+
+        bucket.tokens -= 1.0
+        bucket.recent_messages.append((now, fingerprint))
+        return True, None
+
+    def suppress_report(
+        self,
+        account_id: str,
+        scope: ChatScope,
+        seconds: float,
+    ) -> None:
+        """Suppress duplicate escalation after persistence or a write failure."""
+        bucket = self.get_bucket(account_id, scope)
+        now = time.monotonic()
+        bucket.report_suppressed_until = max(
+            bucket.report_suppressed_until,
+            now + max(0.0, float(seconds)),
+        )
+
+    def remove_user(self, account_id: str) -> None:
+        """Remove every scope bucket when an account is permanently deleted."""
+        normalized_id = str(account_id or "").strip()
+        for key in tuple(self._buckets):
+            if key[0] == normalized_id:
+                self._buckets.pop(key, None)
 
 
-class _UserBucket:
-    """Per-user token bucket state."""
+class _ScopeBucket:
+    """Bounded runtime state for one account and channel scope."""
 
     __slots__ = (
         "tokens",
         "last_refill",
-        "strikes",
-        "last_strike_time",
-        "muted_until",
-        "admin_notified",
+        "last_activity",
+        "recent_messages",
+        "incidents",
+        "recent_rejections",
+        "report_suppressed_until",
     )
 
     def __init__(self, capacity: float):
+        now = time.monotonic()
         self.tokens: float = capacity
-        self.last_refill: float = time.monotonic()
-        self.strikes: int = 0
-        self.last_strike_time: float | None = None
-        self.muted_until: float | None = None
-        self.admin_notified: bool = False
+        self.last_refill: float = now
+        self.last_activity: float = now
+        self.recent_messages: list[tuple[float, str]] = []
+        self.incidents: list[float] = []
+        self.recent_rejections: list[float] = []
+        self.report_suppressed_until = 0.0

@@ -208,29 +208,20 @@ class NetworkManager:
         if packet_type == "update_locale":
              self.main_window.on_update_locale(packet)
         elif packet_type == "authorize_success":
+            canonical_username = packet.get("username")
+            if isinstance(canonical_username, str) and canonical_username:
+                self.username = canonical_username
             self.main_window.on_authorize_success(packet)
         elif packet_type == "speak":
             self.main_window.on_server_speak(packet)
-        elif packet_type == "play_sound":
-            self.main_window.on_server_play_sound(packet)
-        elif packet_type == "play_music":
-            self.main_window.on_server_play_music(packet)
-        elif packet_type == "play_ambience":
-            self.main_window.on_server_play_ambience(packet)
-        elif packet_type == "stop_ambience":
-            self.main_window.on_server_stop_ambience(packet)
-        elif packet_type == "add_playlist":
-            self.main_window.on_server_add_playlist(packet)
-        elif packet_type == "start_playlist":
-            self.main_window.on_server_start_playlist(packet)
-        elif packet_type == "remove_playlist":
-            self.main_window.on_server_remove_playlist(packet)
-        elif packet_type == "get_playlist_duration":
-            self.main_window.on_server_get_playlist_duration(packet)
+        elif packet_type == "audio":
+            self.main_window.on_server_audio(packet)
         elif packet_type == "menu":
             self.main_window.on_server_menu(packet)
         elif packet_type == "request_input":
             self.main_window.on_server_request_input(packet)
+        elif packet_type == "remove_editbox":
+            self.main_window.on_server_remove_editbox(packet)
         elif packet_type == "clear_ui":
             self.main_window.on_server_clear_ui(packet)
         elif packet_type == "game_list":
@@ -263,5 +254,7 @@ class NetworkManager:
             self.main_window.on_voice_leave_ack(packet)
         elif packet_type == "voice_context_closed":
             self.main_window.on_voice_context_closed(packet)
+        elif packet_type == "voice_settings":
+            self.main_window.on_voice_settings(packet)
         elif packet_type == "table_context":
             self.main_window.on_table_context(packet)

@@ -13,7 +13,7 @@ from ..base import Game, Player, GameOptions
 from ..registry import register_game
 from ...game_utils.actions import Action, ActionSet, Visibility
 from ...game_utils.bot_helper import BotHelper
-from ...game_utils.dice import DiceSet
+from ...game_utils.dice import DiceSet, random_dice_throw_sound
 from ...game_utils.dice_game_mixin import DiceGameMixin
 from ...game_utils.game_result import GameResult, PlayerResult
 from ...game_utils.options import IntOption, option_field
@@ -151,7 +151,8 @@ class MidnightGame(Game, DiceGameMixin):
 
             payload = dict(kwargs)
             if not is_actor:
-                payload["player"] = actor.name
+                payload["player"] = actor
+            payload = self._resolve_broadcast_kwargs(user.locale, payload)
             user.speak_l(key, buffer="game", **payload)
 
     def _broadcast_global_l(
@@ -216,17 +217,20 @@ class MidnightGame(Game, DiceGameMixin):
             else ""
         )
         missing = self._format_missing_qualifiers(player.dice.values, locale)
-        return {
-            "player": player.name,
-            "dice": dice_text,
-            "locked": locked_count,
-            "kept": kept_count,
-            "remaining": remaining,
-            "score": score,
-            "scoring_dice": scoring_dice,
-            "missing": missing,
-            "qualified": "yes" if qualified else "no",
-        }
+        return self._resolve_broadcast_kwargs(
+            locale,
+            {
+                "player": player,
+                "dice": dice_text,
+                "locked": locked_count,
+                "kept": kept_count,
+                "remaining": remaining,
+                "score": score,
+                "scoring_dice": scoring_dice,
+                "missing": missing,
+                "qualified": "yes" if qualified else "no",
+            },
+        )
 
     def _sync_team_scores(self) -> None:
         for player in self.get_active_players():
@@ -375,7 +379,7 @@ class MidnightGame(Game, DiceGameMixin):
         """Handle roll action."""
         midnight_player: MidnightPlayer = player  # type: ignore
 
-        self.play_sound("game_pig/roll.ogg")
+        self.play_sound(random_dice_throw_sound())
 
         # Roll dice (locks kept dice)
         midnight_player.dice.roll(lock_kept=True, clear_kept=True)
@@ -1127,15 +1131,12 @@ class MidnightGame(Game, DiceGameMixin):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot and not p.replaced_human,
-                )
+                PlayerResult.from_player(p)
                 for p in active_players
             ],
             custom_data={
                 "winner_name": winner.name if winner else None,
+                "winner_ids": [player.id for player in winner_candidates],
                 "winner_rounds": max_wins,
                 "final_standings": final_standings,
                 "rounds_played": self.round,

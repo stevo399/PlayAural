@@ -38,14 +38,14 @@ PlayAural is designed so the full state of the platform can be followed without 
 
 ## Game Catalog
 
-PlayAural currently includes **43 games** across backend categories:
+PlayAural currently includes **52 games** across backend categories:
 
-- Card games such as Blackjack, Crazy Eights, UNO, Pusoy Dos, Tien Len, Scopa, Ninety Nine, Mile by Mile, Citadels, Coup, Dead Man's Deck, Dominos, Nine, 21, Cards Against Humanity, and Age of Heroes
+- Card games such as BANG! The Bullet, Blackjack, Crazy Eights, UNO, Skip-Bo, Flip 7, Exploding Kittens, Pusoy Dos, Tien Len, Scopa, Ninety Nine, Mile by Mile, Citadels, Coup, Dead Man's Deck, Dominos, Nine, 21, Cards Against Humanity, and Age of Heroes
 - Poker games such as Texas Hold'em, Five Card Draw, and Dead Man's Poker
-- Dice games such as Farkle, Bunko, Yahtzee, Pig, Left Center Right, Color Game, Toss Up, Tradeoff, Threes, and 1-4-24
-- Board games such as Chess, Battleship, Backgammon, Senet, Sorry!, Ludo, Snakes and Ladders, and Five Field Kono
+- Dice games such as Zombie Dice, Dead Man's Dice, Farkle, Bunko, Yahtzee, Pig, Left Center Right, Color Game, Toss Up, Tradeoff, Threes, and 1-4-24
+- Board games such as Breach Point, Monopoly, Chess, Battleship, Backgammon, Senet, Sorry!, Ludo, Snakes and Ladders, and Five Field Kono
 - Original arcade-style titles such as Battle, Chaos Bear, Light Turret, and Pirates of the Lost Seas
-- Miscellaneous games such as Rolling Balls and Metal Pipe
+- Miscellaneous games such as Rolling Balls, Metal Pipe, and Bingo
 
 The Play menu includes a persisted category filter with dynamic game counts so players can quickly narrow the catalog by genre.
 
@@ -54,8 +54,10 @@ The Play menu includes a persisted category filter with dynamic game counts so p
 PlayAural separates voice authorization from media transport.
 
 - The game server verifies whether a player is allowed to join the current table's voice chat.
+- Games can declaratively add private text and voice channels, such as Breach Point squad chat, while table chat remains available.
 - A dedicated LiveKit-based voice service carries the real-time media stream.
 - The server issues short-lived join tokens and keeps voice membership tied to table context.
+- Private rooms are listen-only overlays until the player explicitly enables a server-authorized microphone in the selected channel.
 - Voice presence announcements and related sounds are synchronized with the normal table lifecycle.
 
 ## Supported Languages
@@ -64,6 +66,11 @@ PlayAural currently supports the following languages:
 
 - English (EN) - official default language, maintained by the PlayAural core team
 - Vietnamese (VI) - official default language, maintained by Trung and the PlayAural core team
+- Persian (FA) - community translation, maintained by Hamid Rezaei
+- Spanish (ES) - community translation, maintained by UnDuende and Tadeu Junior
+- Portuguese (PT) - community translation, maintained by Tadeu Junior
+- Indonesian (ID) - community translation, maintained by Muhammad and Komunitas PlayAural Indonesia
+- Arabic (AR) - community translation (right-to-left), maintained by the Lumora Nova team
 
 Community translators should follow [TRANSLATING.md](TRANSLATING.md). Partial
 translations are supported safely: missing strings and missing translated
@@ -95,4 +102,9 @@ PlayAural is released as open-source software. Public source code and release bu
 
 ## License
 
-This project is licensed under the **GNU GENERAL PUBLIC LICENSE**. See [LICENSE](LICENSE) for the full text.
+This project is licensed under the **GNU General Public License, version 3 or
+any later version**. See [LICENSE](LICENSE) for the full text. That license covers
+PlayAural-authored software; it does not relicense third-party code, audio, or
+other assets. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the
+software inventory, vendored notices, compatibility guidance, and asset-license
+scope.

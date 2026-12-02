@@ -15,12 +15,14 @@ from pathlib import Path
 
 import pytest
 
-from ..game_utils.menu_management_mixin import SEALED_MENU_ORCHESTRATORS
 from ..game_utils.action_context import ActionContext
-from ..users.base import MenuItem
-from ..users.network_user import NetworkUser
+from ..game_utils.actions import MenuInput
+from ..game_utils.menu_management_mixin import SEALED_MENU_ORCHESTRATORS
 from ..games.pig.game import PigGame
 from ..messages.localization import Localization
+from ..users.bot import Bot
+from ..users.base import MenuItem
+from ..users.network_user import NetworkUser
 from ..users.test_user import MockUser
 
 _locales_dir = Path(__file__).parent.parent / "locales"
@@ -70,6 +72,16 @@ def game_over_messages(user: MockUser) -> list:
 
 
 class TestSealedOrchestrators:
+    def test_legacy_menu_input_defaults_to_non_locking(self) -> None:
+        restored = MenuInput.from_dict(
+            {
+                "prompt": "legacy-prompt",
+                "options": "_legacy_options",
+            }
+        )
+
+        assert restored.locks_gameplay is False
+
     @pytest.mark.parametrize("name", SEALED_MENU_ORCHESTRATORS)
     def test_override_raises_at_class_creation(self, name: str) -> None:
         with pytest.raises(TypeError) as excinfo:
@@ -180,6 +192,109 @@ class TestRecordAndFlush:
         )
         assert len(turn_menu_messages(user1)) >= 1
 
+    def test_stale_semantic_menu_id_never_falls_back_to_numeric_position(self) -> None:
+        game = make_game()
+        host = game.players[0]
+        user = game.get_user(host)
+        assert isinstance(user, MockUser)
+        game.refresh_menus(host)
+        game.flush_menus()
+        user.clear_messages()
+
+        # Position 1 is Start in this lobby. A stale semantic id must not be
+        # reinterpreted as that currently visible action.
+        game.handle_event(
+            host,
+            {
+                "type": "menu",
+                "menu_id": "turn_menu",
+                "selection": 1,
+                "selection_id": "stale_client_item",
+            },
+        )
+
+        assert game.status == "waiting"
+        assert turn_menu_messages(user)
+        assert "start_game" in {
+            item.id for item in user.get_current_menu_items("turn_menu") or []
+        }
+
+    def test_session_handover_rebuilds_touch_menu_without_reconnect_grace(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        game.status = "playing"
+        player.reconnect_grace_ticks = 7
+        replacement = MockUser("Player1", uuid=player.id)
+        replacement.client_type = "mobile"
+
+        game.attach_user(player.id, replacement, session_handover=True)
+        game.restore_session_ui(player)
+        game.flush_menus()
+
+        item_ids = [
+            item.id
+            for item in replacement.get_current_menu_items("turn_menu") or []
+        ]
+        assert "web_actions_menu" in item_ids
+        assert "web_leave_table" in item_ids
+        assert player.reconnect_grace_ticks == 7
+
+    def test_session_handover_rebuilds_pending_editbox(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        original = game.get_user(player)
+        original.preferences.allow_custom_bot_names = True
+        game.execute_action(player, "add_bot")
+        assert player.id in game._pending_actions
+
+        replacement = MockUser("Player1", uuid=player.id)
+        replacement.preferences.allow_custom_bot_names = True
+        game.attach_user(player.id, replacement, session_handover=True)
+        game.restore_session_ui(player)
+
+        assert player.id in game._pending_actions
+        assert "action_input_editbox" in replacement.editboxes
+
+    def test_session_handover_dismisses_unrestorable_static_status_box(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        game.status_box(player, ["Snapshot"])
+        assert player.id in game._status_box_open
+
+        replacement = MockUser("Player1", uuid=player.id)
+        game.attach_user(player.id, replacement, session_handover=True)
+        game.restore_session_ui(player)
+        game.flush_menus()
+
+        assert player.id not in game._status_box_open
+        assert replacement.get_current_menu_items("turn_menu") is not None
+
+    def test_bot_replacement_clears_human_ui_runtime_state(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        game.status = "playing"
+        game._pending_actions[player.id] = "add_bot"
+        game._pending_action_return_focus[player.id] = "add_bot"
+        game._actions_menu_open.add(player.id)
+        game._actions_menu_return_focus[player.id] = "start_game"
+        game._status_box_open.add(player.id)
+        game._live_status_boxes[player.id] = object()
+        game._status_box_return_focus[player.id] = "whos_at_table"
+        game._pending_menu_focus[player.id] = "whose_turn"
+        game._options_path[player.id] = ["display"]
+
+        assert game._replace_with_bot(player)
+
+        assert player.id not in game._pending_actions
+        assert player.id not in game._pending_action_return_focus
+        assert player.id not in game._actions_menu_open
+        assert player.id not in game._actions_menu_return_focus
+        assert player.id not in game._status_box_open
+        assert player.id not in game._live_status_boxes
+        assert player.id not in game._status_box_return_focus
+        assert player.id not in game._pending_menu_focus
+        assert player.id not in game._options_path
+
 
 class TestPostGameMenuState:
     def test_end_screen_actions_are_ordered_leave_then_return(self) -> None:
@@ -194,6 +309,26 @@ class TestPostGameMenuState:
         assert items is not None
         assert [item.id for item in items[-2:]] == ["leave_game", "return_to_table"]
         assert game._is_end_screen_open_for_player(player)
+
+    def test_end_screen_dismisses_pending_input_before_repainting(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        user = game.get_user(player)
+        assert isinstance(user, MockUser)
+        user.preferences.allow_custom_bot_names = True
+        game.execute_action(player, "add_bot")
+        assert game._pending_actions[player.id] == "add_bot"
+        assert "action_input_editbox" in user.editboxes
+        user.clear_messages()
+
+        result = game.build_game_result()
+        game._show_end_screen_to_player(player, result)
+
+        assert player.id not in game._pending_actions
+        assert "action_input_editbox" not in user.editboxes
+        packet_types = [message.type for message in user.messages]
+        assert packet_types.index("remove_editbox") < packet_types.index("show_menu")
+        assert game_over_messages(user)
 
     def test_score_line_selection_does_not_dismiss_end_screen(self) -> None:
         game = make_game()
@@ -243,6 +378,7 @@ class TestPostGameMenuState:
         assert "game_over" in user2.menus
         assert not game._is_end_screen_open_for_player(p1)
         assert game._is_end_screen_open_for_player(p2)
+        assert not any(message.type == "remove_menu" for message in user1.messages)
 
     def test_table_refresh_keeps_each_open_end_screen_visible(self) -> None:
         game = make_game()
@@ -357,6 +493,8 @@ class TestPostGameMenuState:
         game._last_game_result = result
         game._show_end_screen_to_player(p1, result)
         game._show_end_screen_to_player(p2, result)
+        user1.clear_messages()
+        user2.clear_messages()
 
         game._start_game_from_lobby()
 
@@ -364,6 +502,8 @@ class TestPostGameMenuState:
         assert "game_over" not in user2.menus
         assert not game._end_screen_open_player_ids
         assert game._last_game_result is None
+        assert not any(message.type == "remove_menu" for message in user1.messages)
+        assert not any(message.type == "remove_menu" for message in user2.messages)
 
     def test_starting_game_focuses_first_active_turn_menu_item(self) -> None:
         game = make_game()
@@ -446,6 +586,57 @@ class TestPersistentStartAction:
         assert "start_game" in visible
         assert visible["start_game"].enabled is True
 
+    def test_bot_only_lobby_requires_an_active_human_player(self) -> None:
+        game = make_game(player_count=1)
+        host = game.players[0]
+        host.is_spectator = True
+        for name in ("Bot One", "Bot Two"):
+            game.add_player(name, Bot(name))
+
+        assert game.validate_start() == ["action-start-needs-human-player"]
+
+        visible = {
+            resolved.action.id: resolved
+            for resolved in game.get_all_visible_actions(host)
+        }
+        assert visible["start_game"].enabled is True
+
+        game.execute_action(host, "start_game")
+
+        assert game.status == "waiting"
+        assert Localization.get(
+            "en",
+            "action-start-needs-human-player",
+        ) in game.get_user(host).get_spoken_messages()
+
+    def test_one_active_human_can_start_with_bots(self) -> None:
+        game = make_game(player_count=1)
+        host = game.players[0]
+        game.add_player("Bot One", Bot("Bot One"))
+
+        assert game.get_active_human_players() == [host]
+        assert game.get_active_human_player_count() == 1
+        assert game.validate_start() == []
+
+    def test_spectator_host_can_free_full_bot_seat_with_keybinds(self) -> None:
+        game = make_game(player_count=1)
+        host = game.players[0]
+        host.is_spectator = True
+        for index in range(game.get_max_players()):
+            name = f"Bot {index + 1}"
+            game.add_player(name, Bot(name))
+
+        assert game.get_active_player_count() == game.get_max_players()
+        assert game.validate_start() == ["action-start-needs-human-player"]
+
+        game.handle_event(host, {"type": "keybind", "key": "shift+b"})
+        game.handle_event(host, {"type": "keybind", "key": "f3"})
+
+        assert host.is_spectator is False
+        assert game.get_active_player_count() == game.get_max_players()
+        assert game.get_active_human_players() == [host]
+        assert game.validate_start() == []
+
     def test_non_host_sees_start_but_cannot_use_it(self) -> None:
         game = make_game()
         guest = game.players[1]
@@ -507,6 +698,49 @@ class TestPersistentStartAction:
         packets = user.get_queued_messages()
         assert any(packet.get("type") == "speak" for packet in packets)
         assert not any(packet.get("type") == "menu" for packet in packets)
+
+    def test_stale_surface_forces_authoritative_input_menu_packet(self) -> None:
+        game = PigGame()
+        game.setup_keybinds()
+        user = NetworkUser("Player1", "en", connection=None)
+        host = game.add_player("Player1", user)
+        game.host = host.name
+        action = game.find_action(host, "start_game")
+        assert action is not None
+        action.input_request = MenuInput(
+            prompt="cancel",
+            options="_test_input_options",
+        )
+        game._test_input_options = lambda player: ["one"]
+
+        game.execute_action(host, "start_game")
+        assert game._pending_actions[host.id] == "start_game"
+        opened_packets = user.get_queued_messages()
+        prompt_packets = [
+            packet
+            for packet in opened_packets
+            if packet.get("type") == "speak" and packet.get("key") == "cancel"
+        ]
+        assert len(prompt_packets) == 1
+        assert prompt_packets[0]["buffer"] == "game"
+        assert prompt_packets[0]["history"] is False
+
+        game.handle_event(
+            host,
+            {
+                "type": "menu",
+                "menu_id": "turn_menu",
+                "selection_id": "whose_turn",
+            },
+        )
+
+        packets = user.get_queued_messages()
+        assert any(
+            packet.get("type") == "menu"
+            and packet.get("menu_id") == "action_input_menu"
+            for packet in packets
+        )
+        assert not any(packet.get("type") == "speak" for packet in packets)
 
     def test_validate_start_combines_count_and_game_errors(self) -> None:
         game = make_game(player_count=1)
@@ -582,6 +816,36 @@ class TestStatusBoxes:
             "status_box:line:2",
         ]
 
+    def test_status_box_menu_items_keep_preference_aware_hints(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        user = game.get_user(player)
+
+        game.status_box(
+            player,
+            [MenuItem(text="Card name", description="Card rules text.")],
+        )
+        item = user.menus["status_box"]["items"][0]
+        assert item.text == "Card name: Card rules text."
+        assert item.description == "Card rules text."
+
+        game.handle_event(
+            player,
+            {
+                "type": "menu",
+                "menu_id": "status_box",
+                "selection_id": item.id,
+            },
+        )
+        user.preferences.show_menu_hints = False
+        game.status_box(
+            player,
+            [MenuItem(text="Card name", description="Card rules text.")],
+        )
+        item = user.menus["status_box"]["items"][0]
+        assert item.text == "Card name"
+        assert item.description == "Card rules text."
+
     def test_live_status_box_refreshes_open_box_through_menu_flush(self) -> None:
         game = make_game()
         p1 = game.players[0]
@@ -607,6 +871,12 @@ class TestStatusBoxes:
         assert user1.menus["status_box"]["items"][0].text == "Count: 2"
         assert status_box_messages(user1)[-1].data["selection_id"] is None
         assert turn_menu_messages(user1) == []
+
+        game.request_menu_focus(p1, "count")
+        game.flush_menus()
+
+        assert status_box_messages(user1)[-1].data["selection_id"] == "count"
+        assert p1.id not in game._pending_menu_focus
 
     def test_live_status_box_close_clears_builder_and_restores_turn_menu(self) -> None:
         game = make_game()
@@ -634,6 +904,13 @@ class TestStatusBoxes:
         assert p1.id not in game._live_status_boxes
         assert "status_box" not in user1.menus
         assert turn_menu_messages(user1)
+        close_messages = [
+            message
+            for message in user1.messages
+            if message.type == "speak"
+            and message.data["text"] == "Status information closed."
+        ]
+        assert close_messages[-1].data["history"] is False
 
 
 class TestActionMenuFocus:
@@ -649,6 +926,13 @@ class TestActionMenuFocus:
         )
         assert p1.id in game._actions_menu_open
         assert actions_menu_messages(user1)
+        context_messages = [
+            message
+            for message in user1.messages
+            if message.type == "speak"
+            and message.data["text"] == "Context menu."
+        ]
+        assert context_messages[-1].data["history"] is False
 
         user1.clear_messages()
         game.refresh_menus(p1)
@@ -778,6 +1062,95 @@ class TestActionMenuFocus:
 
         assert p1.id not in game._pending_actions
         assert turn_menu_messages(user1)[-1].data["selection_id"] == "add_bot"
+
+    def test_editbox_cancel_runs_game_cleanup_hook_once(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        user = game.get_user(player)
+        user.preferences.allow_custom_bot_names = True
+        cancelled = []
+        game._on_action_input_cancelled = (
+            lambda hook_player, action_id: cancelled.append(
+                (hook_player.id, action_id)
+            )
+        )
+
+        game.execute_action(player, "add_bot")
+        game.handle_event(
+            player,
+            {
+                "type": "editbox",
+                "input_id": "action_input_editbox",
+                "text": "",
+                "cancelled": True,
+            },
+        )
+
+        assert cancelled == [(player.id, "add_bot")]
+
+    def test_leave_confirmation_does_not_run_action_input_cleanup_hook(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        cancelled = []
+        game._on_action_input_cancelled = (
+            lambda hook_player, action_id: cancelled.append(
+                (hook_player.id, action_id)
+            )
+        )
+        game._pending_actions[player.id] = "leave_game_confirm"
+
+        game._discard_pending_action_input(player)
+
+        assert cancelled == []
+
+    def test_action_input_submit_returns_focus_to_opener(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        user = game.get_user(player)
+        user.preferences.allow_custom_bot_names = True
+        game.refresh_menus(player)
+        game.flush_menus()
+        user.clear_messages()
+
+        game.handle_event(
+            player,
+            {
+                "type": "menu",
+                "menu_id": "turn_menu",
+                "selection_id": "add_bot",
+            },
+        )
+        game.handle_event(
+            player,
+            {
+                "type": "editbox",
+                "input_id": "action_input_editbox",
+                "text": "Focused Bot",
+            },
+        )
+
+        assert player.id not in game._pending_actions
+        assert turn_menu_messages(user)[-1].data["selection_id"] == "add_bot"
+
+    def test_passive_refresh_does_not_repaint_pending_editbox(self) -> None:
+        game = make_game()
+        player = game.players[0]
+        user = game.get_user(player)
+        user.preferences.allow_custom_bot_names = True
+        game.execute_action(player, "add_bot")
+        assert player.id in game._pending_actions
+        user.clear_messages()
+
+        game.refresh_menus(player)
+        game.flush_menus()
+
+        assert player.id in game._pending_actions
+        assert not [
+            message
+            for message in user.messages
+            if message.type == "show_editbox"
+            and message.data.get("input_id") == "action_input_editbox"
+        ]
 
     def test_leave_confirmation_no_returns_focus_to_touch_anchor(self) -> None:
         game = make_game()

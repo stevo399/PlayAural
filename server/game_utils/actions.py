@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 from mashumaro.mixins.json import DataClassJSONMixin
 
+from ..users.base import MenuItem
+
 if TYPE_CHECKING:
     from ..games.base import Game
     from .player import Player
@@ -43,8 +45,13 @@ class MenuInput(DataClassJSONMixin):
     """
     Request menu selection before action executes.
 
-    The options and bot_select are method names (strings) that will be
-    looked up on the game object at execution time.
+    Callback fields are method names looked up on the game object at execution
+    time. ``option_label`` and ``option_description`` receive the player and
+    raw option value and return localized row content. ``locks_gameplay``
+    declares public mutation should pause while the prompt is pending; the
+    game enforces that through ``_gameplay_input_lock_owner()`` in its actor or
+    permission checks. ``read_only_options`` lists raw option values that are
+    rendered for context but can never be submitted.
     """
 
     prompt: str  # Localization key for menu title/prompt
@@ -52,7 +59,10 @@ class MenuInput(DataClassJSONMixin):
     bot_select: str | None = None  # Method name for bot auto-selection
     pre_input_check: str | None = None  # Method name returning disabled reason, or None
     option_label: str | None = None  # Optional method name for localized option labels
+    option_description: str | None = None  # Optional localized help callback
     initial_selection: str | None = None  # Optional method name returning option id to focus
+    read_only_options: list[str] = field(default_factory=list)
+    locks_gameplay: bool = False  # Game may suspend mutations while this prompt is open
 
 
 @dataclass
@@ -91,6 +101,8 @@ class Action(DataClassJSONMixin):
     - get_sound: (self, player, *, action_id: str = None) -> str | None
       Returns the sound played when this item is highlighted, or None.
       The action_id kwarg is optional and passed if the method signature accepts it.
+    - get_description: (self, player, action_id) -> str | None
+      Returns localized descriptive help for the menu row.
     """
 
     id: str
@@ -100,6 +112,8 @@ class Action(DataClassJSONMixin):
     is_hidden: str  # Method name (e.g., "_is_roll_hidden")
     get_label: str | None = None  # Optional method name (e.g., "_get_roll_label")
     get_sound: str | None = None  # Optional method name (e.g., "_get_point_sound")
+    description: str | None = None  # Static localized menu help
+    get_description: str | None = None  # Optional dynamic description callback
     input_request: MenuInput | EditboxInput | None = None
     show_in_actions_menu: bool = True
     include_spectators: bool = False  # Whether spectators can see/execute this action
@@ -120,6 +134,16 @@ class ResolvedAction:
     disabled_reason: str | tuple[str, dict] | None  # Localization key if disabled, None if enabled
     visible: bool
     sound: str | None = None  # Sound to play when this item is highlighted
+    description: str | None = None  # Localized descriptive help
+
+    def to_menu_item(self, *, text: str | None = None) -> MenuItem:
+        """Convert the resolved action through the shared menu-row API."""
+        return MenuItem(
+            text=self.label if text is None else text,
+            id=self.action.id,
+            sound=self.sound,
+            description=self.description,
+        )
 
 
 @dataclass
@@ -162,7 +186,23 @@ class ActionSet(DataClassJSONMixin):
         self, game: "Game", player: "Player", action: Action
     ) -> ResolvedAction:
         """Resolve a single action's state for a player."""
-        # Resolve enabled state
+        disabled_reason = self._resolve_enabled_state(game, player, action)
+        visible = self._resolve_visibility(game, player, action)
+        return self._resolve_display(
+            game,
+            player,
+            action,
+            disabled_reason=disabled_reason,
+            visible=visible,
+        )
+
+    @staticmethod
+    def _resolve_enabled_state(
+        game: "Game",
+        player: "Player",
+        action: Action,
+    ) -> str | tuple[str, dict] | None:
+        """Resolve only whether an action is enabled."""
         disabled_reason: str | tuple[str, dict] | None = None
         if action.is_enabled:
             method = getattr(game, action.is_enabled, None)
@@ -172,8 +212,15 @@ class ActionSet(DataClassJSONMixin):
                     disabled_reason = method(player, action_id=action.id)
                 else:
                     disabled_reason = method(player)
+        return disabled_reason
 
-        # Resolve visibility
+    @staticmethod
+    def _resolve_visibility(
+        game: "Game",
+        player: "Player",
+        action: Action,
+    ) -> bool:
+        """Resolve only whether an action belongs in the turn menu."""
         visible = True
         if action.is_hidden:
             method = getattr(game, action.is_hidden, None)
@@ -184,8 +231,25 @@ class ActionSet(DataClassJSONMixin):
                 else:
                     visibility = method(player)
                 visible = visibility == Visibility.VISIBLE
+        return visible
 
-        # Resolve label
+    @staticmethod
+    def _resolve_display(
+        game: "Game",
+        player: "Player",
+        action: Action,
+        *,
+        disabled_reason: str | tuple[str, dict] | None,
+        visible: bool,
+    ) -> ResolvedAction:
+        """Resolve the player-facing fields for an action already selected.
+
+        Label, sound, and description callbacks frequently localize text or
+        inspect rich game state.  Turn-menu and actions-menu collectors call
+        this only after their inexpensive eligibility filters have passed.
+        Direct ``resolve_action`` calls still resolve every field exactly as
+        before.
+        """
         label = action.label
         if action.get_label:
             method = getattr(game, action.get_label, None)
@@ -203,6 +267,12 @@ class ActionSet(DataClassJSONMixin):
                 else:
                     sound = method(player)
 
+        description = action.description
+        if action.get_description:
+            method = getattr(game, action.get_description, None)
+            if method:
+                description = method(player, action.id)
+
         return ResolvedAction(
             action=action,
             label=label,
@@ -210,6 +280,7 @@ class ActionSet(DataClassJSONMixin):
             disabled_reason=disabled_reason,
             visible=visible,
             sound=sound,
+            description=description,
         )
 
     def resolve_actions(
@@ -237,26 +308,74 @@ class ActionSet(DataClassJSONMixin):
         a player's grid focus keeps its anchor instead of collapsing to the
         first cell when the menu repopulates.
 
-        Spectators never receive turn-menu buttons — they access permitted
-        actions via the actions menu (Escape) and keybinds instead.
+        Spectators receive only actions that explicitly opt in through
+        ``include_spectators``; all player-only controls remain filtered.
         """
-        return [
-            ra
-            for ra in self.resolve_actions(game, player)
-            if ra.visible
-            and not (player.is_spectator and not ra.action.include_spectators)
-        ]
+        result = []
+        visibility_first = self.name in getattr(
+            game,
+            "visibility_first_action_sets",
+            (),
+        )
+        for aid in self._order:
+            action = self._actions.get(aid)
+            if action is None:
+                continue
+            if player.is_spectator and not action.include_spectators:
+                continue
+            if visibility_first:
+                # Large declarative sets may opt in after auditing their state
+                # callbacks as pure.  This avoids resolving enabled state for
+                # hundreds of contextually hidden rows.
+                visible = self._resolve_visibility(game, player, action)
+                if not visible:
+                    continue
+                disabled_reason = self._resolve_enabled_state(game, player, action)
+            else:
+                # Preserve the established callback order for every existing
+                # action set.  Only presentation fields are lazy globally.
+                disabled_reason = self._resolve_enabled_state(game, player, action)
+                visible = self._resolve_visibility(game, player, action)
+                if not visible:
+                    continue
+            result.append(
+                self._resolve_display(
+                    game,
+                    player,
+                    action,
+                    disabled_reason=disabled_reason,
+                    visible=True,
+                )
+            )
+        return result
 
     def get_enabled_actions(
         self, game: "Game", player: "Player"
     ) -> list[ResolvedAction]:
         """Get all enabled actions for the actions menu (includes hidden)."""
-        return [
-            ra
-            for ra in self.resolve_actions(game, player)
-            if ra.enabled and ra.action.show_in_actions_menu
-            and not (player.is_spectator and not ra.action.include_spectators)
-        ]
+        result = []
+        for aid in self._order:
+            action = self._actions.get(aid)
+            if action is None or not action.show_in_actions_menu:
+                continue
+            if player.is_spectator and not action.include_spectators:
+                continue
+            disabled_reason = self._resolve_enabled_state(game, player, action)
+            visible = self._resolve_visibility(game, player, action)
+            if disabled_reason is not None:
+                continue
+            # Turn-menu visibility does not control the Escape/actions menu,
+            # but retain the resolved flag for callers that inspect it.
+            result.append(
+                self._resolve_display(
+                    game,
+                    player,
+                    action,
+                    disabled_reason=None,
+                    visible=visible,
+                )
+            )
+        return result
 
     def get_all_actions(
         self, game: "Game", player: "Player"
@@ -267,3 +386,18 @@ class ActionSet(DataClassJSONMixin):
     def copy(self) -> "ActionSet":
         """Deep copy for templates."""
         return copy.deepcopy(self)
+
+    def copy_shared_actions(self) -> "ActionSet":
+        """Copy mutable collection state while sharing action definitions.
+
+        Declarative ``Action`` definitions are immutable by convention after
+        construction.  Large games may therefore reuse those definitions
+        across per-player sets while retaining independent dictionaries and
+        ordering lists for dynamic additions and removals.  Games which mutate
+        an ``Action`` object itself must continue to use ``copy()``.
+        """
+        return ActionSet(
+            name=self.name,
+            _actions=self._actions.copy(),
+            _order=self._order.copy(),
+        )

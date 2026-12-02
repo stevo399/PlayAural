@@ -8,7 +8,12 @@ from ..base import Game, GameOptions, Player
 from ..registry import register_game
 from ...game_utils.actions import Action, ActionSet, Visibility
 from ...game_utils.bot_helper import BotHelper
+from ...game_utils.dice import random_dice_throw_sound
 from ...game_utils.game_result import GameResult, PlayerResult
+from ...game_utils.stats_helpers import (
+    RATING_COMPETITORS_KEY,
+    rating_competitors_from_scores,
+)
 from ...game_utils.options import IntOption, option_field
 from ...game_utils.sequence_runner_mixin import SequenceBeat, SequenceOperation
 from ...messages.localization import Localization
@@ -135,7 +140,8 @@ class LeftRightCenterGame(Game):
 
             payload = dict(kwargs)
             if not is_actor:
-                payload["player"] = actor.name
+                payload["player"] = actor
+            payload = self._resolve_broadcast_kwargs(user.locale, payload)
             user.speak_l(key, buffer="game", **payload)
 
     def _localized_faces(self, locale: str, faces: list[str]) -> str:
@@ -410,7 +416,7 @@ class LeftRightCenterGame(Game):
         payload = {"player_id": player.id, "faces": list(faces)}
         beats = [
             SequenceBeat(
-                ops=[SequenceOperation.sound_op("game_pig/roll.ogg")],
+                ops=[SequenceOperation.sound_op(random_dice_throw_sound())],
                 delay_after_ticks=ROLL_TO_TRANSFER_DELAY_TICKS,
             ),
             SequenceBeat(
@@ -644,11 +650,7 @@ class LeftRightCenterGame(Game):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=player.id,
-                    player_name=player.name,
-                    is_bot=player.is_bot and not player.replaced_human,
-                )
+                PlayerResult.from_player(player)
                 for player in ranked_players
             ],
             custom_data={
@@ -660,6 +662,9 @@ class LeftRightCenterGame(Game):
                 },
                 "rankings": rankings,
                 "team_rankings": rankings,
+                RATING_COMPETITORS_KEY: rating_competitors_from_scores(
+                    ([player.id], player.chips) for player in ranked_players
+                ),
             },
         )
 

@@ -39,7 +39,15 @@ function refNameFromMapping(ref) {
   return ref.slice(marker.length);
 }
 
-function createPacketValidator(schema) {
+const OPTIONAL_PROTOCOL_FIELDS = {
+  server_to_client: {
+    speak: {
+      history: { type: "boolean" },
+    },
+  },
+};
+
+export function createPacketValidator(schema) {
   const defsByDir = {
     client_to_server: schema?.client_to_server?.$defs || {},
     server_to_client: schema?.server_to_client?.$defs || {},
@@ -68,7 +76,10 @@ function createPacketValidator(schema) {
       return { ok: false, error: `Missing schema for packet type: ${packet.type}` };
     }
 
-    const properties = def.properties || {};
+    const properties = {
+      ...(def.properties || {}),
+      ...(OPTIONAL_PROTOCOL_FIELDS[direction]?.[packet.type] || {}),
+    };
     const required = def.required || [];
 
     for (const field of required) {
@@ -143,7 +154,7 @@ export function createNetworkClient({ validator, onStatus, onPacket, onError }) 
   let ws = null;
 
   function isConnected() {
-    return ws && ws.readyState === WebSocket.OPEN;
+    return Boolean(ws && ws.readyState === WebSocket.OPEN);
   }
 
   function send(packet) {
@@ -172,7 +183,16 @@ export function createNetworkClient({ validator, onStatus, onPacket, onError }) 
     disconnect();
 
     onStatus("connecting");
-    const socket = new WebSocket(serverUrl);
+    let socket;
+    try {
+      socket = new WebSocket(serverUrl);
+    } catch {
+      ws = null;
+      onStatus("error");
+      onError("network-error-websocket");
+      onStatus("disconnected");
+      return false;
+    }
     ws = socket;
 
     socket.addEventListener("open", () => {
@@ -219,6 +239,7 @@ export function createNetworkClient({ validator, onStatus, onPacket, onError }) 
       onStatus("error");
       onError("network-error-websocket");
     });
+    return true;
   }
 
   return {

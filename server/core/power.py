@@ -12,6 +12,9 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ..messages.localization import Localization
+from ..messages.localized_content import localized_text_for_locale
+from ..audio import AudioCommand
+from ..persistence.retention import TRANSIENT_TABLE_CHECKPOINT_RETENTION_DAYS
 
 if TYPE_CHECKING:
     from ..users.network_user import NetworkUser
@@ -19,7 +22,7 @@ if TYPE_CHECKING:
 
 
 POWER_REBOOT_EXIT_CODE = 75
-POWER_CHECKPOINT_TTL_DAYS = 1
+POWER_CHECKPOINT_TTL_DAYS = TRANSIENT_TABLE_CHECKPOINT_RETENTION_DAYS
 POWER_RESTORE_GRACE_SECONDS = 180
 POWER_MAX_CUSTOM_DELAY_MINUTES = 24 * 60
 
@@ -83,6 +86,11 @@ class ServerPowerManager:
         """Schedule a power transition and start its countdown task."""
         if self.is_scheduled:
             raise RuntimeError("A server power operation is already scheduled.")
+        maintenance_manager = getattr(self.server, "maintenance_manager", None)
+        if maintenance_manager is not None and maintenance_manager.is_busy:
+            raise RuntimeError(
+                "A server power operation cannot start during database maintenance."
+            )
 
         safe_delay = max(10, int(delay_seconds))
         operation = ScheduledPowerOperation(
@@ -197,7 +205,15 @@ class ServerPowerManager:
                 action=self.format_action(user.locale, operation.action),
                 admin=cancelled_by.username,
             )
-            sends.extend(self._announcement_packets(user, text, "notify.ogg", text))
+            sends.extend(
+                self._announcement_packets(
+                    user,
+                    text,
+                    "",
+                    text,
+                    sound_family="notify",
+                )
+            )
         if sends:
             await asyncio.gather(*sends, return_exceptions=True)
 
@@ -259,10 +275,18 @@ class ServerPowerManager:
         sound: str,
         speak_text: str,
         *,
+        sound_family: str = "",
         disconnect: bool = False,
         reconnect: bool = False,
     ) -> list[asyncio.Future]:
+        if bool(sound) == bool(sound_family):
+            raise ValueError("Exactly one alert sound asset or family is required")
         sys_name = Localization.get(user.locale, "system-name")
+        audio_command = (
+            AudioCommand(command="play", kind="sfx", family=sound_family)
+            if sound_family
+            else AudioCommand(command="play", kind="sfx", asset=sound)
+        )
         packets: list[dict] = [
             {
                 "type": "chat",
@@ -272,13 +296,7 @@ class ServerPowerManager:
                 "silent": True,
             },
             {"type": "speak", "text": speak_text, "buffer": "system"},
-            {
-                "type": "play_sound",
-                "name": sound,
-                "volume": 100,
-                "pan": 0,
-                "pitch": 100,
-            },
+            audio_command.to_packet(),
         ]
         if disconnect:
             packets.append(
@@ -325,13 +343,11 @@ class ServerPowerManager:
 
     @staticmethod
     def _custom_reason_for_locale(locale: str, translations: dict[str, str]) -> str:
-        reason = translations.get(locale) or translations.get("en")
-        if reason:
-            return reason
-        for value in translations.values():
-            if value:
-                return value
-        return Localization.get(locale, "server-power-reason-unspecified")
+        return localized_text_for_locale(
+            locale,
+            translations,
+            default=Localization.get(locale, "server-power-reason-unspecified"),
+        )
 
     @staticmethod
     def format_duration(locale: str, seconds: int) -> str:

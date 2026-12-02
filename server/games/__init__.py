@@ -38,6 +38,7 @@ from .colorgame.game import ColorGameGame
 from .battle.game import BattleGame
 from .citadels.game import CitadelsGame
 from .deadmansdeck.game import DeadMansDeckGame
+from .deadmansdice.game import DeadMansDiceGame
 from .deadmanspoker.game import DeadMansPokerGame
 from .metalpipe.game import MetalPipeGame
 from .nine.game import NineGame
@@ -46,6 +47,14 @@ from .humanitycards.game import HumanityCardsGame
 from .twentyone.game import TwentyOneGame
 from .ageofheroes.game import AgeOfHeroesGame
 from .uno.game import UnoGame
+from .explodingkittens.game import ExplodingKittensGame
+from .bang.game import BangGame
+from .monopoly.game import MonopolyGame
+from .breachpoint.game import BreachPointGame
+from .bingo.game import BingoGame
+from .flip7.game import Flip7Game
+from .skipbo.game import SkipBoGame
+from .zombiedice.game import ZombieDiceGame
 from .fivefieldkono.game import FiveFieldKonoGame
 
 __all__ = [
@@ -87,6 +96,7 @@ __all__ = [
     "BattleGame",
     "CitadelsGame",
     "DeadMansDeckGame",
+    "DeadMansDiceGame",
     "DeadMansPokerGame",
     "MetalPipeGame",
     "NineGame",
@@ -95,5 +105,13 @@ __all__ = [
     "TwentyOneGame",
     "AgeOfHeroesGame",
     "UnoGame",
+    "ExplodingKittensGame",
+    "BangGame",
+    "MonopolyGame",
+    "BreachPointGame",
+    "BingoGame",
+    "Flip7Game",
+    "SkipBoGame",
+    "ZombieDiceGame",
     "FiveFieldKonoGame",
 ]

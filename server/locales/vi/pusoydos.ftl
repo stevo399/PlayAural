@@ -78,7 +78,7 @@ pusoydos-option-changed-penalty-per-two = Đã đặt phạt thêm cho mỗi lá
 pusoydos-desc-penalty-per-two = Chỉ dùng trong các chế độ điểm: mỗi lá 2 còn lại trên tay người thua sẽ nhân đôi mức phạt của tay đó.
 
 # =============================================================================
-# Game flow announcements
+# Thông báo diễn biến ván chơi
 # =============================================================================
 
 
@@ -144,6 +144,10 @@ pusoydos-no-instant-wins = Không có bộ thắng ngay lập tức nào trong v
 # Card passing
 pusoydos-passing-phase = Giai đoạn trao đổi bài.
 pusoydos-loser-gives = { $loser } đưa { $count ->
+    [one] lá bài lớn nhất { GENDER_TERM($loser_gender, "possessive-determiner") }
+   *[other] { $count } lá bài lớn nhất { GENDER_TERM($loser_gender, "possessive-determiner") }
+} cho { $winner }.
+pusoydos-you-give-highest = Bạn đưa { $count ->
     [one] lá bài lớn nhất của mình
    *[other] { $count } lá bài lớn nhất của mình
 } cho { $winner }.

@@ -11,6 +11,7 @@ import {
   type ComponentProps,
   type ComponentType,
   type MutableRefObject,
+  type SetStateAction,
 } from "react";
 import {
   AccessibilityInfo,
@@ -21,15 +22,18 @@ import {
   Linking,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
   findNodeHandle,
+  type TextInput,
+  useWindowDimensions,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
+import { PoliteAnnouncementQueue } from "../accessibility/PoliteAnnouncementQueue";
+import { executeCopyDirective } from "../actions/copyDirective";
 import { MobileAudioManager } from "../audio/MobileAudioManager";
 import { requestAndroidBatteryOptimizationExemptionOnce } from "../background/AndroidBatteryOptimization";
 import { androidForegroundService } from "../background/AndroidForegroundService";
@@ -37,10 +41,19 @@ import { useSelfVoicingGestures } from "../gestures/useSelfVoicingGestures";
 import { bundledSoundVersion } from "../generated/soundManifest";
 import { MobileLocalization, resolveMobileLocale, type MobileLocale } from "../i18n/localization";
 import { PlayAuralConnection } from "../network/PlayAuralConnection";
-import { clientAuthMetadata } from "../network/clientInfo";
-import { resolveMenuFocusIndex } from "./menuFocus";
+import {
+  clientAuthMetadata,
+  getClientReleasePlatform,
+} from "../network/clientInfo";
+import { MenuFocusContextStore, resolveMenuFocusIndex } from "./menuFocus";
+import { useFocusScroll } from "./useFocusScroll";
+import { useAnchoredFocus } from "./useAnchoredFocus";
+import { gridCellSizeForViewport } from "./gridLayout";
+import { BoardViewport } from "./BoardViewport";
+import { NativeTextInput } from "./NativeTextInput";
 import type {
   AuthorizeSuccessPacket,
+  AudioCommandPacket,
   ChatPacket,
   DisconnectPacket,
   ForceExitPacket,
@@ -48,9 +61,6 @@ import type {
   MenuItemData,
   MenuPacket,
   MenuSelectionPacket,
-  PlayAmbiencePacket,
-  PlayMusicPacket,
-  PlaySoundPacket,
   RegisterResponsePacket,
   RemoveEditboxPacket,
   RemoveMenuPacket,
@@ -66,17 +76,23 @@ import type {
   VoiceJoinErrorPacket,
   VoiceJoinInfoPacket,
   VoiceLeaveAckPacket,
+  VoiceSettingsPacket,
 } from "../network/packets";
-import { BufferStore, type BufferName } from "../state/BufferStore";
+import {
+  BUFFER_NAMES,
+  BufferStore,
+  DEFAULT_BUFFER_CAPACITY,
+  normalizeBufferName,
+  type BufferName,
+} from "../state/BufferStore";
 import { TtsManager, type TtsVoiceOption } from "../tts/TtsManager";
+import { observeSpeechEnvironment } from "../tts/observeSpeechEnvironment";
 import { ENABLE_CLIENT_DEBUG_LOGS } from "../utils/debug";
 import { MobileVoiceManager, type MobileVoiceConnectionState } from "../voice/MobileVoiceManager";
 
-const MOBILE_CLIENT_VERSION = "1.0.4.8";
-const MOBILE_BUILD_STAMP = "2026-06-26 11:56:39 +07:00";
+const MOBILE_CLIENT_VERSION = "1.0.5.3";
+const MOBILE_BUILD_STAMP = "2026-10-02 02:37:27 +07:00";
 const DEFAULT_SERVER_URL = "wss://playaural.ddt.one:443";
-const APK_DOWNLOAD_URL =
-  "https://github.com/Daoductrung/PlayAural/releases/latest/download/PlayAural.apk";
 const CLIENT_CONFIG_STORAGE_KEY = "playaural.mobile.clientConfig";
 const CLIENT_PASSWORD_STORAGE_KEY = "playaural.mobile.password";
 const CLIENT_SV_STORAGE_KEY = "playaural.mobile.selfVoicing";
@@ -86,6 +102,34 @@ const NATIVE_FOCUS_DELAY_MS = 80;
 const NATIVE_FOCUS_MAX_ATTEMPTS = 8;
 const NATIVE_MENU_FOCUS_REQUEST_TTL_MS = 3000;
 const NATIVE_FOCUS_RESET_GUARD_MS = 900;
+const CONNECTION_AUDIO_ASSET = "connectloop.ogg";
+const CONNECTION_AUDIO_HANDLE = "client:connection";
+const CONNECTION_AUDIO_LAYER = "connection";
+const TRANSPORT_CLOSE_TIMEOUT_MS = 1500;
+const LOGOUT_RESPONSE_TIMEOUT_MS = 5000;
+const MENU_DESCRIPTION_HARDWARE_KEY = "F1";
+
+type ReleaseDownloadInfo = {
+  target?: string;
+  url?: string;
+};
+
+function releaseDownloadUrl(info: ReleaseDownloadInfo | undefined): string {
+  const expectedTarget = getClientReleasePlatform();
+  const target = String(info?.target || "").trim().toLowerCase();
+  const url = String(info?.url || "").trim();
+
+  if (
+    target === expectedTarget
+    && /^https:\/\/\S+$/i.test(url)
+  ) {
+    return url;
+  }
+
+  // Untargeted legacy metadata may contain a desktop archive, so it must not
+  // be opened by a mobile client.
+  return "";
+}
 
 type ServerAuthResponseContext = "login" | "password_reset" | "register" | "reset_code";
 
@@ -94,7 +138,9 @@ const SERVER_AUTH_RESPONSE_KEYS: Record<ServerAuthResponseContext, Record<string
     captcha_failed: "error-captcha-failed",
     captcha_missing: "error-captcha-failed",
     rate_limit: "auth-error-rate-limit",
+    server_maintenance: "auth-error-server-maintenance",
     user_not_found: "auth-error-user-not-found",
+    username_ambiguous: "auth-error-username-ambiguous",
     version_mismatch: "auth-error-version-mismatch",
     wrong_password: "auth-error-wrong-password",
   },
@@ -103,6 +149,7 @@ const SERVER_AUTH_RESPONSE_KEYS: Record<ServerAuthResponseContext, Record<string
     captcha_missing: "error-captcha-failed",
     email_empty: "error-email-empty",
     rate_limit: "error-rate-limit-login",
+    server_maintenance: "auth-error-server-maintenance",
     smtp_error: "error-smtp-send-failed",
     smtp_not_configured: "error-smtp-not-configured",
   },
@@ -115,9 +162,10 @@ const SERVER_AUTH_RESPONSE_KEYS: Record<ServerAuthResponseContext, Record<string
     password_weak: "auth-error-password-weak",
     rate_limit: "error-rate-limit-register",
     server_error: "auth-registration-error",
+    server_maintenance: "auth-error-server-maintenance",
     username_invalid_chars: "auth-error-username-invalid-chars",
     username_length: "auth-error-username-length",
-    username_reserved_bot: "auth-username-reserved-bot",
+    username_reserved: "auth-username-reserved",
     username_taken: "auth-username-taken",
   },
   reset_code: {
@@ -127,6 +175,7 @@ const SERVER_AUTH_RESPONSE_KEYS: Record<ServerAuthResponseContext, Record<string
     missing_fields: "auth-username-password-required",
     password_weak: "auth-error-password-weak",
     rate_limit: "error-rate-limit-login",
+    server_maintenance: "auth-error-server-maintenance",
     user_not_found: "error-invalid-reset-code",
   },
 };
@@ -147,7 +196,10 @@ type AccessibilityOrderedViewProps = ComponentProps<typeof View> & {
 const AccessibilityOrderedView = View as ComponentType<AccessibilityOrderedViewProps>;
 
 type FocusableMenuItem = {
+  copyDirective: unknown;
+  copyDirectivePresent: boolean;
   id?: string;
+  readOnly: boolean;
   selectionValue?: string | null;
   text: string;
   sound?: string;
@@ -163,8 +215,13 @@ type MenuState = {
   menuId: string;
 };
 
+type MenuFocusContext = {
+  focusIndex: number;
+  items: Array<{ id?: string }>;
+  menuId: string;
+};
+
 type InputState = {
-  defaultValue: string;
   inputId: string;
   maxLength?: number;
   multiline: boolean;
@@ -176,7 +233,14 @@ type InputOverlayFocus = 0 | 1;
 type DialogFocusIndex = number;
 
 type ChatFocusItem = {
+  id: string;
   kind: "close" | "input" | "message" | "send" | "voiceJoin" | "voiceLeave" | "voiceMic";
+  text: string;
+};
+
+type HistoryFocusItem = {
+  id: string;
+  kind: "buffer" | "empty" | "message" | "mute";
   text: string;
 };
 
@@ -193,7 +257,8 @@ type VoiceContextState = {
 };
 
 type DialogAction = {
-  id: "cancel" | "confirm";
+  id: string;
+  checked?: boolean;
   text: string;
   variant?: "danger" | "primary" | "secondary";
   onPress: () => void;
@@ -205,12 +270,14 @@ type DialogState = {
   id: string;
   message: string;
   title: string;
+  returnFocusKey?: string;
 };
 
 type ShortcutActionId =
   | "ambience_down"
   | "ambience_up"
   | "friends"
+  | "help"
   | "list_online"
   | "list_online_with_games"
   | "music_down"
@@ -243,7 +310,8 @@ type AuthFocusableItem = {
     | "switch_forgot"
     | "switch_login"
     | "switch_register"
-    | "toggle_locale";
+    | "open_locale"
+    | "help";
   id: string;
   text: string;
 };
@@ -267,10 +335,6 @@ const defaultMenuState: MenuState = {
 };
 
 const PROTECTED_TRANSIENT_MENU_IDS = new Set(["action_input_menu", "actions_menu", "status_box"]);
-const MAX_FULLY_SCALED_GRID_CELLS = 500;
-const MIN_SCALED_GRID_CELL_SIZE = 0.5;
-const MIN_SCROLLING_GRID_CELL_SIZE = 18;
-const MAX_SCROLLING_GRID_CELL_SIZE = 40;
 
 function isProtectedTransientMenu(menuId: string | undefined): boolean {
   return menuId !== undefined && PROTECTED_TRANSIENT_MENU_IDS.has(menuId);
@@ -304,11 +368,24 @@ function clamp(value: number, min: number, max: number): number {
 
 function normalizeMenuItems(items: Array<string | MenuItemData>): FocusableMenuItem[] {
   return items.map((item) => {
-    if (typeof item === "string") {
-      return { text: item };
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        copyDirective: null,
+        copyDirectivePresent: false,
+        readOnly: true,
+        text: typeof item === "string" ? item : "",
+      };
     }
+    const copyDirectivePresent = Object.prototype.hasOwnProperty.call(
+      item,
+      "copy_directive",
+    );
+    const itemId = typeof item.id === "string" && item.id ? item.id : undefined;
     return {
-      id: item.id,
+      copyDirective: copyDirectivePresent ? item.copy_directive : null,
+      copyDirectivePresent,
+      id: itemId,
+      readOnly: item.read_only === true || !itemId,
       selectionValue: item.selection_value ?? null,
       sound: item.sound,
       text: item.text,
@@ -335,7 +412,7 @@ function formatChatMessage(localization: MobileLocalization, packet: ChatPacket)
   if (packet.convo === "announcement") {
     return localization.t("chat-announcement", { message });
   }
-  if (packet.convo === "private" || packet.convo === "pm") {
+  if (packet.convo === "private") {
     return localization.t("chat-private", { message, player: sender });
   }
   return localization.t("chat-local", { message, player: sender });
@@ -471,22 +548,6 @@ function formatTextInputSpeech(
   });
 }
 
-function getGridVisualLabel(text: string, cellSize: number | null): string {
-  if (cellSize !== null && cellSize < 10) {
-    return "";
-  }
-  const trimmed = text.trim();
-  const coordinate = trimmed.match(/\b([A-Za-z]{1,3}\d{1,3}|\d{1,3}[A-Za-z]{1,3})\b/);
-  if (coordinate) {
-    return coordinate[1];
-  }
-  const firstClause = trimmed.split(/[,.;:-]/, 1)[0]?.trim();
-  if (firstClause && firstClause.length <= 6) {
-    return firstClause;
-  }
-  return trimmed;
-}
-
 function extractPreferenceUpdates(packet: UpdatePreferencePacket | AuthorizeSuccessPacket): Record<string, unknown> {
   if ("preferences" in packet && packet.preferences) {
     return packet.preferences;
@@ -519,6 +580,7 @@ export function PlayAuralApp() {
   const buffers = useMemo(() => new BufferStore(), []);
   const tts = useMemo(() => {
     const instance = new TtsManager();
+    instance.setUiEnabled(false);
     instance.setLanguage(initialLocale);
     return instance;
   }, [initialLocale]);
@@ -526,19 +588,29 @@ export function PlayAuralApp() {
   const voice = useMemo(() => new MobileVoiceManager(), []);
 
   const [appLocale, setAppLocale] = useState<MobileLocale>(initialLocale);
+  // Preserve navigation and board geometry; only rendered text follows locale direction.
+  const localeTextDirectionStyle = localization.getTextDirection(appLocale) === "rtl"
+    ? styles.rtlText
+    : styles.ltrText;
   const [mode, setMode] = useState<AppMode>("main");
   const [authMode, setAuthMode] = useState<AuthMode>("login");
   const [menuState, setMenuState] = useState<MenuState>(defaultMenuState);
   const [inputState, setInputState] = useState<InputState | null>(null);
-  const [dialogState, setDialogState] = useState<DialogState | null>(null);
+  const [dialogState, setDialogValue] = useState<DialogState | null>(null);
+  const dialogStateRef = useRef(dialogState);
+  const setDialogState = useCallback((update: SetStateAction<DialogState | null>) => {
+    const nextState = typeof update === "function" ? update(dialogStateRef.current) : update;
+    dialogStateRef.current = nextState;
+    setDialogValue(nextState);
+  }, []);
   const [inputValue, setInputValue] = useState("");
   const [inputOverlayFocus, setInputOverlayFocus] = useState<InputOverlayFocus>(0);
   const [appState, setAppState] = useState(AppState.currentState);
   const [chatDraft, setChatDraft] = useState("");
   const [statusText, setStatusText] = useState(() => localization.t("status-disconnected"));
   const [authStatusText, setAuthStatusText] = useState("");
-  const [, setHistoryRevision] = useState(0);
-  const [historyIndex, setHistoryIndex] = useState(0);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const [historyBuffer, setHistoryBuffer] = useState<BufferName>("all");
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -549,22 +621,29 @@ export function PlayAuralApp() {
   const [resetCode, setResetCode] = useState("");
   const [resetPassword, setResetPassword] = useState("");
   const [resetConfirmPassword, setResetConfirmPassword] = useState("");
-  const [currentMusic, setCurrentMusic] = useState("");
-  const [currentAmbience, setCurrentAmbience] = useState("");
+  const [audioRevision, setAudioRevision] = useState(0);
   const [connected, setConnected] = useState(false);
   const [storageReady, setStorageReady] = useState(false);
   const [lastPingStartedAt, setLastPingStartedAt] = useState<number | null>(null);
   const [shortcutFocusIndex, setShortcutFocusIndex] = useState(0);
-  const [chatFocusIndex, setChatFocusIndex] = useState(0);
   const [authFocusIndex, setAuthFocusIndex] = useState(0);
   const [preferences, setPreferences] = useState<Record<string, unknown>>({});
   const [selfVoicingEnabled, setSelfVoicingEnabled] = useState(true);
+  const selfVoicingEnabledRef = useRef(true);
   const [screenReaderEnabled, setScreenReaderEnabled] = useState(WEB_SCREEN_READER_SUPPORT);
+  const screenReaderEnabledRef = useRef(WEB_SCREEN_READER_SUPPORT);
   const [activeTextInputKey, setActiveTextInputKey] = useState<string | null>(null);
   const [screenReaderAnnouncement, setScreenReaderAnnouncement] = useState<ScreenReaderAnnouncement>({
     id: 0,
     text: "",
   });
+  const screenReaderAnnouncementQueue = useMemo(() => new PoliteAnnouncementQueue(
+    (text) => setScreenReaderAnnouncement((current) => ({
+      id: current.id + 1,
+      text,
+    })),
+    DEFAULT_BUFFER_CAPACITY,
+  ), []);
   const [mainPanelLayout, setMainPanelLayout] = useState({ height: 0, width: 0 });
   const [voiceCapability, setVoiceCapability] = useState<VoiceCapability>({
     enabled: false,
@@ -580,12 +659,27 @@ export function PlayAuralApp() {
   const [voiceStatusText, setVoiceStatusText] = useState(() => localization.t("voice-chat-not-connected"));
   const [voiceState, setVoiceState] = useState<MobileVoiceConnectionState>("disconnected");
   const [voiceMicEnabled, setVoiceMicEnabled] = useState(false);
+  const [voiceMicBusy, setVoiceMicBusy] = useState(false);
+  const [voiceHostMuted, setVoiceHostMuted] = useState(false);
+  const currentMusic = useMemo(
+    () => audio.getActiveLayerAssets("music").join(", "),
+    [audio, audioRevision],
+  );
+  const currentAmbience = useMemo(
+    () => audio.getActiveLayerAssets("ambience").join(", "),
+    [audio, audioRevision],
+  );
 
   const menuStateRef = useRef(menuState);
+  const menuFocusContextsRef = useRef(
+    new MenuFocusContextStore<MenuFocusContext>(),
+  );
   const inputStateRef = useRef(inputState);
   const handleSystemSwipeRef = useRef<((direction: "up" | "down" | "left" | "right") => void) | null>(null);
   const lastPingStartedAtRef = useRef<number | null>(lastPingStartedAt);
   const preferencesRef = useRef<Record<string, unknown>>(preferences);
+  const voiceMicBusyRef = useRef(false);
+  const voiceHostMutedRef = useRef(false);
   const voiceContextRef = useRef<VoiceContextState>({
     contextId: "",
     scope: "table",
@@ -595,9 +689,11 @@ export function PlayAuralApp() {
   const modeRef = useRef(mode);
   const voiceJoinPendingRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const logoutResponseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectWindowStartedAtRef = useRef<number | null>(null);
   const reconnectDelayMsRef = useRef(1000);
   const reconnectAttemptsRef = useRef(0);
+  const connectionAudioActiveRef = useRef(false);
   const manualDisconnectRef = useRef(false);
   const allowReconnectRef = useRef(false);
   const expectingReconnectRef = useRef(false);
@@ -646,6 +742,27 @@ export function PlayAuralApp() {
   const resetConfirmPasswordInputRef = useRef<TextInput | null>(null);
   const inputOverlayInputRef = useRef<TextInput | null>(null);
   const chatInputRef = useRef<TextInput | null>(null);
+  const updateVoiceMicBusy = useCallback((busy: boolean) => {
+    voiceMicBusyRef.current = busy;
+    setVoiceMicBusy(busy);
+  }, []);
+  const updateVoiceHostMuted = useCallback((muted: boolean) => {
+    voiceHostMutedRef.current = muted;
+    setVoiceHostMuted(muted);
+  }, []);
+  const updateVoiceContext = useCallback((context: VoiceContextState) => {
+    voiceContextRef.current = context;
+    setVoiceContext(context);
+  }, []);
+
+  useEffect(() => {
+    audio.setStateListener(() => {
+      setAudioRevision((value) => value + 1);
+    });
+    return () => {
+      audio.setStateListener(null);
+    };
+  }, [audio]);
 
   useEffect(() => {
     menuStateRef.current = menuState;
@@ -672,10 +789,6 @@ export function PlayAuralApp() {
   }, [preferences]);
 
   useEffect(() => {
-    voiceContextRef.current = voiceContext;
-  }, [voiceContext]);
-
-  useEffect(() => {
     voiceRequestedContextIdRef.current = voiceRequestedContextId;
   }, [voiceRequestedContextId]);
 
@@ -699,34 +812,25 @@ export function PlayAuralApp() {
   }, [password, serverUrl, username]);
 
   useEffect(() => {
-    tts.setUiEnabled(selfVoicingEnabled);
+    tts.setUiEnabled(storageReady && selfVoicingEnabled);
     lastPassiveUiSignatureRef.current = null;
-  }, [selfVoicingEnabled, tts]);
+  }, [storageReady, selfVoicingEnabled, tts]);
 
   useEffect(() => {
-    let active = true;
-    void AccessibilityInfo.isScreenReaderEnabled()
-      .then((enabled) => {
-        if (!active) {
-          return;
-        }
-        setScreenReaderEnabled(enabled || WEB_SCREEN_READER_SUPPORT);
-      })
-      .catch(() => {
-        if (active) {
-          setScreenReaderEnabled(WEB_SCREEN_READER_SUPPORT);
-        }
-      });
-
-    const subscription = AccessibilityInfo.addEventListener("screenReaderChanged", (enabled) => {
-      setScreenReaderEnabled(enabled || WEB_SCREEN_READER_SUPPORT);
-    });
-
-    return () => {
-      active = false;
-      subscription.remove();
-    };
-  }, []);
+    return observeSpeechEnvironment({
+      initialAppState: AppState.currentState,
+      readScreenReader: () => AccessibilityInfo.isScreenReaderEnabled(),
+      onScreenReaderChange: (listener) => AccessibilityInfo.addEventListener("screenReaderChanged", listener),
+      onAppStateChange: (listener) => AppState.addEventListener("change", listener),
+      onFocus: Platform.OS === "android" ? (listener) => AppState.addEventListener("focus", listener) : undefined,
+      onBlur: Platform.OS === "android" ? (listener) => AppState.addEventListener("blur", listener) : undefined,
+    }, (enabled) => {
+      const nativeEnabled = enabled || WEB_SCREEN_READER_SUPPORT;
+      screenReaderEnabledRef.current = nativeEnabled;
+      nativeScreenReaderModeRef.current = !selfVoicingEnabledRef.current && nativeEnabled;
+      setScreenReaderEnabled(nativeEnabled);
+    }, () => tts.refreshNativeSpeech());
+  }, [tts]);
 
   useEffect(() => () => {
     if (nativeFocusTimerRef.current) {
@@ -745,15 +849,17 @@ export function PlayAuralApp() {
       clearTimeout(programmaticNativeFocusTimerRef.current);
       programmaticNativeFocusTimerRef.current = null;
     }
-  }, []);
+    screenReaderAnnouncementQueue.dispose();
+  }, [screenReaderAnnouncementQueue]);
 
-  const nativeScreenReaderMode = !selfVoicingEnabled && (screenReaderEnabled || WEB_SCREEN_READER_SUPPORT);
+  const nativeScreenReaderMode = !selfVoicingEnabled && screenReaderEnabled;
   const selfVoicingGestureEnabled = selfVoicingEnabled;
   const selfVoicingKeyboardEnabled = selfVoicingEnabled && activeTextInputKey === null;
 
   useEffect(() => {
     nativeScreenReaderModeRef.current = nativeScreenReaderMode;
     if (!nativeScreenReaderMode) {
+      screenReaderAnnouncementQueue.clear();
       lastNativeFocusKeyRef.current = null;
       pendingNativeAccessibilityFocusKeyRef.current = null;
       nativeFocusTargetKeyRef.current = null;
@@ -768,34 +874,39 @@ export function PlayAuralApp() {
         nativeFocusTargetReleaseTimerRef.current = null;
       }
     }
-  }, [nativeScreenReaderMode]);
+  }, [nativeScreenReaderMode, screenReaderAnnouncementQueue]);
 
-  const postNativeScreenReaderAnnouncement = useCallback((text: string) => {
+  const clearScreenReaderAnnouncements = useCallback(() => {
+    screenReaderAnnouncementQueue.clear();
+  }, [screenReaderAnnouncementQueue]);
+
+  const postNativeScreenReaderAnnouncement = useCallback((
+    text: string,
+    options: { queue?: boolean } = {},
+  ) => {
     if (!text) {
       return;
     }
-    if (Platform.OS === "web") {
-      setScreenReaderAnnouncement((current) => ({
-        id: current.id + 1,
-        text,
-      }));
+    if (Platform.OS === "ios") {
+      AccessibilityInfo.announceForAccessibilityWithOptions(text, {
+        queue: options.queue ?? true,
+      });
     } else {
-      const announceWithOptions = (
-        AccessibilityInfo as typeof AccessibilityInfo & {
-          announceForAccessibilityWithOptions?: (announcement: string, options: { queue?: boolean }) => void;
-        }
-      ).announceForAccessibilityWithOptions;
-      if (announceWithOptions) {
-        announceWithOptions(text, { queue: false });
-      } else {
-        AccessibilityInfo.announceForAccessibility(text);
-      }
+      // One live-region commit per frame prevents React batching from
+      // collapsing adjacent server messages, while the screen reader remains
+      // responsible for the actual speech queue.
+      screenReaderAnnouncementQueue.enqueue(text, {
+        interrupt: options.queue === false,
+      });
     }
-  }, []);
+  }, [screenReaderAnnouncementQueue]);
 
   const announceForNativeScreenReader = useCallback((text: string) => {
+    if (!nativeScreenReaderModeRef.current) {
+      return;
+    }
     tts.stopAnnouncements();
-    postNativeScreenReaderAnnouncement(text);
+    postNativeScreenReaderAnnouncement(text, { queue: false });
   }, [postNativeScreenReaderAnnouncement, tts]);
 
   const clearScheduledNativeFocus = useCallback((key?: string | null) => {
@@ -827,6 +938,11 @@ export function PlayAuralApp() {
   }, []);
 
   const isNativeAccessibilityFocusKeyCurrent = useCallback((key: string): boolean => {
+    const dialog = dialogStateRef.current;
+    if (key.startsWith("dialog:")) {
+      return Boolean(dialog?.buttons.some((button) => key === `dialog:${dialog.id}:${button.id}`));
+    }
+    if (dialog && key !== "screen-reader:sv-toggle") return false;
     if (!key.startsWith("menu:")) {
       return true;
     }
@@ -858,6 +974,7 @@ export function PlayAuralApp() {
       }
     }
     tts.stopAnnouncements();
+    clearScreenReaderAnnouncements();
     pendingNativeAccessibilityFocusKeyRef.current = null;
     pendingNativeAccessibilityFocusQueuedAtRef.current = 0;
     nativeFocusTargetKeyRef.current = null;
@@ -870,19 +987,24 @@ export function PlayAuralApp() {
       clearTimeout(nativeFocusTargetReleaseTimerRef.current);
       nativeFocusTargetReleaseTimerRef.current = null;
     }
-  }, [nativeScreenReaderMode, tts]);
+  }, [clearScreenReaderAnnouncements, nativeScreenReaderMode, tts]);
 
   const speakServerAnnouncement = useCallback(
     (text: string, options?: { remember?: boolean }) => {
       if (!text) {
         return;
       }
+      if (!selfVoicingEnabledRef.current) {
+        if (nativeScreenReaderModeRef.current) {
+          postNativeScreenReaderAnnouncement(text, { queue: true });
+        }
+        return;
+      }
       tts.speakAnnouncement(text, {
         ...options,
-        flushNativeQueue: nativeScreenReaderModeRef.current,
       });
     },
-    [tts],
+    [postNativeScreenReaderAnnouncement, tts],
   );
 
   const registerAccessibilityNode = useCallback(
@@ -1066,12 +1188,11 @@ export function PlayAuralApp() {
     setHistoryRevision((value) => value + 1);
   }, [buffers]);
 
-  const announceInterfaceFeedback = useCallback(
+  const deliverInterfaceFeedback = useCallback(
     (text: string) => {
       if (!text) {
         return;
       }
-      addHistoryMessage("system", text);
       if (selfVoicingEnabled) {
         tts.speakUi(text, {
           interruptAnnouncement: true,
@@ -1081,7 +1202,18 @@ export function PlayAuralApp() {
       }
       announceForNativeScreenReader(text);
     },
-    [addHistoryMessage, announceForNativeScreenReader, selfVoicingEnabled, tts],
+    [announceForNativeScreenReader, selfVoicingEnabled, tts],
+  );
+
+  const announceInterfaceFeedback = useCallback(
+    (text: string) => {
+      if (!text) {
+        return;
+      }
+      addHistoryMessage("system", text);
+      deliverInterfaceFeedback(text);
+    },
+    [addHistoryMessage, deliverInterfaceFeedback],
   );
 
   const announce = (text: string, buffer: BufferName = "system", speak = true) => {
@@ -1237,6 +1369,28 @@ export function PlayAuralApp() {
     addHistoryMessage("system", text);
   }, [addHistoryMessage, announceInterfaceFeedback, audio, resolveVoiceStatusText]);
 
+  const applyServerVoiceSettings = useCallback((payload: unknown): boolean => {
+    const hostMuted = voice.applyVoiceSettings(
+      payload,
+      voiceContextRef.current.contextId,
+    );
+    if (hostMuted === null) {
+      return false;
+    }
+    const changed = voiceHostMutedRef.current !== hostMuted;
+    updateVoiceHostMuted(hostMuted);
+    if (hostMuted) {
+      updateVoiceMicBusy(false);
+      setVoiceMicEnabled(false);
+    }
+    if (changed && voiceStateRef.current === "connected") {
+      setVoiceStatusText(resolveVoiceStatusText(
+        hostMuted ? "voice-chat-host-muted" : "voice-chat-host-unmuted",
+      ));
+    }
+    return true;
+  }, [resolveVoiceStatusText, updateVoiceHostMuted, updateVoiceMicBusy, voice]);
+
   const isTerminalExitReason = useCallback((message: string | undefined) => {
     return message === "exit" || message === "logged-out" || message === "kicked" || message === "banned";
   }, []);
@@ -1268,6 +1422,29 @@ export function PlayAuralApp() {
     manualDisconnectRef.current = false;
     resetReconnectState();
   }, [resetReconnectState]);
+
+  const startConnectionAudio = useCallback(() => {
+    if (connectionAudioActiveRef.current) {
+      return;
+    }
+    connectionAudioActiveRef.current = true;
+    void audio.playMusic(CONNECTION_AUDIO_ASSET, {
+      bus: "music",
+      fade_in_ms: 0,
+      fade_out_ms: 0,
+      handle: CONNECTION_AUDIO_HANDLE,
+      layer: CONNECTION_AUDIO_LAYER,
+      loop: true,
+    });
+  }, [audio]);
+
+  const stopConnectionAudio = useCallback((fadeMs = 0) => {
+    if (!connectionAudioActiveRef.current) {
+      return;
+    }
+    connectionAudioActiveRef.current = false;
+    void audio.stopMusic(CONNECTION_AUDIO_HANDLE, fadeMs);
+  }, [audio]);
 
   useEffect(() => () => {
     clearReconnectTimer();
@@ -1306,9 +1483,16 @@ export function PlayAuralApp() {
   }, [connected, localization, password, prepareManualConnect, serverUrl, storageReady, username]);
 
   const applyLocale = (locale: string | undefined) => {
+    const statusTranslations = ["status-disconnected", "status-connecting", "status-connected"].map((key) => ({
+      key, text: localization.t(key),
+    }));
     const resolvedLocale = localization.setLocale(locale);
     tts.setLanguage(resolvedLocale);
     setAppLocale(resolvedLocale);
+    setStatusText((current) => {
+      const status = statusTranslations.find(({ text }) => text === current);
+      return status ? localization.t(status.key) : current;
+    });
   };
 
   const loadStoredClientState = async () => {
@@ -1350,8 +1534,12 @@ export function PlayAuralApp() {
         setPassword(storedPassword);
       }
       if (storedSelfVoicing === "0") {
+        selfVoicingEnabledRef.current = false;
+        nativeScreenReaderModeRef.current = screenReaderEnabledRef.current;
         setSelfVoicingEnabled(false);
       } else if (storedSelfVoicing === "1") {
+        selfVoicingEnabledRef.current = true;
+        nativeScreenReaderModeRef.current = false;
         setSelfVoicingEnabled(true);
       }
     } catch {
@@ -1404,24 +1592,46 @@ export function PlayAuralApp() {
   };
 
   const updateSelfVoicing = useCallback((enabled: boolean) => {
+    const nativeReaderEnabled = screenReaderEnabledRef.current;
+    selfVoicingEnabledRef.current = enabled;
+    nativeScreenReaderModeRef.current = !enabled && nativeReaderEnabled;
     setSelfVoicingEnabled(enabled);
-    const message = localization.t(enabled ? "sv-enabled-announcement" : "sv-disabled-announcement");
+    const message = localization.t(
+      enabled
+        ? "sv-enabled-announcement"
+        : nativeReaderEnabled
+          ? "sv-disabled-announcement"
+          : "sv-disabled-no-screen-reader-announcement",
+    );
     addHistoryMessage("system", message);
     if (enabled) {
-      tts.setUiEnabled(true);
+      clearScreenReaderAnnouncements();
+      tts.stop();
+      tts.refreshNativeSpeech();
+      tts.setUiEnabled(true, { refreshCurrentFocus: false });
       tts.speakUi(message, {
         interruptAnnouncement: true,
         interruptUi: true,
       });
       return;
     }
+    tts.stop();
     tts.setUiEnabled(false);
-    announceForNativeScreenReader(message);
-  }, [addHistoryMessage, announceForNativeScreenReader, localization, tts]);
+    if (nativeReaderEnabled) {
+      announceForNativeScreenReader(message);
+      return;
+    }
+    // Keep the global three-finger toggle self-confirming when no native
+    // screen reader is present. Announcement speech is not disabled with the
+    // UI channel, so the confirmation can finish after self-voicing turns off.
+    tts.speakAnnouncement(message, {
+      remember: false,
+    });
+  }, [addHistoryMessage, announceForNativeScreenReader, clearScreenReaderAnnouncements, localization, tts]);
 
   const toggleSelfVoicing = useCallback(() => {
-    updateSelfVoicing(!selfVoicingEnabled);
-  }, [selfVoicingEnabled, updateSelfVoicing]);
+    updateSelfVoicing(!selfVoicingEnabledRef.current);
+  }, [updateSelfVoicing]);
 
   const sendVoicePresence = useCallback((state: "connected" | "connection_lost") => {
     const contextId = voiceContextRef.current.contextId;
@@ -1452,14 +1662,16 @@ export function PlayAuralApp() {
     voicePresenceRegisteredRef.current = false;
     voiceJoinPendingRef.current = false;
     setVoiceRequestedContextId("");
-    setVoiceContext({
+    updateVoiceContext({
       contextId: "",
       scope: "table",
     });
+    voice.clearVoiceSettings();
+    updateVoiceHostMuted(false);
     setVoiceMicEnabled(false);
     setVoiceState("disconnected");
     setVoiceStatusText(resolveVoiceStatusText(statusKey));
-  }, [resolveVoiceStatusText]);
+  }, [resolveVoiceStatusText, updateVoiceContext, updateVoiceHostMuted, voice]);
 
   const ensureVoiceMicrophonePermission = useCallback(async (promptIfNeeded: boolean): Promise<boolean> => {
     if (Platform.OS === "web") {
@@ -1552,10 +1764,12 @@ export function PlayAuralApp() {
     voice.leave(false);
     setVoiceRequestedContextId("");
     if (clearContext) {
-      setVoiceContext({
+      updateVoiceContext({
         contextId: "",
         scope: "table",
       });
+      voice.clearVoiceSettings();
+      updateVoiceHostMuted(false);
     }
     setVoiceMicEnabled(false);
     setVoiceState("disconnected");
@@ -1565,7 +1779,15 @@ export function PlayAuralApp() {
       setVoiceStatusText(resolveVoiceStatusText(statusKey));
     }
     audio.refreshPlaybackState();
-  }, [audio, resolveVoiceStatusText, sendVoiceLeave, setVoiceStatusMessage, voice]);
+  }, [
+    audio,
+    resolveVoiceStatusText,
+    sendVoiceLeave,
+    setVoiceStatusMessage,
+    updateVoiceContext,
+    updateVoiceHostMuted,
+    voice,
+  ]);
 
   useEffect(() => {
     voice.setCallbacks({
@@ -1584,6 +1806,13 @@ export function PlayAuralApp() {
         audio.refreshPlaybackState();
         setVoiceStatusMessage("voice-chat-connection-lost", true);
       },
+      onJoinFailed: () => {
+        voiceJoinPendingRef.current = false;
+        sendVoiceLeave();
+      },
+      onMicBusy: (busy) => {
+        updateVoiceMicBusy(busy);
+      },
       onMicState: (enabled) => {
         setVoiceMicEnabled(enabled);
         audio.refreshPlaybackState();
@@ -1595,16 +1824,30 @@ export function PlayAuralApp() {
         setVoiceStatusMessage(messageKeyOrText, speak);
       },
     });
-  }, [audio, sendVoicePresence, setVoiceStatusMessage, voice]);
+  }, [audio, sendVoiceLeave, sendVoicePresence, setVoiceStatusMessage, updateVoiceMicBusy, voice]);
 
   const applyPreferenceUpdates = (updates: Record<string, unknown>) => {
     if (Object.keys(updates).length === 0) {
       return;
     }
 
-    const merged = { ...preferencesRef.current, ...updates };
+    let normalizedUpdates = updates;
+    let mutedBuffersChanged = false;
+    if (Object.prototype.hasOwnProperty.call(updates, "muted_buffers")) {
+      mutedBuffersChanged = buffers.setMutedBuffers(updates.muted_buffers);
+      normalizedUpdates = {
+        ...updates,
+        muted_buffers: buffers.getMutedBuffers(),
+      };
+    }
+
+    const merged = { ...preferencesRef.current, ...normalizedUpdates };
     preferencesRef.current = merged;
     setPreferences(merged);
+
+    if (mutedBuffersChanged) {
+      setHistoryRevision((value) => value + 1);
+    }
 
     if (typeof merged.music_volume === "number") {
       audio.setMusicVolume(merged.music_volume / 100);
@@ -1634,9 +1877,11 @@ export function PlayAuralApp() {
     if (!text) {
       return;
     }
-    const buffer = (packet.buffer ?? "misc") as BufferName;
-    buffers.add(buffer, text);
-    setHistoryRevision((value) => value + 1);
+    const buffer = normalizeBufferName(packet.buffer);
+    if (packet.history !== false) {
+      buffers.add(buffer, text);
+      setHistoryRevision((value) => value + 1);
+    }
     if (!packet.muted && !buffers.isMuted(buffer)) {
       speakServerAnnouncement(text);
     }
@@ -1660,6 +1905,9 @@ export function PlayAuralApp() {
     const currentInput = inputStateRef.current;
     if (packet.input_id && currentInput?.inputId !== packet.input_id) {
       return;
+    }
+    if (currentInput) {
+      requestNativeMenuFocusOnNextPacket();
     }
     Keyboard.dismiss();
     activeTextInputKeyRef.current = null;
@@ -1708,6 +1956,16 @@ export function PlayAuralApp() {
       transientTurnMenuAllowanceRef.current = null;
     }
 
+    const focusContexts = menuFocusContextsRef.current;
+    focusContexts.capture(packet.capture_focus_context_id, {
+      menuId: previous.menuId,
+      items: previous.items.map((item) => ({ id: item.id })),
+      focusIndex: previous.focusIndex,
+    });
+    const restoredFocus = focusContexts.consume(packet.restore_focus_context_id);
+    const restoredFocusMatches = restoredFocus?.menuId === incomingMenuId;
+    const focusSource = restoredFocusMatches ? restoredFocus : previous;
+
     const isSameMenuId = previous.menuId === (packet.menu_id ?? previous.menuId);
     const directMenuActionRequestedFocus =
       nativeMenuFocusOnNextPacketRef.current &&
@@ -1724,12 +1982,12 @@ export function PlayAuralApp() {
     }
 
     const focusIndex = resolveMenuFocusIndex(
-      previous.items,
+      focusSource.items,
       items,
-      previous.focusIndex,
+      focusSource.focusIndex,
       {
         explicitIndex: position,
-        sameMenu: isSameMenuId,
+        sameMenu: restoredFocusMatches || isSameMenuId,
       },
     );
 
@@ -1852,7 +2110,10 @@ export function PlayAuralApp() {
 
   const handleChatPacket = (packet: ChatPacket) => {
     const message = formatChatMessage(localization, packet);
-    buffers.add("chat", message);
+    const buffer = packet.convo === "private"
+      ? "private"
+      : "chat";
+    buffers.add(buffer, message);
     setHistoryRevision((value) => value + 1);
 
     let shouldSpeak = !packet.silent;
@@ -1866,24 +2127,57 @@ export function PlayAuralApp() {
       shouldSpeak = false;
     }
 
-    if (shouldSpeak && !buffers.isMuted("chat")) {
+    if (shouldSpeak && !buffers.isMuted(buffer)) {
       let chatSound = "chat.ogg";
+      let chatSoundFamily = "";
       if (packet.convo === "local" || packet.convo === "table" || packet.convo === "game") {
         chatSound = "chatlocal.ogg";
       } else if (packet.convo === "announcement") {
-        chatSound = "notify.ogg";
+        chatSoundFamily = "notify";
+      } else if (buffer === "private") {
+        chatSound = "pm.ogg";
       }
-      void audio.playSound(chatSound);
+      if (chatSoundFamily) {
+        void audio.playSoundFamily(chatSoundFamily);
+      } else {
+        void audio.playSound(chatSound);
+      }
       speakServerAnnouncement(message);
     }
   };
 
-  const stopGameAudio = (forceAmbience = true) => {
-    audio.stopMusic(false);
-    audio.stopAmbience(forceAmbience);
-    setCurrentMusic("");
-    setCurrentAmbience("");
+  const stopGameAudio = () => {
+    connectionAudioActiveRef.current = false;
+    audio.stopAll(800);
   };
+
+  const clearRuntimeUi = useCallback(() => {
+    Keyboard.dismiss();
+    activeTextInputKeyRef.current = null;
+    setActiveTextInputKey(null);
+    transientTurnMenuAllowanceRef.current = null;
+    nativeMenuFocusOnNextPacketRef.current = false;
+    nativeMenuFocusRequestedAtRef.current = 0;
+    clearScheduledNativeFocus();
+    menuFocusContextsRef.current.clear();
+    setMenuState(defaultMenuState);
+    menuStateRef.current = defaultMenuState;
+    setInputState(null);
+    inputStateRef.current = null;
+    setInputValue("");
+  }, [clearScheduledNativeFocus]);
+
+  const resetRuntimeUiForSession = useCallback((sendVoiceLeave: boolean) => {
+    leaveVoiceChat({
+      announce: false,
+      clearContext: true,
+      sendLeave: sendVoiceLeave,
+      statusKey: "voice-chat-not-connected",
+    });
+    connectionAudioActiveRef.current = false;
+    audio.stopAll(800);
+    clearRuntimeUi();
+  }, [audio, clearRuntimeUi, leaveVoiceChat]);
 
   const queueReconnectAttempt = useCallback((delayMs: number, statusMessage: string, speakMessage = false) => {
     const { password: reconnectPassword, serverUrl: reconnectServerUrl, username: reconnectUsername } = credentialsRef.current;
@@ -1974,13 +2268,20 @@ export function PlayAuralApp() {
       return;
     }
 
+    // The explicit microphone action starts the microphone-class service
+    // before WebRTC publishes a track. Let that serialized transition finish
+    // before this general reconciler changes the service type; when the busy
+    // flag clears, the effect runs again against the authoritative voice state.
+    if (voiceMicBusy) {
+      return;
+    }
+
     const hasVoiceSession = voiceState === "connected" || voiceState === "connecting";
-    const hasAudibleMusic = Boolean(currentMusic) && audio.getMusicVolume() > 0;
-    const hasAudibleAmbience = Boolean(currentAmbience) && audio.getAmbienceVolume() > 0;
+    const hasAudibleManagedAudio = audio.hasAudibleManagedLayers();
     const shouldUseMicrophoneService = voiceMicEnabled && hasVoiceSession;
     const shouldUsePlaybackService =
       !shouldUseMicrophoneService &&
-      (hasVoiceSession || (appState !== "active" && (hasAudibleMusic || hasAudibleAmbience)));
+      (hasVoiceSession || (appState !== "active" && hasAudibleManagedAudio));
     const shouldUseGameplayService =
       !shouldUseMicrophoneService &&
       !shouldUsePlaybackService &&
@@ -2008,11 +2309,22 @@ export function PlayAuralApp() {
           : "dataSync",
       title: localization.t("background-service-title"),
     });
-  }, [appState, audio, connected, currentAmbience, currentMusic, localization, voiceMicEnabled, voiceState]);
+  }, [appState, audio, audioRevision, connected, localization, voiceMicBusy, voiceMicEnabled, voiceState]);
+
+  const clearLogoutResponseTimer = useCallback(() => {
+    if (logoutResponseTimerRef.current === null) {
+      return;
+    }
+    clearTimeout(logoutResponseTimerRef.current);
+    logoutResponseTimerRef.current = null;
+  }, []);
+
+  useEffect(() => clearLogoutResponseTimer, [clearLogoutResponseTimer]);
 
   const exitApplication = useCallback(() => {
+    clearLogoutResponseTimer();
     disableAutoReconnect();
-    const disconnectPromise = connectionRef.current?.disconnectAndWait(1500) ?? Promise.resolve();
+    const disconnectPromise = connectionRef.current?.disconnectAndWait(TRANSPORT_CLOSE_TIMEOUT_MS) ?? Promise.resolve();
     void disconnectPromise.finally(async () => {
       if (Platform.OS === "android") {
         await androidForegroundService.stop();
@@ -2028,9 +2340,13 @@ export function PlayAuralApp() {
         window.close();
       }
     });
-  }, [audio, disableAutoReconnect, tts, voice]);
+  }, [audio, clearLogoutResponseTimer, disableAutoReconnect, tts, voice]);
 
   const resetToLoginScreen = useCallback((statusMessage: string, authMessage = statusMessage) => {
+    buffers.clear();
+    setHistoryRevision((value) => value + 1);
+    setHistoryBuffer("all");
+    setChatDraft("");
     void androidForegroundService.stop();
     voice.shutdown();
     audio.shutdown();
@@ -2041,9 +2357,8 @@ export function PlayAuralApp() {
     nativeMenuFocusOnNextPacketRef.current = false;
     nativeMenuFocusRequestedAtRef.current = 0;
     clearScheduledNativeFocus();
+    menuFocusContextsRef.current.clear();
     setActiveTextInputKey(null);
-    setCurrentMusic("");
-    setCurrentAmbience("");
     setVoiceCapability({
       enabled: false,
       provider: "",
@@ -2063,15 +2378,16 @@ export function PlayAuralApp() {
     setAuthMode("login");
     setStatusText(statusMessage);
     setAuthStatusText(authMessage);
-  }, [audio, clearScheduledNativeFocus, resetVoiceUiState, voice]);
+  }, [audio, buffers, clearScheduledNativeFocus, resetVoiceUiState, voice]);
 
   const handleTerminalSessionExit = useCallback((message: string, announceMessage = true) => {
+    clearLogoutResponseTimer();
     disableAutoReconnect();
     if (announceMessage) {
       announce(message, "system");
     }
     resetToLoginScreen(message);
-    const disconnectPromise = connectionRef.current?.disconnectAndWait(1500) ?? Promise.resolve();
+    const disconnectPromise = connectionRef.current?.disconnectAndWait(TRANSPORT_CLOSE_TIMEOUT_MS) ?? Promise.resolve();
     void disconnectPromise.finally(async () => {
       if (Platform.OS === "android") {
         await androidForegroundService.stop();
@@ -2081,20 +2397,85 @@ export function PlayAuralApp() {
         BackHandler.exitApp();
       }
     });
-  }, [announce, disableAutoReconnect, resetToLoginScreen, tts]);
+  }, [announce, clearLogoutResponseTimer, disableAutoReconnect, resetToLoginScreen, tts]);
 
-  const openDialog = useCallback((nextDialog: Omit<DialogState, "focusIndex">) => {
-    setDialogState({
+  const openDialog = useCallback((nextDialog: Omit<DialogState, "focusIndex"> & { focusIndex?: number }) => {
+    Keyboard.dismiss();
+    activeTextInputKeyRef.current = null;
+    setActiveTextInputKey(null);
+    const nextState = {
       ...nextDialog,
-      focusIndex: 0,
-    });
-  }, []);
+      focusIndex: clamp(nextDialog.focusIndex ?? 0, 0, Math.max(0, nextDialog.buttons.length - 1)),
+    };
+    dialogStateRef.current = nextState;
+    setDialogState(nextState);
+    clearScheduledNativeFocus();
+    queueNativeAccessibilityFocus(`dialog:${nextState.id}:${nextState.buttons[nextState.focusIndex]?.id}`);
+  }, [clearScheduledNativeFocus, queueNativeAccessibilityFocus]);
 
   const closeDialog = useCallback(() => {
+    const returnFocusKey = dialogStateRef.current?.returnFocusKey;
+    dialogStateRef.current = null;
+    clearScheduledNativeFocus();
     setDialogState(null);
-  }, []);
+    if (returnFocusKey) queueNativeAccessibilityFocus(returnFocusKey);
+  }, [clearScheduledNativeFocus, queueNativeAccessibilityFocus]);
 
-  const promptMandatoryUpdate = (id: string, title: string, message: string) => {
+  const openLanguageMenu = () => {
+    if (!storageReady || connected || dialogStateRef.current) return;
+    const locales = localization.getAvailableLocales();
+    const buttons: DialogAction[] = locales.map((locale) => {
+      const language = localization.getLocaleLabel(locale);
+      const checked = locale === appLocale;
+      return {
+        id: `locale:${locale}`,
+        checked,
+        text: checked ? localization.t("locale-menu-current", { language }) : language,
+        variant: "secondary",
+        onPress: () => {
+          if (dialogStateRef.current?.buttons !== buttons) return;
+          closeDialog();
+          // Stop the old-language menu before changing the TTS language.
+          tts.stop();
+          tts.setCurrentUiTextProvider(null);
+          applyLocale(locale);
+          announceInterfaceFeedback(localization.t("locale-changed", { language }));
+        },
+      };
+    });
+    buttons.push({ id: "cancel", text: localization.t("back"), variant: "secondary", onPress: closeDialog });
+    openDialog({
+      id: "language-selection",
+      title: localization.t("locale-menu-title"),
+      message: "",
+      buttons,
+      focusIndex: locales.indexOf(appLocale),
+      returnFocusKey: "auth:locale",
+    });
+  };
+
+  const openClientHelp = (returnFocusKey: string) => {
+    if (!storageReady || dialogStateRef.current || inputStateRef.current) return;
+    openDialog({
+      id: "client-help",
+      title: localization.t("client-help"),
+      message: [
+        localization.t("footer-gestures-line-1"),
+        localization.t("footer-gestures-line-2"),
+        localization.t("native-mode-help"),
+        localization.t("build-label", { value: MOBILE_BUILD_STAMP }),
+      ].join("\n\n"),
+      buttons: [{ id: "cancel", text: localization.t("back"), onPress: closeDialog, variant: "secondary" }],
+      returnFocusKey,
+    });
+  };
+
+  const promptMandatoryUpdate = (
+    id: string,
+    title: string,
+    message: string,
+    downloadUrl: string,
+  ) => {
     if (updatePromptShownRef.current) {
       return;
     }
@@ -2105,9 +2486,13 @@ export function PlayAuralApp() {
           id: "confirm",
           onPress: () => {
             closeDialog();
-            void Linking.openURL(APK_DOWNLOAD_URL).finally(() => {
+            if (downloadUrl) {
+              void Linking.openURL(downloadUrl).finally(() => {
+                exitApplication();
+              });
+            } else {
               exitApplication();
-            });
+            }
           },
           text: localization.t("update-confirm"),
           variant: "primary",
@@ -2136,6 +2521,7 @@ export function PlayAuralApp() {
         "mandatory-app-update",
         localization.t("update-required-title"),
         localization.t("update-required-message", { value: latestAppVersion }),
+        releaseDownloadUrl(packet.update_info),
       );
       return true;
     }
@@ -2150,6 +2536,7 @@ export function PlayAuralApp() {
           current: bundledSoundVersion || localization.t("update-unknown-version"),
           latest: serverSoundVersion,
         }),
+        releaseDownloadUrl(packet.sounds_info),
       );
       return true;
     }
@@ -2167,6 +2554,7 @@ export function PlayAuralApp() {
           sendLeave: false,
           statusKey: "voice-chat-not-connected",
         });
+        stopGameAudio();
         setConnected(false);
         if (!allowReconnectRef.current || manualDisconnectRef.current || !sessionEstablishedRef.current) {
           if (reason) {
@@ -2190,11 +2578,15 @@ export function PlayAuralApp() {
         );
       },
       onError: (message) => {
+        stopConnectionAudio();
         const localizedMessage = localizeSystemMessage(message, "network-connection-error");
         setStatusText(localizedMessage);
         if (!allowReconnectRef.current || manualDisconnectRef.current || !sessionEstablishedRef.current) {
           announce(localizedMessage, "system");
         }
+      },
+      onConnecting: () => {
+        startConnectionAudio();
       },
       onOpen: () => {
         setStatusText(localization.t("status-connecting"));
@@ -2205,6 +2597,16 @@ export function PlayAuralApp() {
         }
         if (packet.type === "authorize_success") {
           const authPacket = packet as AuthorizeSuccessPacket;
+          stopConnectionAudio();
+          if (authPacket.username) {
+            credentialsRef.current.username = authPacket.username;
+            setUsername(authPacket.username);
+          }
+          if (authPacket.reset_ui === true) {
+            // Reset the previous socket before the server releases this
+            // session's ordered UI and audio packets.
+            resetRuntimeUiForSession(false);
+          }
           manualDisconnectRef.current = false;
           allowReconnectRef.current = true;
           expectingReconnectRef.current = false;
@@ -2220,13 +2622,13 @@ export function PlayAuralApp() {
           });
           resetVoiceUiState();
           requestNativeMenuFocusOnNextPacket();
+          setDialogState(null);
           setConnected(true);
           setAuthMode("login");
           setAuthStatusText("");
           if (checkVersionGates(authPacket)) {
             return;
           }
-          void audio.playSound("welcome.ogg", { volume: 1 });
           setStatusText(localization.t("status-connected"));
           announce(localization.t("status-connected"), "system");
           return;
@@ -2238,25 +2640,7 @@ export function PlayAuralApp() {
         }
 
         if (packet.type === "clear_ui") {
-          leaveVoiceChat({
-            announce: false,
-            clearContext: true,
-            sendLeave: voicePresenceRegisteredRef.current,
-            statusKey: "voice-chat-not-connected",
-          });
-          stopGameAudio(true);
-          Keyboard.dismiss();
-          activeTextInputKeyRef.current = null;
-          setActiveTextInputKey(null);
-          transientTurnMenuAllowanceRef.current = null;
-          nativeMenuFocusOnNextPacketRef.current = false;
-          nativeMenuFocusRequestedAtRef.current = 0;
-          clearScheduledNativeFocus();
-          setMenuState(defaultMenuState);
-          menuStateRef.current = defaultMenuState;
-          setInputState(null);
-          inputStateRef.current = null;
-          setInputValue("");
+          clearRuntimeUi();
           return;
         }
 
@@ -2270,7 +2654,7 @@ export function PlayAuralApp() {
             sendLeave: false,
             statusKey: "voice-chat-not-connected",
           });
-          stopGameAudio(true);
+          stopGameAudio();
           setConnected(false);
           if (disconnectPacket.reconnect) {
             manualDisconnectRef.current = false;
@@ -2317,7 +2701,8 @@ export function PlayAuralApp() {
             sendLeave: false,
             statusKey: "voice-chat-not-connected",
           });
-          stopGameAudio(true);
+          stopConnectionAudio();
+          stopGameAudio();
           setConnected(false);
           disableAutoReconnect();
           setAuthStatusText(reason);
@@ -2341,32 +2726,10 @@ export function PlayAuralApp() {
           return;
         }
 
-        if (packet.type === "play_ambience") {
-          const ambiencePacket = packet as PlayAmbiencePacket;
-          setCurrentAmbience(ambiencePacket.loop || "");
-          void audio.playAmbience(
-            ambiencePacket.loop || "",
-            ambiencePacket.intro || "",
-            ambiencePacket.outro || "",
-          );
-          return;
-        }
-
-        if (packet.type === "play_music") {
-          const musicPacket = packet as PlayMusicPacket;
-          setCurrentMusic(musicPacket.name || "");
-          void audio.playMusic(musicPacket.name || "", musicPacket.looping ?? true);
-          return;
-        }
-
-        if (packet.type === "play_sound") {
-          const soundPacket = packet as PlaySoundPacket;
-          if (soundPacket.name) {
-            void audio.playSound(soundPacket.name, {
-              pan: (soundPacket.pan ?? 0) / 100,
-              pitch: (soundPacket.pitch ?? 100) / 100,
-              volume: (soundPacket.volume ?? 100) / 100,
-            });
+        if (packet.type === "audio") {
+          const audioPacket = packet as AudioCommandPacket;
+          if (!audioPacket.buffer || !buffers.isMuted(audioPacket.buffer)) {
+            void audio.handleAudioCommand(audioPacket);
           }
           return;
         }
@@ -2377,7 +2740,6 @@ export function PlayAuralApp() {
           nativeMenuFocusRequestedAtRef.current = 0;
           clearScheduledNativeFocus();
           setInputState({
-            defaultValue: inputPacket.default_value || "",
             inputId: inputPacket.input_id,
             maxLength: inputPacket.max_length,
             multiline: inputPacket.multiline ?? false,
@@ -2400,18 +2762,6 @@ export function PlayAuralApp() {
           return;
         }
 
-        if (packet.type === "stop_ambience") {
-          setCurrentAmbience("");
-          audio.stopAmbience();
-          return;
-        }
-
-        if (packet.type === "stop_music") {
-          setCurrentMusic("");
-          audio.stopMusic();
-          return;
-        }
-
         if (packet.type === "pong") {
           const startedAt = lastPingStartedAtRef.current;
           if (startedAt) {
@@ -2426,8 +2776,12 @@ export function PlayAuralApp() {
           const contextPacket = packet as TableContextPacket;
           const contextId = String(contextPacket.table_id || "");
           const previousContextId = voiceContextRef.current.contextId;
+          if (previousContextId !== contextId) {
+            voice.clearVoiceSettings();
+            updateVoiceHostMuted(false);
+          }
           if (previousContextId && contextId && contextId !== previousContextId) {
-            stopGameAudio(true);
+            stopGameAudio();
           }
           if (
             previousContextId &&
@@ -2444,7 +2798,7 @@ export function PlayAuralApp() {
               statusKey: "voice-chat-left-table",
             });
           }
-          setVoiceContext({
+          updateVoiceContext({
             contextId,
             scope: "table",
           });
@@ -2454,19 +2808,66 @@ export function PlayAuralApp() {
         if (packet.type === "voice_join_info") {
           const voicePacket = packet as VoiceJoinInfoPacket;
           const packetContextId = String(voicePacket.context_id || "");
-          if (!voiceJoinPendingRef.current) {
+          const packetScope = String(voicePacket.scope || "table");
+          const serverRequested = voicePacket.server_requested === true;
+          if (!serverRequested && !voiceJoinPendingRef.current) {
             return;
           }
-          if (!packetContextId || packetContextId !== voiceRequestedContextIdRef.current) {
+          const expectedContextId = serverRequested
+            ? voiceContextRef.current.contextId
+            : voiceRequestedContextIdRef.current;
+          if (packetScope !== "table") {
+            connectionRef.current?.send({
+              context_id: packetContextId,
+              scope: packetScope,
+              type: "voice_leave",
+            });
             return;
+          }
+          if (
+            !packetContextId
+            || packetContextId !== expectedContextId
+          ) {
+            connectionRef.current?.send({
+              context_id: packetContextId,
+              scope: "table",
+              type: "voice_leave",
+            });
+            return;
+          }
+          if (serverRequested && !voice.supported) {
+            connectionRef.current?.send({
+              context_id: packetContextId,
+              scope: "table",
+              type: "voice_leave",
+            });
+            voiceJoinPendingRef.current = false;
+            setVoiceRequestedContextId("");
+            setVoiceState("disconnected");
+            setVoiceStatusMessage("voice-chat-sdk-missing", true);
+            return;
+          }
+          if (serverRequested) {
+            voicePresenceRegisteredRef.current = false;
+            setVoiceState("connecting");
+            setVoiceMicEnabled(false);
+            setVoiceStatusMessage("voice-chat-joining", true);
           }
           voiceJoinPendingRef.current = false;
-          setVoiceContext({
+          updateVoiceContext({
             contextId: packetContextId,
             scope: "table",
           });
           setVoiceRequestedContextId("");
+          if (voicePacket.settings) {
+            applyServerVoiceSettings(voicePacket.settings);
+          }
           voice.join(voicePacket);
+          return;
+        }
+
+        if (packet.type === "voice_settings") {
+          applyServerVoiceSettings(packet as VoiceSettingsPacket);
           return;
         }
 
@@ -2504,17 +2905,23 @@ export function PlayAuralApp() {
           const closedPacket = packet as VoiceContextClosedPacket;
           const closedContextId = String(closedPacket.context_id || "");
           if (
-            closedContextId &&
-            closedContextId !== voiceContextRef.current.contextId &&
-            closedContextId !== voiceRequestedContextIdRef.current
+            !closedContextId
+            || (
+              closedContextId !== voiceContextRef.current.contextId
+              && closedContextId !== voiceRequestedContextIdRef.current
+            )
           ) {
             return;
           }
           leaveVoiceChat({
             announce: false,
-            clearContext: true,
+            // The server closed only the LiveKit session. The player still
+            // belongs to this table, so retain the table-bound context and
+            // keep Join available (for example after an administrator
+            // unmutes them). A later table_context packet owns table exit.
+            clearContext: false,
             sendLeave: false,
-            statusKey: "voice-chat-left-table",
+            statusKey: "voice-chat-not-connected",
           });
           return;
         }
@@ -2615,66 +3022,78 @@ export function PlayAuralApp() {
   }, [localization, voiceState, voiceStatusText]);
 
   const connection = connectionRef.current;
-  const historyMessages = buffers.getMessages("all").reverse();
-  const chatMessages = buffers.getMessages("chat").reverse();
-  const focusedHistoryMessage = historyMessages[historyIndex] ?? null;
+  const getHistoryBufferOptionName = (buffer: BufferName): string => {
+    const name = localization.t(`buffer-${buffer}`);
+    return buffers.isMuted(buffer)
+      ? localization.t("history-buffer-muted-name", { name })
+      : name;
+  };
+  const historyBufferName = localization.t(`buffer-name-${historyBuffer}`);
+  const historyBufferDirectlyMuted = buffers.isDirectlyMuted(historyBuffer);
+  const historyBufferMuted = buffers.isMuted(historyBuffer);
+  const historyBufferMutedByAll = historyBuffer !== "all" && buffers.isDirectlyMuted("all");
+  const historyBufferControlText = localization.t("history-buffer-current", {
+    name: getHistoryBufferOptionName(historyBuffer),
+  });
+  const historyMuteControlText = historyBufferMutedByAll
+    ? localization.t("history-buffer-muted-by-all", { name: historyBufferName })
+    : localization.t(
+        historyBufferDirectlyMuted ? "history-buffer-unmute" : "history-buffer-mute",
+        { name: historyBufferName },
+      );
+  const historyMessages = useMemo(
+    () => buffers.getVisibleMessages(historyBuffer).reverse(),
+    [buffers, historyBuffer, historyRevision],
+  );
+  const historyEmptyText = buffers.isMuted(historyBuffer)
+    ? localization.t("history-buffer-muted-empty", { name: historyBufferName })
+    : localization.t("history-empty");
+  const historyControlFocusItems = useMemo<HistoryFocusItem[]>(() => [
+    { id: "buffer", kind: "buffer", text: historyBufferControlText },
+    { id: "mute", kind: "mute", text: historyMuteControlText },
+  ], [historyBufferControlText, historyMuteControlText]);
+  const historyFocusItems = useMemo<HistoryFocusItem[]>(() => [
+    ...historyControlFocusItems,
+    ...historyMessages.map((message) => ({
+      id: message.id,
+      kind: "message" as const,
+      text: message.text,
+    })),
+    ...(historyMessages.length === 0
+      ? [{ id: "empty", kind: "empty" as const, text: historyEmptyText }]
+      : []),
+  ], [historyControlFocusItems, historyEmptyText, historyMessages]);
+  const chatMessages = useMemo(() => buffers.getMessages("chat").reverse(), [buffers, historyRevision]);
+  const [historyIndex, setHistoryIndex] = useAnchoredFocus(historyFocusItems);
+  const focusedHistoryItem = historyFocusItems[historyIndex] ?? null;
+  const historyBufferFocusIndex = historyFocusItems.findIndex((item) => item.kind === "buffer");
+  const historyMuteFocusIndex = historyFocusItems.findIndex((item) => item.kind === "mute");
+  const historyMessageFocusOffset = historyControlFocusItems.length;
   const focusedMenuItem = menuState.items[menuState.focusIndex];
   const focusedDialogButton = dialogState?.buttons[dialogState.focusIndex] ?? null;
-  const gridColumnCount = Math.max(1, menuState.gridWidth);
-  const menuGridRows = menuState.gridEnabled
-    ? Math.max(1, menuState.gridHeight || Math.ceil(menuState.items.length / gridColumnCount))
-    : 0;
-  const gridCellCount = menuState.items.length;
+  const { fontScale } = useWindowDimensions();
+  const gridColumnCount = Math.max(1, Math.trunc(menuState.gridWidth));
+  const menuGridRows = Math.max(1, Math.ceil(menuState.items.length / gridColumnCount));
   const isGridMenu = menuState.gridEnabled && gridColumnCount > 1;
-  const gridUsesVisualScroll = isGridMenu && gridCellCount > MAX_FULLY_SCALED_GRID_CELLS;
   const gridRows = useMemo(() => {
-    if (!isGridMenu) {
-      return [] as FocusableMenuItem[][];
-    }
-    return Array.from({ length: menuGridRows }, (_, rowIndex) => {
-      const start = rowIndex * gridColumnCount;
-      return menuState.items.slice(start, start + gridColumnCount);
-    });
+    if (!isGridMenu) return [] as FocusableMenuItem[][];
+    return Array.from({ length: menuGridRows }, (_, rowIndex) =>
+      menuState.items.slice(rowIndex * gridColumnCount, (rowIndex + 1) * gridColumnCount),
+    );
   }, [gridColumnCount, isGridMenu, menuGridRows, menuState.items]);
-  const gridGap =
-    gridCellCount > 300 || gridColumnCount > 20 || menuGridRows > 20
-      ? 0
-      : gridColumnCount >= 11 || menuGridRows >= 11
-        ? 2
-        : gridColumnCount >= 9 || menuGridRows >= 9
-          ? 4
-          : 8;
-  const gridContentWidth = Math.max(0, mainPanelLayout.width);
-  const gridContentHeight = Math.max(0, mainPanelLayout.height);
-  const gridCellWidth =
-    isGridMenu && gridContentWidth > 0
-      ? (gridContentWidth - gridGap * (gridColumnCount - 1)) / gridColumnCount
-      : null;
-  const gridCellHeight =
-    isGridMenu && menuGridRows > 0 && gridContentHeight > 0 && !gridUsesVisualScroll
-      ? (gridContentHeight - gridGap * (menuGridRows - 1)) / menuGridRows
-      : null;
-  const gridCellSize =
-    gridCellWidth !== null && (gridCellHeight !== null || gridUsesVisualScroll)
-      ? gridUsesVisualScroll
-        ? Math.max(MIN_SCROLLING_GRID_CELL_SIZE, Math.min(MAX_SCROLLING_GRID_CELL_SIZE, gridCellWidth))
-        : Math.max(MIN_SCALED_GRID_CELL_SIZE, Math.min(gridCellWidth, gridCellHeight ?? gridCellWidth))
-      : null;
-  const gridBoardWidth =
-    gridCellSize !== null ? gridColumnCount * gridCellSize + gridGap * Math.max(0, gridColumnCount - 1) : null;
-  const gridBoardHeight =
-    gridCellSize !== null ? menuGridRows * gridCellSize + gridGap * Math.max(0, menuGridRows - 1) : null;
-  const gridCellPadding = gridCellSize !== null ? Math.max(0, Math.min(3, Math.floor(gridCellSize * 0.08))) : 0;
-  const gridTextSize = gridCellSize !== null ? Math.max(1, Math.min(16, Math.floor(gridCellSize * 0.42))) : 16;
-  const gridTextLineHeight = gridCellSize !== null ? Math.max(1, Math.min(gridCellSize, gridTextSize + 1)) : 18;
-  const gridCellBorderWidth = gridCellSize !== null && gridCellSize < 6 ? 0 : 1;
-  const gridCellBorderRadius = gridCellSize !== null ? Math.min(8, Math.max(0, gridCellSize / 4)) : 8;
-  const chatFocusItems: ChatFocusItem[] = [
-    { kind: "input", text: localization.t("chat-input-focus") },
-    { kind: "send", text: localization.t("chat-send-button") },
+  const gridGap = styles.gridMenuBoard.gap;
+  const gridCellSize = gridCellSizeForViewport(
+    gridColumnCount, menuGridRows, mainPanelLayout.width, mainPanelLayout.height,
+    gridGap, styles.gridMenuItem.minWidth * Math.max(1, fontScale),
+  );
+  const gridBoardWidth = gridColumnCount * gridCellSize + gridGap * (gridColumnCount - 1);
+  const chatFocusItems = useMemo<ChatFocusItem[]>(() => [
+    { id: "input", kind: "input", text: localization.t("chat-input-focus") },
+    { id: "send", kind: "send", text: localization.t("chat-send-button") },
     voiceState === "connected"
-      ? { kind: "voiceLeave", text: localization.t("voice-chat-leave") }
+      ? { id: "voiceLeave", kind: "voiceLeave", text: localization.t("voice-chat-leave") }
       : {
+          id: "voiceJoin",
           kind: "voiceJoin",
           text: voiceState === "connecting"
             ? localization.t("voice-chat-joining")
@@ -2682,18 +3101,25 @@ export function PlayAuralApp() {
         },
     ...(voiceState === "connected"
       ? [{
+          id: "voiceMic",
           kind: "voiceMic" as const,
           text: localization.t(
-            voiceMicEnabled ? "voice-chat-turn-off-mic" : "voice-chat-turn-on-mic",
+            voiceHostMuted
+              ? "voice-chat-host-muted"
+              : voiceMicEnabled
+                ? "voice-chat-turn-off-mic"
+                : "voice-chat-turn-on-mic",
           ),
         }]
       : []),
-    { kind: "close", text: localization.t("chat-close-button") },
+    { id: "close", kind: "close", text: localization.t("chat-close-button") },
     ...chatMessages.map((message) => ({
+      id: message.id,
       kind: "message" as const,
       text: message.text,
     })),
-  ];
+  ], [appLocale, chatMessages, localization, voiceHostMuted, voiceMicEnabled, voiceState]);
+  const [chatFocusIndex, setChatFocusIndex] = useAnchoredFocus(chatFocusItems);
   const focusedChatItem = chatFocusItems[chatFocusIndex] ?? null;
   const getChatFocusSpeechText = useCallback(
     (item: ChatFocusItem | null): string | null => {
@@ -2751,22 +3177,29 @@ export function PlayAuralApp() {
         value: Math.round(audio.getAmbienceVolume() * 100),
       }),
     },
+    { id: "help", text: localization.t("client-help") },
   ];
   const focusedShortcutItem = shortcutItems[shortcutFocusIndex] ?? null;
+  const hasAuthInput = username.length > 0 || password.length > 0;
   const authFocusableItems = useMemo<AuthFocusableItem[]>(() => {
     if (connected) {
       return [];
     }
 
     const items: AuthFocusableItem[] = [
-      { action: "toggle_locale", id: "locale", text: `${localization.t("locale")}: ${localization.getLocaleLabel(appLocale)}` },
-      { action: "focus_username", id: "field-username", text: localization.t("username") },
+      { action: "open_locale", id: "locale", text: `${localization.t("locale")}: ${localization.getLocaleLabel(appLocale)}` },
+      { action: "switch_login", id: "tab-login", text: localization.t("auth-mode-login") },
+      { action: "switch_register", id: "tab-register", text: localization.t("auth-mode-register") },
+      { action: "switch_forgot", id: "tab-forgot", text: localization.t("auth-mode-forgot") },
     ];
 
+    if (authMode === "login" || authMode === "register") {
+      items.push({ action: "focus_username", id: "field-username", text: localization.t("username") });
+    }
     if (authMode === "login") {
       items.push({ action: "focus_password", id: "field-password", text: localization.t("password") });
       items.push({ action: "connect", id: "button-connect", text: localization.t("auth-login-submit") });
-      if (username || password) {
+      if (hasAuthInput) {
         items.push({
           action: "clear_saved_account",
           id: "button-clear-account",
@@ -2829,11 +3262,7 @@ export function PlayAuralApp() {
       });
     }
 
-    items.push(...([
-      { action: "switch_login" as const, id: "tab-login", text: localization.t("auth-mode-login") },
-      { action: "switch_register" as const, id: "tab-register", text: localization.t("auth-mode-register") },
-      { action: "switch_forgot" as const, id: "tab-forgot", text: localization.t("auth-mode-forgot") },
-    ]));
+    items.push({ action: "help", id: "help", text: localization.t("client-help") });
     items.push({
       action: "exit_app",
       id: "button-exit",
@@ -2841,8 +3270,43 @@ export function PlayAuralApp() {
     });
 
     return items;
-  }, [appLocale, authMode, connected, localization, password, username]);
+  }, [appLocale, authMode, connected, hasAuthInput, localization]);
   const focusedAuthItem = authFocusableItems[authFocusIndex] ?? null;
+  const authScroll = useFocusScroll(
+    selfVoicingEnabled && !connected && !dialogState && focusedAuthItem ? `auth:${focusedAuthItem.id}` : null,
+    accessibilityNodeRefs,
+  );
+  const menuScroll = useFocusScroll(
+    selfVoicingEnabled && connected && !dialogState && !inputState && mode === "main" && !isGridMenu && focusedMenuItem
+      ? menuItemAccessibilityKey(menuState.menuId, focusedMenuItem, menuState.focusIndex) : null,
+    accessibilityNodeRefs,
+  );
+  const focusedGridKey = selfVoicingEnabled && connected && !dialogState && !inputState && mode === "main" && isGridMenu && focusedMenuItem
+    ? menuItemAccessibilityKey(menuState.menuId, focusedMenuItem, menuState.focusIndex) : null;
+  const chatScroll = useFocusScroll(
+    selfVoicingEnabled && connected && !dialogState && !inputState && mode === "chat" && focusedChatItem
+      ? `chat:${focusedChatItem.id}` : null,
+    accessibilityNodeRefs,
+  );
+  const historyScroll = useFocusScroll(
+    selfVoicingEnabled && connected && !dialogState && !inputState && mode === "history" && focusedHistoryItem
+      ? `history:${focusedHistoryItem.id}` : null,
+    accessibilityNodeRefs,
+  );
+  const inputScroll = useFocusScroll(
+    selfVoicingEnabled && !dialogState && inputState ? inputOverlayFocus === 0 ? "input:field" : "input:action" : null,
+    accessibilityNodeRefs,
+  );
+  const dialogScroll = useFocusScroll(
+    selfVoicingEnabled && dialogState?.id === "language-selection" && focusedDialogButton
+      ? `dialog:${dialogState.id}:${focusedDialogButton.id}` : null,
+    accessibilityNodeRefs,
+  );
+  const shortcutScroll = useFocusScroll(
+    selfVoicingEnabled && connected && !dialogState && mode === "shortcuts" && focusedShortcutItem
+      ? `shortcut:${focusedShortcutItem.id}` : null,
+    accessibilityNodeRefs,
+  );
 
   const getAuthFocusSpeechText = useCallback(
     (item: AuthFocusableItem | null): string | null => {
@@ -2910,14 +3374,14 @@ export function PlayAuralApp() {
   }, [activeTextInputKey, authFocusableItems, connected, inputState, mode]);
 
   const getCurrentUiFocusText = useCallback((): string | null => {
-    if (!connected) {
-      return getAuthFocusSpeechText(focusedAuthItem);
-    }
     if (dialogState && focusedDialogButton) {
       return focusedDialogButton.text;
     }
     if (inputState && focusedInputOverlayText) {
       return focusedInputOverlayText;
+    }
+    if (!connected) {
+      return getAuthFocusSpeechText(focusedAuthItem);
     }
     if (mode === "main") {
       return focusedMenuItem?.text ?? (menuState.items.length === 0 ? localization.t("menu-empty") : null);
@@ -2926,7 +3390,7 @@ export function PlayAuralApp() {
       return focusedShortcutItem?.text ?? null;
     }
     if (mode === "history") {
-      return focusedHistoryMessage?.text ?? null;
+      return focusedHistoryItem?.text ?? null;
     }
     if (mode === "chat") {
       return getChatFocusSpeechText(focusedChatItem);
@@ -2937,7 +3401,7 @@ export function PlayAuralApp() {
     dialogState,
     focusedAuthItem,
     focusedDialogButton?.text,
-    focusedHistoryMessage?.text,
+    focusedHistoryItem?.text,
     focusedChatItem?.text,
     focusedInputOverlayText,
     focusedMenuItem?.text,
@@ -2951,49 +3415,47 @@ export function PlayAuralApp() {
   ]);
 
   const getCurrentUiFocusSignature = useCallback((): string | null => {
-    if (!connected) {
-      return focusedAuthItem
-        ? `auth:${authMode}:${focusedAuthItem.id}:${getAuthFocusSpeechText(focusedAuthItem)}`
-        : null;
-    }
     if (dialogState && focusedDialogButton) {
       return `dialog:${dialogState.id}:${dialogState.focusIndex}:${focusedDialogButton.id}:${focusedDialogButton.text}`;
     }
     if (inputState && focusedInputOverlayText) {
       return `input:${inputState.inputId ?? "none"}:${inputOverlayFocus}:${focusedInputOverlayText}`;
     }
+    if (!connected) {
+      return focusedAuthItem
+        ? `auth:${authMode}:${focusedAuthItem.id}:${getAuthFocusSpeechText(focusedAuthItem)}`
+        : null;
+    }
     if (mode === "main") {
       const text = focusedMenuItem?.text ?? (menuState.items.length === 0 ? localization.t("menu-empty") : null);
       if (!text) {
         return null;
       }
-      return `main:${menuState.menuId}:${menuState.focusIndex}:${focusedMenuItem?.id ?? "none"}:${text}`;
+      return `main:${menuState.menuId}:${focusedMenuItem?.id ?? menuState.focusIndex}:${text}`;
     }
     if (mode === "shortcuts" && focusedShortcutItem) {
       return `shortcuts:${shortcutFocusIndex}:${focusedShortcutItem.id}:${focusedShortcutItem.text}`;
     }
-    if (mode === "history" && focusedHistoryMessage) {
-      return `history:${historyIndex}:${focusedHistoryMessage.timestamp}:${focusedHistoryMessage.text}`;
+    if (mode === "history" && focusedHistoryItem) {
+      return `history:${focusedHistoryItem.id}:${focusedHistoryItem.text}`;
     }
     if (mode === "chat" && focusedChatItem) {
-      return `chat:${chatFocusIndex}:${focusedChatItem.kind}:${getChatFocusSpeechText(focusedChatItem)}`;
+      return `chat:${focusedChatItem.id}:${getChatFocusSpeechText(focusedChatItem)}`;
     }
     return null;
   }, [
     authMode,
-    chatFocusIndex,
     connected,
     dialogState,
     focusedAuthItem,
     focusedChatItem,
     focusedDialogButton,
-    focusedHistoryMessage,
+    focusedHistoryItem,
     focusedInputOverlayText,
     focusedMenuItem,
     focusedShortcutItem,
     getAuthFocusSpeechText,
     getChatFocusSpeechText,
-    historyIndex,
     inputOverlayFocus,
     inputState,
     localization,
@@ -3004,8 +3466,11 @@ export function PlayAuralApp() {
     shortcutFocusIndex,
   ]);
 
+  const previousAuthItemsRef = useRef(authFocusableItems);
   useEffect(() => {
-    setAuthFocusIndex((current) => clamp(current, 0, Math.max(0, authFocusableItems.length - 1)));
+    const previousItems = previousAuthItemsRef.current;
+    previousAuthItemsRef.current = authFocusableItems;
+    setAuthFocusIndex((current) => resolveMenuFocusIndex(previousItems, authFocusableItems, current, { sameMenu: true }));
   }, [authFocusableItems]);
 
   useEffect(() => {
@@ -3034,12 +3499,9 @@ export function PlayAuralApp() {
         setAuthFocusIndex(nextIndex);
       }
       announceInterfaceFeedback(localization.t(`auth-screen-${authMode}`));
+      if (!dialogStateRef.current) queueNativeAccessibilityFocus(`auth:${defaultFocusId}`);
     }
   }, [announceInterfaceFeedback, authFocusableItems, authMode, connected, localization]);
-
-  useEffect(() => {
-    setChatFocusIndex((current) => clamp(current, 0, Math.max(0, chatFocusItems.length - 1)));
-  }, [chatFocusItems.length]);
 
   useEffect(() => {
     tts.setCurrentUiTextProvider(getCurrentUiFocusText);
@@ -3080,13 +3542,13 @@ export function PlayAuralApp() {
   ]);
 
   useEffect(() => {
-    if (!inputState || inputState.readOnly) {
+    if (dialogState || !inputState || inputState.readOnly) {
       return;
     }
 
     let cancelled = false;
     const focusInputOverlay = () => {
-      if (cancelled || inputStateRef.current?.inputId !== inputState.inputId) {
+      if (cancelled || dialogStateRef.current || inputStateRef.current?.inputId !== inputState.inputId) {
         return;
       }
       inputOverlayInputRef.current?.focus();
@@ -3100,18 +3562,22 @@ export function PlayAuralApp() {
       clearTimeout(firstFocusTimer);
       clearTimeout(retryFocusTimer);
     };
-  }, [inputState?.inputId, inputState?.readOnly]);
+  }, [Boolean(dialogState), inputState?.inputId, inputState?.readOnly]);
 
   useEffect(() => {
-    if (!dialogState) {
+    if (!dialogState || !storageReady) {
       return;
     }
+    lastPassiveUiSignatureRef.current = getCurrentUiFocusSignature();
     const initialButton = dialogState.buttons[dialogState.focusIndex]?.text ?? "";
     const dialogIntro = [dialogState.title, dialogState.message, initialButton].filter(Boolean).join(". ");
     if (!dialogIntro) {
       return;
     }
     if (!selfVoicingEnabled) {
+      const focusKey = `dialog:${dialogState.id}:${dialogState.buttons[dialogState.focusIndex]?.id}`;
+      queueNativeAccessibilityFocus(focusKey);
+      moveNativeAccessibilityFocus(focusKey, 0, { force: true });
       announceForNativeScreenReader(dialogIntro);
       return;
     }
@@ -3119,7 +3585,7 @@ export function PlayAuralApp() {
       interruptAnnouncement: true,
       interruptUi: true,
     });
-  }, [announceForNativeScreenReader, dialogState?.id, selfVoicingEnabled, tts]);
+  }, [announceForNativeScreenReader, dialogState?.id, selfVoicingEnabled, storageReady, tts]);
 
   const focusAuthField = (action: AuthFocusableItem["action"]) => {
     if (action === "focus_username") {
@@ -3208,8 +3674,11 @@ export function PlayAuralApp() {
       exitApplication();
       return;
     }
-    if (item.action === "toggle_locale") {
-      applyLocale(localization.nextLocale(appLocale));
+    if (item.action === "open_locale") {
+      openLanguageMenu();
+    }
+    if (item.action === "help") {
+      openClientHelp("auth:help");
     }
   };
 
@@ -3226,7 +3695,15 @@ export function PlayAuralApp() {
   const sendMenuSelection = (itemOverride?: FocusableMenuItem | null, indexOverride?: number) => {
     const currentMenuState = menuStateRef.current;
     const item = itemOverride ?? currentMenuState.items[currentMenuState.focusIndex];
-    if (!item) {
+    if (!item || item.readOnly) {
+      return;
+    }
+    if (item.copyDirectivePresent) {
+      void executeCopyDirective(item.copyDirective).then((result) => {
+        if (result.accepted && result.feedback) {
+          announce(result.feedback, "system");
+        }
+      });
       return;
     }
     if (isProtectedTransientMenu(currentMenuState.menuId)) {
@@ -3245,56 +3722,28 @@ export function PlayAuralApp() {
     connection?.send(outgoing);
   };
 
-  const sendEscape = () => {
-    const currentMenuState = menuStateRef.current;
-    if (isProtectedTransientMenu(currentMenuState.menuId)) {
-      transientTurnMenuAllowanceRef.current = currentMenuState.menuId;
-    }
-    requestNativeMenuFocusOnNextPacket();
-    connection?.send({
-      menu_id: currentMenuState.menuId || undefined,
-      type: "escape",
-    });
-  };
-
   const sendEscapeEquivalent = (
     menuId: string,
     escapeBehavior: string,
     items: FocusableMenuItem[],
   ) => {
+    const selectionIndex = escapeBehavior === "select_last_option" ? items.length - 1
+      : escapeBehavior === "select_first_option" ? 0 : null;
+    if (selectionIndex !== null && !items[selectionIndex]) return;
+    if (selectionIndex !== null && items[selectionIndex].readOnly) return;
+    if (selectionIndex !== null) {
+      sendMenuSelection(items[selectionIndex], selectionIndex);
+      return;
+    }
     if (isProtectedTransientMenu(menuId)) {
       transientTurnMenuAllowanceRef.current = menuId;
     }
-    if (escapeBehavior === "select_last_option") {
-      const lastIndex = items.length - 1;
-      if (lastIndex >= 0) {
-        const item = items[lastIndex];
-        requestNativeMenuFocusOnNextPacket();
-        connection?.send({
-          menu_id: menuId || undefined,
-          selection: lastIndex + 1,
-          selection_id: item?.id,
-          type: "menu",
-        });
-      }
-      return;
+    requestNativeMenuFocusOnNextPacket();
+    if (escapeBehavior === "escape_event") {
+      connection?.send({ menu_id: menuId || undefined, type: "escape" });
+    } else {
+      connection?.send({ menu_id: menuId || undefined, type: "keybind", key: "escape" });
     }
-
-    if (escapeBehavior === "select_first_option") {
-      if (items.length > 0) {
-        const item = items[0];
-        requestNativeMenuFocusOnNextPacket();
-        connection?.send({
-          menu_id: menuId || undefined,
-          selection: 1,
-          selection_id: item?.id,
-          type: "menu",
-        });
-      }
-      return;
-    }
-
-    sendEscape();
   };
 
   const openActionsMenu = () => {
@@ -3311,6 +3760,9 @@ export function PlayAuralApp() {
   const sendShiftEnter = (itemOverride?: FocusableMenuItem | null) => {
     const currentMenuState = menuStateRef.current;
     const item = itemOverride ?? currentMenuState.items[currentMenuState.focusIndex];
+    if (item?.readOnly) {
+      return;
+    }
     requestNativeMenuFocusOnNextPacket();
     connection?.send({
       key: "shift+enter",
@@ -3320,11 +3772,27 @@ export function PlayAuralApp() {
     });
   };
 
+  const sendMenuContextAction = (
+    itemOverride?: FocusableMenuItem | null,
+    indexOverride?: number,
+  ) => {
+    const currentMenuState = menuStateRef.current;
+    const item = itemOverride ?? currentMenuState.items[currentMenuState.focusIndex];
+    if (!item || item.readOnly) {
+      return;
+    }
+    if (item.copyDirectivePresent) {
+      sendMenuSelection(item, indexOverride);
+      return;
+    }
+    sendShiftEnter(item);
+  };
+
   const getLongPressToken = (item: FocusableMenuItem, index: number) =>
     `${menuStateRef.current.menuId}:${index}:${item.id ?? "text"}`;
 
   const handleMenuItemLongPress = (item: FocusableMenuItem, index: number) => {
-    if (selfVoicingEnabled) {
+    if (selfVoicingEnabled || item.readOnly) {
       return;
     }
     void audio.handleUserInteraction();
@@ -3341,12 +3809,15 @@ export function PlayAuralApp() {
       longPressResetTimerRef.current = null;
     }, 3000);
     playMenuActivateSound();
-    sendShiftEnter(item);
+    sendMenuContextAction(item, index);
   };
 
   const handleMenuItemPress = (item: FocusableMenuItem, index: number) => {
     void audio.handleUserInteraction();
     focusMenuItemAt(index);
+    if (item.readOnly) {
+      return;
+    }
     const token = getLongPressToken(item, index);
     if (longPressConsumedRef.current === token) {
       longPressConsumedRef.current = null;
@@ -3361,33 +3832,40 @@ export function PlayAuralApp() {
   };
 
   const closeOverlay = () => {
-    if (mode === "main") {
+    const currentMode = modeRef.current;
+    if (currentMode === "main") {
       return false;
     }
-    const name = localization.t(`mode-${mode}`);
+    const name = localization.t(`mode-${currentMode}`);
+    clearNativeTabTextInputFocusTimers();
+    Keyboard.dismiss();
+    activeTextInputKeyRef.current = null;
+    setActiveTextInputKey(null);
     modeRef.current = "main";
     setMode("main");
+    const currentMenu = menuStateRef.current;
+    if (currentMenu.items.length) {
+      queueNativeAccessibilityFocus(menuItemAccessibilityKey(currentMenu.menuId, currentMenu.items[currentMenu.focusIndex], currentMenu.focusIndex));
+    }
     announceInterfaceFeedback(localization.t("overlay-closed", { name }));
     return true;
   };
 
   const toggleOverlay = (nextMode: Exclude<AppMode, "main">) => {
-    setMode((current) => {
-      const resolved = current === nextMode ? "main" : nextMode;
-      modeRef.current = resolved;
-      const key = resolved === "main" ? "overlay-closed" : "overlay-opened";
-      if (resolved === "shortcuts") {
-        setShortcutFocusIndex(0);
-      }
-      if (resolved === "chat") {
-        setChatFocusIndex(0);
-      }
-      if (resolved === "history") {
-        setHistoryIndex(0);
-      }
-      announceInterfaceFeedback(localization.t(key, { name: localization.t(`mode-${nextMode}`) }));
-      return resolved;
-    });
+    const resolved = modeRef.current === nextMode ? "main" : nextMode;
+    modeRef.current = resolved;
+    const key = resolved === "main" ? "overlay-closed" : "overlay-opened";
+    if (resolved === "shortcuts") {
+      setShortcutFocusIndex(0);
+    }
+    if (resolved === "chat") {
+      setChatFocusIndex(0);
+    }
+    if (resolved === "history") {
+      setHistoryIndex(historyBufferFocusIndex);
+    }
+    setMode(resolved);
+    announceInterfaceFeedback(localization.t(key, { name: localization.t(`mode-${nextMode}`) }));
   };
 
   const openNativeTab = (nextMode: AppMode) => {
@@ -3419,8 +3897,8 @@ export function PlayAuralApp() {
       setChatFocusIndex(0);
       focusChatInputForNativeReader();
     } else if (nextMode === "history") {
-      setHistoryIndex(0);
-      moveNativeAccessibilityFocus("history:content", 0, { force: true });
+      setHistoryIndex(historyBufferFocusIndex);
+      moveNativeAccessibilityFocus("history:buffer", 0, { force: true });
     }
 
     modeRef.current = nextMode;
@@ -3439,15 +3917,107 @@ export function PlayAuralApp() {
     }
   };
 
+  const announceHistoryBufferInfo = (buffer: BufferName) => {
+    deliverInterfaceFeedback(localization.t("main-buffer-info", {
+      count: buffers.getMessages(buffer).length,
+      name: localization.t(`buffer-name-${buffer}`),
+      status: buffers.isMuted(buffer)
+        ? localization.t("main-status-muted-suffix")
+        : "",
+    }));
+  };
+
+  const selectHistoryBuffer = (buffer: BufferName) => {
+    setHistoryBuffer(buffer);
+    setHistoryIndex(historyBufferFocusIndex);
+    announceHistoryBufferInfo(buffer);
+  };
+
+  const openHistoryBufferMenu = () => {
+    if (dialogStateRef.current || inputStateRef.current || modeRef.current !== "history") {
+      return;
+    }
+    const buttons: DialogAction[] = BUFFER_NAMES.map((buffer) => ({
+      checked: buffer === historyBuffer,
+      id: `buffer:${buffer}`,
+      onPress: () => {
+        if (dialogStateRef.current?.buttons !== buttons) {
+          return;
+        }
+        closeDialog();
+        selectHistoryBuffer(buffer);
+      },
+      text: buffer === historyBuffer
+        ? localization.t("history-buffer-menu-current", {
+            name: getHistoryBufferOptionName(buffer),
+          })
+        : getHistoryBufferOptionName(buffer),
+      variant: "secondary",
+    }));
+    buttons.push({
+      id: "cancel",
+      onPress: closeDialog,
+      text: localization.t("back"),
+      variant: "secondary",
+    });
+    openDialog({
+      buttons,
+      focusIndex: BUFFER_NAMES.indexOf(historyBuffer),
+      id: "history-buffer-selection",
+      message: "",
+      returnFocusKey: "history:buffer",
+      title: localization.t("history-buffer-menu-title"),
+    });
+  };
+
+  const toggleHistoryBufferMute = () => {
+    if (historyBufferMutedByAll) {
+      deliverInterfaceFeedback(historyMuteControlText);
+      return;
+    }
+    const nextMuted = !buffers.isDirectlyMuted(historyBuffer);
+    const mutedBuffers = new Set(buffers.getMutedBuffers());
+    if (nextMuted) {
+      mutedBuffers.add(historyBuffer);
+    } else {
+      mutedBuffers.delete(historyBuffer);
+    }
+    applyPreferenceUpdates({
+      muted_buffers: BUFFER_NAMES.filter((buffer) => mutedBuffers.has(buffer)),
+    });
+    setHistoryIndex(historyMuteFocusIndex);
+    deliverInterfaceFeedback(localization.t("main-buffer-status", {
+      name: localization.t(`buffer-name-${historyBuffer}`),
+      status: localization.t(nextMuted ? "buffer-status-muted" : "buffer-status-unmuted"),
+    }));
+  };
+
+  const activateHistoryItem = (item: HistoryFocusItem | null) => {
+    if (!item) {
+      return;
+    }
+    if (item.kind === "buffer") {
+      openHistoryBufferMenu();
+      return;
+    }
+    if (item.kind === "mute") {
+      toggleHistoryBufferMute();
+      return;
+    }
+    speakUserFocus(item.text);
+  };
+
   const activateShortcut = (shortcut: ShortcutItem | null) => {
     if (!shortcut) {
       return;
     }
+    if (shortcut.id === "help") {
+      openClientHelp("shortcut:help");
+      return;
+    }
     if (shortcut.id === "options") {
-      requestNativeMenuFocusOnNextPacket();
-      modeRef.current = "main";
+      closeOverlay();
       connection?.send({ type: "open_options" });
-      setMode("main");
       return;
     }
     if (shortcut.id === "friends") {
@@ -3463,13 +4033,14 @@ export function PlayAuralApp() {
       return;
     }
     if (shortcut.id === "list_online") {
-      requestNativeMenuFocusOnNextPacket();
-      modeRef.current = "main";
       connection?.send({ type: "list_online" });
-      setMode("main");
       return;
     }
     if (shortcut.id === "list_online_with_games") {
+      if (menuStateRef.current.menuId === "online_users") {
+        closeOverlay();
+        return;
+      }
       requestNativeMenuFocusOnNextPacket();
       modeRef.current = "main";
       connection?.send({ type: "list_online_with_games" });
@@ -3589,9 +4160,12 @@ export function PlayAuralApp() {
 
   const handlePrimaryActivate = () => {
     void audio.handleUserInteraction();
-    if (dialogState) {
-      playMenuActivateSound();
-      activateDialogButton();
+    const currentDialog = dialogStateRef.current;
+    if (currentDialog || dialogState) {
+      if (currentDialog?.buttons === dialogState?.buttons) {
+        playMenuActivateSound();
+        activateDialogButton();
+      }
       return;
     }
     if (!connected) {
@@ -3605,9 +4179,9 @@ export function PlayAuralApp() {
       return;
     }
     if (mode === "history") {
-      if (focusedHistoryMessage) {
+      if (focusedHistoryItem) {
         playMenuActivateSound();
-        speakUserFocus(focusedHistoryMessage.text);
+        activateHistoryItem(focusedHistoryItem);
       }
       return;
     }
@@ -3639,20 +4213,25 @@ export function PlayAuralApp() {
       submitInputOverlay();
       return;
     }
+    if (focusedMenuItem?.readOnly) {
+      return;
+    }
     playMenuActivateSound();
     sendMenuSelection();
   };
 
   const handleModifiedActivate = () => {
     void audio.handleUserInteraction();
-    if (!connected) {
+    if (!connected || dialogStateRef.current || inputStateRef.current || modeRef.current !== "main") {
       return;
     }
-    sendShiftEnter();
+    sendMenuContextAction();
   };
 
   const handleBoundaryJump = (target: "bottom" | "top") => {
     void audio.handleUserInteraction();
+    const currentInput = inputStateRef.current;
+    const currentMode = modeRef.current;
 
     const boundaryIndex = (length: number) => {
       if (length <= 0) {
@@ -3661,7 +4240,7 @@ export function PlayAuralApp() {
       return target === "top" ? 0 : length - 1;
     };
 
-    if (dialogState) {
+    if (dialogStateRef.current) {
       setDialogState((current) => {
         if (!current || current.buttons.length === 0) {
           return current;
@@ -3680,7 +4259,7 @@ export function PlayAuralApp() {
       return;
     }
 
-    if (inputState) {
+    if (currentInput) {
       const nextFocus: InputOverlayFocus = target === "top" ? 0 : 1;
       setInputOverlayFocus(nextFocus);
       if (nextFocus !== inputOverlayFocus) {
@@ -3688,7 +4267,7 @@ export function PlayAuralApp() {
       }
       speakUserFocus(
         nextFocus === 0
-          ? formatTextInputSpeech(localization, inputState.prompt, inputValue, { readOnly: inputState.readOnly })
+          ? formatTextInputSpeech(localization, currentInput.prompt, inputValue, { readOnly: currentInput.readOnly })
           : inputOverlayButtonText,
       );
       return;
@@ -3707,7 +4286,7 @@ export function PlayAuralApp() {
       return;
     }
 
-    if (mode === "shortcuts") {
+    if (currentMode === "shortcuts") {
       if (shortcutItems.length === 0) {
         return;
       }
@@ -3720,21 +4299,17 @@ export function PlayAuralApp() {
       return;
     }
 
-    if (mode === "history") {
-      if (historyMessages.length === 0) {
-        speakUserFocus(localization.t("history-empty"));
-        return;
-      }
-      const nextIndex = boundaryIndex(historyMessages.length);
+    if (currentMode === "history") {
+      const nextIndex = boundaryIndex(historyFocusItems.length);
       setHistoryIndex(nextIndex);
       if (nextIndex !== historyIndex) {
         playMenuMoveSound();
       }
-      speakUserFocus(historyMessages[nextIndex]?.text);
+      speakUserFocus(historyFocusItems[nextIndex]?.text);
       return;
     }
 
-    if (mode === "chat") {
+    if (currentMode === "chat") {
       if (chatFocusItems.length === 0) {
         return;
       }
@@ -3747,27 +4322,21 @@ export function PlayAuralApp() {
       return;
     }
 
-    setMenuState((previous) => {
-      if (previous.items.length === 0) {
-        return previous;
-      }
-      const nextIndex = boundaryIndex(previous.items.length);
-      if (nextIndex !== previous.focusIndex) {
-        playMenuMoveSound(previous.items[nextIndex]);
-      }
-      speakUserFocus(previous.items[nextIndex]?.text);
-      const nextState = {
-        ...previous,
-        focusIndex: nextIndex,
-      };
-      menuStateRef.current = nextState;
-      return nextState;
-    });
+    const previous = menuStateRef.current;
+    if (previous.items.length === 0) return;
+    const nextIndex = boundaryIndex(previous.items.length);
+    const nextState = { ...previous, focusIndex: nextIndex };
+    menuStateRef.current = nextState;
+    setMenuState(nextState);
+    if (nextIndex !== previous.focusIndex) playMenuMoveSound(previous.items[nextIndex]);
+    speakUserFocus(previous.items[nextIndex]?.text);
   };
 
   const handleDirectionalNavigation = (direction: "up" | "down" | "left" | "right") => {
     void audio.handleUserInteraction();
-    if (dialogState) {
+    const currentInput = inputStateRef.current;
+    const currentMode = modeRef.current;
+    if (dialogStateRef.current) {
       setDialogState((current) => {
         if (!current || current.buttons.length === 0) {
           return current;
@@ -3785,13 +4354,13 @@ export function PlayAuralApp() {
       });
       return;
     }
-    if (inputState) {
+    if (currentInput) {
       setInputOverlayFocus((current) => {
         const next: InputOverlayFocus = direction === "left" || direction === "up" ? 0 : 1;
         if (next !== current) {
           speakUserFocus(
             next === 0
-              ? formatTextInputSpeech(localization, inputState.prompt, inputValue, { readOnly: inputState.readOnly })
+              ? formatTextInputSpeech(localization, currentInput.prompt, inputValue, { readOnly: currentInput.readOnly })
               : inputOverlayButtonText,
           );
           playMenuMoveSound();
@@ -3825,7 +4394,7 @@ export function PlayAuralApp() {
       });
       return;
     }
-    if (mode === "shortcuts") {
+    if (currentMode === "shortcuts") {
       setShortcutFocusIndex((current) => {
         if (shortcutItems.length === 0) {
           return 0;
@@ -3850,13 +4419,13 @@ export function PlayAuralApp() {
       });
       return;
     }
-    if (mode === "history") {
+    if (currentMode === "history") {
       setHistoryIndex((current) => {
-        const max = Math.max(0, historyMessages.length - 1);
+        const max = Math.max(0, historyFocusItems.length - 1);
         if (direction === "left" || direction === "down") {
           const next = Math.min(max, current + 1);
           if (next !== current) {
-            speakUserFocus(historyMessages[next]?.text);
+            speakUserFocus(historyFocusItems[next]?.text);
             playMenuMoveSound();
           }
           return next;
@@ -3864,7 +4433,7 @@ export function PlayAuralApp() {
         if (direction === "right" || direction === "up") {
           const next = Math.max(0, current - 1);
           if (next !== current) {
-            speakUserFocus(historyMessages[next]?.text);
+            speakUserFocus(historyFocusItems[next]?.text);
             playMenuMoveSound();
           }
           return next;
@@ -3873,7 +4442,7 @@ export function PlayAuralApp() {
       });
       return;
     }
-    if (mode === "chat") {
+    if (currentMode === "chat") {
       setChatFocusIndex((current) => {
         if (chatFocusItems.length === 0) {
           return 0;
@@ -3898,28 +4467,21 @@ export function PlayAuralApp() {
       });
       return;
     }
-    setMenuState((previous) => {
-      if (previous.items.length === 0) {
-        return previous;
-      }
-      const nextIndex = previous.gridEnabled
-        ? nextGridIndex(previous.focusIndex, previous.items.length, previous.gridWidth, direction)
-        : nextLinearIndex(
-            previous.focusIndex,
-            previous.items.length,
-            direction === "up" || direction === "left" ? "up" : "down",
-          );
-      const nextState = {
-        ...previous,
-        focusIndex: nextIndex,
-      };
-      if (nextIndex !== previous.focusIndex) {
-        speakUserFocus(previous.items[nextIndex]?.text);
-        playMenuMoveSound(previous.items[nextIndex]);
-      }
-      menuStateRef.current = nextState;
-      return nextState;
-    });
+    const previous = menuStateRef.current;
+    if (previous.items.length === 0) return;
+    const nextIndex = previous.gridEnabled
+      ? nextGridIndex(previous.focusIndex, previous.items.length, previous.gridWidth, direction)
+      : nextLinearIndex(
+          previous.focusIndex,
+          previous.items.length,
+          direction === "up" || direction === "left" ? "up" : "down",
+        );
+    if (nextIndex === previous.focusIndex) return;
+    const nextState = { ...previous, focusIndex: nextIndex };
+    menuStateRef.current = nextState;
+    setMenuState(nextState);
+    speakUserFocus(previous.items[nextIndex]?.text);
+    playMenuMoveSound(previous.items[nextIndex]);
   };
 
   const handleRepeatLast = () => {
@@ -3929,16 +4491,58 @@ export function PlayAuralApp() {
     }
   };
 
-  const logoutAndExitIfAndroid = () => {
-    handleTerminalSessionExit(localization.t("logout-complete"), false);
+  const requestFocusedMenuDescription = useCallback(() => {
+    if (
+      !sessionEstablishedRef.current ||
+      dialogStateRef.current ||
+      inputStateRef.current ||
+      modeRef.current !== "main"
+    ) {
+      return;
+    }
+    const currentMenu = menuStateRef.current;
+    const item = currentMenu.items[currentMenu.focusIndex];
+    if (!currentMenu.menuId || typeof item?.id !== "string" || !item.id) {
+      return;
+    }
+    connectionRef.current?.send({
+      type: "menu_description",
+      menu_id: currentMenu.menuId,
+      menu_item_id: item.id,
+    });
+  }, []);
+
+  const requestLogout = () => {
+    if (logoutResponseTimerRef.current !== null) {
+      return;
+    }
+    closeDialog();
+    disableAutoReconnect();
+
+    const sent = connectionRef.current?.send({ type: "logout" }) ?? false;
+    if (!sent) {
+      handleTerminalSessionExit(localization.t("logout-complete"), false);
+      return;
+    }
+
+    const message = localization.t("logout-in-progress");
+    setStatusText(message);
+    announce(message, "system");
+    logoutResponseTimerRef.current = setTimeout(() => {
+      logoutResponseTimerRef.current = null;
+      handleTerminalSessionExit(localization.t("logout-complete"), false);
+    }, LOGOUT_RESPONSE_TIMEOUT_MS);
   };
 
   const confirmLogout = () => {
+    if (logoutResponseTimerRef.current !== null) {
+      return;
+    }
     openDialog({
       buttons: [
         {
           id: "confirm",
-          onPress: logoutAndExitIfAndroid,
+          onPress: requestLogout,
           text: localization.t("logout-confirm"),
           variant: "danger",
         },
@@ -3949,6 +4553,7 @@ export function PlayAuralApp() {
           variant: "secondary",
         },
       ],
+      focusIndex: 1,
       id: "logout-confirmation",
       message: localization.t("logout-message"),
       title: localization.t("logout-title"),
@@ -3956,33 +4561,47 @@ export function PlayAuralApp() {
   };
 
   const activateDialogButton = () => {
-    focusedDialogButton?.onPress();
+    const current = dialogStateRef.current;
+    current?.buttons[current.focusIndex]?.onPress();
+  };
+
+  const focusDialogButton = (dialog: DialogState, index: number) => {
+    const current = dialogStateRef.current;
+    const button = current?.buttons[index];
+    if (!current || current.buttons !== dialog.buttons || !button) return;
+    markNativeScreenReaderInteraction(`dialog:${current.id}:${button.id}`);
+    setDialogState({ ...current, focusIndex: index });
   };
 
   const handleSystemSwipe = (direction: "up" | "down" | "left" | "right") => {
     void audio.handleUserInteraction();
     const currentMenuState = menuStateRef.current;
-    if (dialogState) {
+    const currentDialog = dialogStateRef.current;
+    if (currentDialog) {
       if (direction === "up") {
-        const cancelButton = dialogState.buttons.find((button) => button.id === "cancel");
+        const cancelButton = currentDialog.buttons.find((button) => button.id === "cancel");
         cancelButton?.onPress();
       }
       return;
     }
     if (direction === "up") {
-      if (closeOverlay()) {
-        return;
-      }
-      if (inputState) {
+      if (inputStateRef.current) {
         cancelInputOverlay();
         return;
       }
-      if (connected && mode === "main" && currentMenuState.menuId === "turn_menu") {
+      if (closeOverlay()) {
+        return;
+      }
+      if (!connected) {
+        exitApplication();
+        return;
+      }
+      if (currentMenuState.menuId === "turn_menu") {
         playMenuActivateSound();
         openActionsMenu();
         return;
       }
-      if (connected && mode === "main" && currentMenuState.menuId === "main_menu") {
+      if (currentMenuState.menuId === "main_menu") {
         confirmLogout();
         return;
       }
@@ -3993,7 +4612,7 @@ export function PlayAuralApp() {
       );
       return;
     }
-    if (inputState) {
+    if (inputStateRef.current || !connected) {
       return;
     }
     if (direction === "right") {
@@ -4031,6 +4650,18 @@ export function PlayAuralApp() {
     };
   }, []);
 
+  useEffect(() => {
+    if (Platform.OS !== "web" || selfVoicingEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        handleSystemSwipeRef.current?.("up");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selfVoicingEnabled]);
+
   const gestures = useSelfVoicingGestures({
     enabled: selfVoicingGestureEnabled,
     globalToggleEnabled: true,
@@ -4040,6 +4671,7 @@ export function PlayAuralApp() {
     onDoubleTapHold: handleModifiedActivate,
     onSingleFingerSwipe: handleDirectionalNavigation,
     onSingleFingerSwipeHold: handleDirectionalNavigation,
+    onThreeFingerTap: requestFocusedMenuDescription,
     onThreeFingerSwipe: (direction) => {
       if (direction === "up") {
         handleBoundaryJump("top");
@@ -4107,6 +4739,17 @@ export function PlayAuralApp() {
       if ((event.key === "r" || event.key === "R") && event.ctrlKey) {
         event.preventDefault();
         handleRepeatLast();
+        return;
+      }
+      if (
+        event.key === MENU_DESCRIPTION_HARDWARE_KEY
+        && !event.altKey
+        && !event.ctrlKey
+        && !event.metaKey
+        && !event.shiftKey
+      ) {
+        event.preventDefault();
+        requestFocusedMenuDescription();
         return;
       }
       if (event.ctrlKey) {
@@ -4178,10 +4821,10 @@ export function PlayAuralApp() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [handleBoundaryJump, handleDirectionalNavigation, handleModifiedActivate, handlePrimaryActivate, handleSystemSwipe, selfVoicingKeyboardEnabled]);
+  }, [handleBoundaryJump, handleDirectionalNavigation, handleModifiedActivate, handlePrimaryActivate, handleSystemSwipe, requestFocusedMenuDescription, selfVoicingKeyboardEnabled]);
 
   useEffect(() => {
-    if (!selfVoicingEnabled) {
+    if (!storageReady || !selfVoicingEnabled) {
       return;
     }
     const focusSpeechOptions = {
@@ -4200,6 +4843,7 @@ export function PlayAuralApp() {
       tts.speakUi(focusText, focusSpeechOptions);
     }
   }, [
+    storageReady,
     selfVoicingEnabled,
     authFocusIndex,
     chatDraft,
@@ -4296,22 +4940,44 @@ export function PlayAuralApp() {
       setVoiceStatusMessage("voice-chat-not-connected", true);
       return;
     }
-    if (!voiceMicEnabled) {
-      const granted = await ensureVoiceMicrophonePermission(true);
-      if (!granted) {
-        setVoiceStatusMessage("voice-chat-mic-denied", true);
+    if (voiceMicBusyRef.current) {
+      return;
+    }
+    if (!voiceMicEnabled && voiceHostMutedRef.current) {
+      setVoiceStatusMessage("voice-chat-host-muted", true);
+      return;
+    }
+    const requestedContextId = voiceContextRef.current.contextId;
+    updateVoiceMicBusy(true);
+    try {
+      if (!voiceMicEnabled) {
+        const granted = await ensureVoiceMicrophonePermission(true);
+        if (!granted) {
+          updateVoiceMicBusy(false);
+          setVoiceStatusMessage("voice-chat-mic-denied", true);
+          return;
+        }
+        if (Platform.OS === "android") {
+          await androidForegroundService.sync({
+            message: localization.t("background-service-voice-mic"),
+            serviceType: "microphone",
+            title: localization.t("background-service-title"),
+          });
+        }
+      }
+      if (
+        voice.connectionState !== "connected"
+        || voiceContextRef.current.contextId !== requestedContextId
+      ) {
+        updateVoiceMicBusy(false);
         return;
       }
-      if (Platform.OS === "android") {
-        await androidForegroundService.sync({
-          message: localization.t("background-service-voice-mic"),
-          serviceType: "microphone",
-          title: localization.t("background-service-title"),
-        });
-      }
+      voice.setMicrophoneEnabled(!voiceMicEnabled);
+    } catch {
+      updateVoiceMicBusy(false);
+      setVoiceStatusMessage("voice-chat-mic-denied", true);
     }
-    voice.setMicrophoneEnabled(!voiceMicEnabled);
-  }, [ensureVoiceMicrophonePermission, localization, setVoiceStatusMessage, voice, voiceMicEnabled, voiceState]);
+  }, [ensureVoiceMicrophonePermission, localization, setVoiceStatusMessage, updateVoiceMicBusy, voice, voiceMicEnabled, voiceState]);
 
   const requestAuthFlow = async (
     packet: Record<string, unknown>,
@@ -4463,30 +5129,34 @@ export function PlayAuralApp() {
 
   const renderGridCell = (item: FocusableMenuItem, index: number) => (
     <Pressable
-      accessibilityActions={[
+      accessibilityActions={item.readOnly ? [] : [
         { name: "activate" },
         { name: "longpress" },
       ]}
       accessibilityLabel={item.text}
-      accessibilityRole="button"
+      accessibilityRole={item.readOnly ? "text" : "button"}
       accessible
       delayLongPress={350}
-      key={`${item.id ?? "text"}-${index}`}
+      key={menuItemAccessibilityKey(menuState.menuId, item, index)}
+      nativeID={menuItemAccessibilityKey(menuState.menuId, item, index)}
       onAccessibilityAction={(event) => {
         void audio.handleUserInteraction();
         focusMenuItemAt(index);
+        if (item.readOnly) {
+          return;
+        }
         if (event.nativeEvent.actionName === "longpress") {
           playMenuActivateSound();
-          sendShiftEnter(item);
+          sendMenuContextAction(item, index);
           return;
         }
         playMenuActivateSound();
         sendMenuSelection(item, index);
       }}
       onFocus={() => {
-        focusMenuItemAt(index);
+        if (!selfVoicingEnabledRef.current) focusMenuItemAt(index);
       }}
-      onLongPress={() => {
+      onLongPress={item.readOnly ? undefined : () => {
         handleMenuItemLongPress(item, index);
       }}
       onPress={() => {
@@ -4496,103 +5166,30 @@ export function PlayAuralApp() {
       style={[
         styles.gridMenuItem,
         index === menuState.focusIndex ? styles.gridMenuItemFocused : undefined,
-        gridCellSize !== null
-          ? {
-              borderRadius: gridCellBorderRadius,
-              borderWidth: gridCellBorderWidth,
-              height: gridCellSize,
-              maxHeight: gridCellSize,
-              maxWidth: gridCellSize,
-              minHeight: gridCellSize,
-              minWidth: gridCellSize,
-              paddingHorizontal: gridCellPadding,
-              paddingVertical: gridCellPadding,
-              width: gridCellSize,
-            }
-          : {
-              flex: 1,
-              minHeight: 32,
-            },
+        { minHeight: gridCellSize, width: gridCellSize },
       ]}
     >
-      <Text
-        allowFontScaling={false}
-        ellipsizeMode="clip"
-        numberOfLines={1}
-        style={[
-          styles.menuText,
-          styles.gridMenuText,
-          gridCellSize !== null ? { fontSize: gridTextSize, lineHeight: gridTextLineHeight } : undefined,
-        ]}
-      >
-        {getGridVisualLabel(item.text, gridCellSize)}
+      <Text style={[styles.menuText, styles.gridMenuText, localeTextDirectionStyle]}>
+        {item.text}
       </Text>
     </Pressable>
   );
 
-  const renderGridBoard = () => {
-    const board = (
-      <View
-        style={[
-          styles.gridMenuBoard,
-          gridCellSize !== null
-            ? {
-                gap: gridGap,
-                height: gridUsesVisualScroll ? undefined : gridBoardHeight ?? undefined,
-                width: gridBoardWidth ?? undefined,
-              }
-            : undefined,
-        ]}
-      >
+  const renderGridBoard = () => (
+    <BoardViewport key={menuState.menuId} contentWidth={gridBoardWidth} focusKey={focusedGridKey} nodes={accessibilityNodeRefs}>
+      <View collapsable={false} style={[styles.gridMenuBoard, { width: gridBoardWidth }]}>
         {gridRows.map((rowItems, rowIndex) => (
-          <View
-            key={`grid-row-${rowIndex}`}
-            style={[
-              styles.gridMenuRow,
-              gridCellSize !== null
-                ? {
-                    gap: gridGap,
-                    height: gridCellSize,
-                    width: gridBoardWidth ?? undefined,
-                  }
-                : { gap: gridGap },
-            ]}
-          >
+          <View key={`grid-row-${rowIndex}`} style={[styles.gridMenuRow, { gap: gridGap }]}>
             {rowItems.map((item, columnIndex) => renderGridCell(item, rowIndex * gridColumnCount + columnIndex))}
           </View>
         ))}
       </View>
-    );
-
-    if (gridUsesVisualScroll) {
-      return (
-        <ScrollView
-          contentContainerStyle={styles.gridMenuScrollContent}
-          nestedScrollEnabled
-          style={styles.gridMenuScrollArea}
-        >
-          <ScrollView
-            horizontal
-            nestedScrollEnabled
-            showsHorizontalScrollIndicator={false}
-            style={styles.gridMenuHorizontalScroll}
-          >
-            {board}
-          </ScrollView>
-        </ScrollView>
-      );
-    }
-
-    return (
-      <View style={styles.gridMenuArea}>
-        {board}
-      </View>
-    );
-  };
+    </BoardViewport>
+  );
 
   const renderMainView = () => (
     <View style={styles.panel}>
-      <Text style={styles.panelTitle}>{localization.t("mode-main")}</Text>
+      <Text style={[styles.panelTitle, localeTextDirectionStyle]}>{localization.t("mode-main")}</Text>
       <View
         onLayout={(event) => {
           const { height, width } = event.nativeEvent.layout;
@@ -4607,24 +5204,27 @@ export function PlayAuralApp() {
       {isGridMenu ? (
         renderGridBoard()
       ) : (
-        <ScrollView style={styles.scrollArea}>
+        <ScrollView {...menuScroll} style={styles.scrollArea}>
           {menuState.items.map((item, index) => (
             <Pressable
-              accessibilityActions={[
+              accessibilityActions={item.readOnly ? [] : [
                 { name: "activate" },
                 { name: "longpress" },
               ]}
               accessibilityLabel={item.text}
-              accessibilityRole="button"
+              accessibilityRole={item.readOnly ? "text" : "button"}
               accessible
               delayLongPress={350}
-              key={`${item.id ?? "text"}-${index}`}
+              key={menuItemAccessibilityKey(menuState.menuId, item, index)}
               onAccessibilityAction={(event) => {
                 void audio.handleUserInteraction();
                 focusMenuItemAt(index);
+                if (item.readOnly) {
+                  return;
+                }
                 if (event.nativeEvent.actionName === "longpress") {
                   playMenuActivateSound();
-                  sendShiftEnter(item);
+                  sendMenuContextAction(item, index);
                   return;
                 }
                 playMenuActivateSound();
@@ -4633,7 +5233,7 @@ export function PlayAuralApp() {
               onFocus={() => {
                 focusMenuItemAt(index);
               }}
-              onLongPress={() => {
+              onLongPress={item.readOnly ? undefined : () => {
                 handleMenuItemLongPress(item, index);
               }}
               onPress={() => {
@@ -4645,7 +5245,7 @@ export function PlayAuralApp() {
                 index === menuState.focusIndex ? styles.menuItemFocused : undefined,
               ]}
             >
-              <Text style={styles.menuText}>{item.text}</Text>
+              <Text style={[styles.menuText, localeTextDirectionStyle]}>{item.text}</Text>
             </Pressable>
           ))}
         </ScrollView>
@@ -4656,201 +5256,213 @@ export function PlayAuralApp() {
 
   const renderChatOverlay = () => (
     <View style={styles.panel}>
-      <Text style={styles.panelTitle}>{localization.t("mode-chat")}</Text>
-      <Text style={styles.helpText}>{localization.t("chat-input-label")}</Text>
-      <View style={chatFocusIndex === 0 ? styles.authFieldFocused : undefined}>
-        <TextInput
-          accessibilityLabel={localization.t("chat-input-label")}
-          onChangeText={setChatDraft}
-          onFocus={() => {
-            handleTextInputFocus("chat:input", () => {
-              setChatFocusIndex(0);
-            });
-          }}
-          onBlur={() => {
-            handleTextInputBlur("chat:input");
-          }}
-          onSubmitEditing={submitChat}
-          placeholder={localization.t("chat-placeholder")}
-          placeholderTextColor="#b8c7d1"
-          ref={registerAccessibilityNode("chat:input", chatInputRef)}
-          showSoftInputOnFocus
-          style={styles.input}
-          value={chatDraft}
-        />
-      </View>
-      <View style={styles.row}>
-        <Pressable
-          accessibilityLabel={localization.t("chat-send-button")}
-          accessibilityRole="button"
+      <Text style={[styles.panelTitle, localeTextDirectionStyle]}>{localization.t("mode-chat")}</Text>
+      <ScrollView {...chatScroll} style={styles.scrollArea}>
+        <Text style={[styles.helpText, localeTextDirectionStyle]}>{localization.t("chat-input-label")}</Text>
+        <View style={chatFocusIndex === 0 ? styles.authFieldFocused : undefined}>
+          <NativeTextInput
+            accessibilityLabel={localization.t("chat-input-label")}
+            onChangeText={setChatDraft}
+            onFocus={() => {
+              handleTextInputFocus("chat:input", () => {
+                setChatFocusIndex(0);
+              });
+            }}
+            onBlur={() => {
+              handleTextInputBlur("chat:input");
+            }}
+            onSubmitEditing={submitChat}
+            placeholder={localization.t("chat-placeholder")}
+            placeholderTextColor="#b8c7d1"
+            ref={registerAccessibilityNode("chat:input", chatInputRef)}
+            showSoftInputOnFocus
+            style={styles.input}
+            value={chatDraft}
+          />
+        </View>
+        <View style={styles.row}>
+          <Pressable
+            accessibilityLabel={localization.t("chat-send-button")}
+            accessibilityRole="button"
+            accessible
+            onPress={() => {
+              void audio.handleUserInteraction();
+              submitChat();
+            }}
+            onFocus={() => {
+              markNativeScreenReaderInteraction("chat:send");
+              if (sendChatFocusIndex >= 0) {
+                setChatFocusIndex(sendChatFocusIndex);
+              }
+            }}
+            ref={registerAccessibilityNode("chat:send")}
+            style={[
+              styles.button,
+              styles.chatActionButton,
+              chatFocusIndex === sendChatFocusIndex ? styles.menuItemFocused : undefined,
+            ]}
+          >
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("chat-send-button")}</Text>
+          </Pressable>
+          {voiceState === "connected" ? (
+            <Pressable
+              accessibilityLabel={localization.t("voice-chat-leave")}
+              accessibilityRole="button"
+              accessible
+              onPress={() => {
+                void audio.handleUserInteraction();
+                leaveVoiceChat();
+              }}
+              onFocus={() => {
+                markNativeScreenReaderInteraction("chat:voiceLeave");
+                if (voiceLeaveChatFocusIndex >= 0) {
+                  setChatFocusIndex(voiceLeaveChatFocusIndex);
+                }
+              }}
+              ref={registerAccessibilityNode("chat:voiceLeave")}
+              style={[
+                styles.buttonSecondary,
+                styles.chatActionButton,
+                chatFocusIndex === voiceLeaveChatFocusIndex ? styles.menuItemFocused : undefined,
+              ]}
+            >
+              <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("voice-chat-leave")}</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityLabel={
+                voiceState === "connecting"
+                  ? localization.t("voice-chat-joining")
+                  : localization.t("voice-chat-join")
+              }
+              accessibilityRole="button"
+              accessibilityState={{ disabled: voiceState === "connecting" }}
+              accessible
+              disabled={voiceState === "connecting"}
+              onPress={() => {
+                void audio.handleUserInteraction();
+                joinVoiceChat();
+              }}
+              onFocus={() => {
+                markNativeScreenReaderInteraction("chat:voiceJoin");
+                if (voiceJoinChatFocusIndex >= 0) {
+                  setChatFocusIndex(voiceJoinChatFocusIndex);
+                }
+              }}
+              ref={registerAccessibilityNode("chat:voiceJoin")}
+              style={[
+                styles.buttonSecondary,
+                styles.chatActionButton,
+                chatFocusIndex === voiceJoinChatFocusIndex ? styles.menuItemFocused : undefined,
+                voiceState === "connecting" ? styles.buttonDisabled : undefined,
+              ]}
+            >
+              <Text style={[styles.buttonText, localeTextDirectionStyle]}>
+                {voiceState === "connecting"
+                  ? localization.t("voice-chat-joining")
+                  : localization.t("voice-chat-join")}
+              </Text>
+            </Pressable>
+          )}
+          {voiceState === "connected" ? (
+            <Pressable
+              accessibilityLabel={localization.t(
+                voiceHostMuted
+                  ? "voice-chat-host-muted"
+                  : voiceMicEnabled
+                    ? "voice-chat-turn-off-mic"
+                    : "voice-chat-turn-on-mic",
+              )}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: voiceMicBusy || voiceHostMuted, selected: voiceMicEnabled }}
+              accessible
+              disabled={voiceMicBusy || voiceHostMuted}
+              onPress={() => {
+                void audio.handleUserInteraction();
+                void toggleVoiceMicrophone();
+              }}
+              onFocus={() => {
+                markNativeScreenReaderInteraction("chat:voiceMic");
+                if (voiceMicChatFocusIndex >= 0) {
+                  setChatFocusIndex(voiceMicChatFocusIndex);
+                }
+              }}
+              ref={registerAccessibilityNode("chat:voiceMic")}
+              style={[
+                styles.buttonSecondary,
+                styles.chatActionButton,
+                chatFocusIndex === voiceMicChatFocusIndex ? styles.menuItemFocused : undefined,
+                voiceMicBusy || voiceHostMuted ? styles.buttonDisabled : undefined,
+              ]}
+            >
+              <Text style={[styles.buttonText, localeTextDirectionStyle]}>
+                {localization.t(
+                  voiceHostMuted
+                    ? "voice-chat-host-muted"
+                    : voiceMicEnabled
+                      ? "voice-chat-turn-off-mic"
+                      : "voice-chat-turn-on-mic",
+                )}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityLabel={localization.t("chat-close-button")}
+            accessibilityRole="button"
+            accessible
+            onPress={() => {
+              void audio.handleUserInteraction();
+              closeOverlay();
+            }}
+            onFocus={() => {
+              markNativeScreenReaderInteraction("chat:close");
+              if (closeChatFocusIndex >= 0) {
+                setChatFocusIndex(closeChatFocusIndex);
+              }
+            }}
+            ref={registerAccessibilityNode("chat:close")}
+            style={[
+              styles.buttonSecondary,
+              styles.chatActionButton,
+              chatFocusIndex === closeChatFocusIndex ? styles.menuItemFocused : undefined,
+            ]}
+          >
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("chat-close-button")}</Text>
+          </Pressable>
+        </View>
+        <Text
+          accessibilityLabel={voiceStatusText || localization.t("voice-chat-not-connected")}
           accessible
-          onPress={() => {
-            void audio.handleUserInteraction();
-            submitChat();
-          }}
-          onFocus={() => {
-            markNativeScreenReaderInteraction("chat:send");
-            if (sendChatFocusIndex >= 0) {
-              setChatFocusIndex(sendChatFocusIndex);
-            }
-          }}
-          ref={registerAccessibilityNode("chat:send")}
-          style={[
-            styles.button,
-            styles.chatActionButton,
-            chatFocusIndex === sendChatFocusIndex ? styles.menuItemFocused : undefined,
-          ]}
+          style={[styles.helpText, localeTextDirectionStyle]}
         >
-          <Text style={styles.buttonText}>{localization.t("chat-send-button")}</Text>
-        </Pressable>
-        {voiceState === "connected" ? (
-          <Pressable
-            accessibilityLabel={localization.t("voice-chat-leave")}
-            accessibilityRole="button"
-            accessible
-            onPress={() => {
-              void audio.handleUserInteraction();
-              leaveVoiceChat();
-            }}
-            onFocus={() => {
-              markNativeScreenReaderInteraction("chat:voiceLeave");
-              if (voiceLeaveChatFocusIndex >= 0) {
-                setChatFocusIndex(voiceLeaveChatFocusIndex);
-              }
-            }}
-            ref={registerAccessibilityNode("chat:voiceLeave")}
-            style={[
-              styles.buttonSecondary,
-              styles.chatActionButton,
-              chatFocusIndex === voiceLeaveChatFocusIndex ? styles.menuItemFocused : undefined,
-            ]}
-          >
-            <Text style={styles.buttonText}>{localization.t("voice-chat-leave")}</Text>
-          </Pressable>
-        ) : (
-          <Pressable
-            accessibilityLabel={
-              voiceState === "connecting"
-                ? localization.t("voice-chat-joining")
-                : localization.t("voice-chat-join")
-            }
-            accessibilityRole="button"
-            accessibilityState={{ disabled: voiceState === "connecting" }}
-            accessible
-            disabled={voiceState === "connecting"}
-            onPress={() => {
-              void audio.handleUserInteraction();
-              joinVoiceChat();
-            }}
-            onFocus={() => {
-              markNativeScreenReaderInteraction("chat:voiceJoin");
-              if (voiceJoinChatFocusIndex >= 0) {
-                setChatFocusIndex(voiceJoinChatFocusIndex);
-              }
-            }}
-            ref={registerAccessibilityNode("chat:voiceJoin")}
-            style={[
-              styles.buttonSecondary,
-              styles.chatActionButton,
-              chatFocusIndex === voiceJoinChatFocusIndex ? styles.menuItemFocused : undefined,
-              voiceState === "connecting" ? styles.buttonDisabled : undefined,
-            ]}
-          >
-            <Text style={styles.buttonText}>
-              {voiceState === "connecting"
-                ? localization.t("voice-chat-joining")
-                : localization.t("voice-chat-join")}
-            </Text>
-          </Pressable>
-        )}
-        {voiceState === "connected" ? (
-          <Pressable
-            accessibilityLabel={localization.t(
-              voiceMicEnabled ? "voice-chat-turn-off-mic" : "voice-chat-turn-on-mic",
-            )}
-            accessibilityRole="button"
-            accessibilityState={{ selected: voiceMicEnabled }}
-            accessible
-            onPress={() => {
-              void audio.handleUserInteraction();
-              void toggleVoiceMicrophone();
-            }}
-            onFocus={() => {
-              markNativeScreenReaderInteraction("chat:voiceMic");
-              if (voiceMicChatFocusIndex >= 0) {
-                setChatFocusIndex(voiceMicChatFocusIndex);
-              }
-            }}
-            ref={registerAccessibilityNode("chat:voiceMic")}
-            style={[
-              styles.buttonSecondary,
-              styles.chatActionButton,
-              chatFocusIndex === voiceMicChatFocusIndex ? styles.menuItemFocused : undefined,
-            ]}
-          >
-            <Text style={styles.buttonText}>
-              {localization.t(voiceMicEnabled ? "voice-chat-turn-off-mic" : "voice-chat-turn-on-mic")}
-            </Text>
-          </Pressable>
-        ) : null}
-        <Pressable
-          accessibilityLabel={localization.t("chat-close-button")}
-          accessibilityRole="button"
-          accessible
-          onPress={() => {
-            void audio.handleUserInteraction();
-            closeOverlay();
-          }}
-          onFocus={() => {
-            markNativeScreenReaderInteraction("chat:close");
-            if (closeChatFocusIndex >= 0) {
-              setChatFocusIndex(closeChatFocusIndex);
-            }
-          }}
-          ref={registerAccessibilityNode("chat:close")}
-          style={[
-            styles.buttonSecondary,
-            styles.chatActionButton,
-            chatFocusIndex === closeChatFocusIndex ? styles.menuItemFocused : undefined,
-          ]}
-        >
-          <Text style={styles.buttonText}>{localization.t("chat-close-button")}</Text>
-        </Pressable>
-      </View>
-      <Text
-        accessibilityLabel={voiceStatusText || localization.t("voice-chat-not-connected")}
-        accessible
-        style={styles.helpText}
-      >
-        {voiceStatusText || localization.t("voice-chat-not-connected")}
-      </Text>
-      <ScrollView style={styles.scrollArea}>
+          {voiceStatusText || localization.t("voice-chat-not-connected")}
+        </Text>
         {chatMessages.map((item, index) => (
           <Pressable
             accessibilityLabel={item.text}
             accessibilityRole="button"
             accessible
-            key={`chat-${item.timestamp}-${index}`}
+            key={item.id}
             onFocus={() => {
-              markNativeScreenReaderInteraction(`chat:message:${index}`);
+              markNativeScreenReaderInteraction(`chat:${item.id}`);
               setChatFocusIndex(chatMessageFocusOffset + index);
             }}
             onPress={() => {
-              markNativeScreenReaderInteraction(`chat:message:${index}`);
+              markNativeScreenReaderInteraction(`chat:${item.id}`);
               setChatFocusIndex(chatMessageFocusOffset + index);
               speakUserFocus(item.text);
             }}
-            ref={registerAccessibilityNode(`chat:message:${index}`)}
+            ref={registerAccessibilityNode(`chat:${item.id}`)}
             style={[
               styles.menuItem,
               chatFocusIndex === chatMessageFocusOffset + index ? styles.menuItemFocused : undefined,
             ]}
           >
-            <Text style={styles.historyText}>{item.text}</Text>
+            <Text style={[styles.historyText, localeTextDirectionStyle]}>{item.text}</Text>
           </Pressable>
         ))}
         {chatMessages.length === 0 ? (
-          <Text style={styles.historyText}>{localization.t("chat-empty")}</Text>
+          <Text style={[styles.historyText, localeTextDirectionStyle]}>{localization.t("chat-empty")}</Text>
         ) : null}
       </ScrollView>
     </View>
@@ -4858,30 +5470,102 @@ export function PlayAuralApp() {
 
   const renderHistoryOverlay = () => (
     <View style={styles.panel}>
-      <Text style={styles.panelTitle}>{localization.t("mode-history")}</Text>
-      <Pressable
-        accessibilityLabel={focusedHistoryMessage?.text ?? localization.t("history-empty")}
-        accessibilityRole="text"
-        accessible
-        onFocus={() => {
-          markNativeScreenReaderInteraction("history:content");
-        }}
-        ref={registerAccessibilityNode("history:content")}
-      >
-        <Text style={styles.historyText}>
-          {focusedHistoryMessage?.text ?? localization.t("history-empty")}
-        </Text>
-      </Pressable>
-      <Text style={styles.helpText}>
-        {historyMessages.length ? `${historyIndex + 1} / ${historyMessages.length}` : ""}
-      </Text>
+      <Text style={[styles.panelTitle, localeTextDirectionStyle]}>{localization.t("mode-history")}</Text>
+      <ScrollView {...historyScroll} style={styles.scrollArea}>
+        <View style={styles.historyControls}>
+          <Pressable
+            accessibilityLabel={historyBufferControlText}
+            accessibilityRole="button"
+            aria-expanded={dialogState?.id === "history-buffer-selection"}
+            accessible
+            onFocus={() => {
+              markNativeScreenReaderInteraction("history:buffer");
+              setHistoryIndex(historyBufferFocusIndex);
+            }}
+            onPress={() => {
+              markNativeScreenReaderInteraction("history:buffer");
+              void audio.handleUserInteraction();
+              setHistoryIndex(historyBufferFocusIndex);
+              playMenuActivateSound();
+              openHistoryBufferMenu();
+            }}
+            ref={registerAccessibilityNode("history:buffer")}
+            style={[
+              styles.buttonSecondary,
+              styles.historyControlButton,
+              historyIndex === historyBufferFocusIndex ? styles.menuItemFocused : undefined,
+            ]}
+          >
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{historyBufferControlText}</Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel={historyMuteControlText}
+            accessibilityRole="switch"
+            aria-checked={historyBufferMuted}
+            accessible
+            onFocus={() => {
+              markNativeScreenReaderInteraction("history:mute");
+              setHistoryIndex(historyMuteFocusIndex);
+            }}
+            onPress={() => {
+              markNativeScreenReaderInteraction("history:mute");
+              void audio.handleUserInteraction();
+              setHistoryIndex(historyMuteFocusIndex);
+              playMenuActivateSound();
+              toggleHistoryBufferMute();
+            }}
+            ref={registerAccessibilityNode("history:mute")}
+            style={[
+              historyBufferMuted ? styles.button : styles.buttonSecondary,
+              styles.historyControlButton,
+              historyIndex === historyMuteFocusIndex ? styles.menuItemFocused : undefined,
+            ]}
+          >
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{historyMuteControlText}</Text>
+          </Pressable>
+        </View>
+        {historyMessages.map((item, index) => (
+          <Pressable
+            accessibilityLabel={item.text}
+            accessibilityRole="button"
+            accessible
+            key={item.id}
+            onFocus={() => {
+              markNativeScreenReaderInteraction(`history:${item.id}`);
+              setHistoryIndex(historyMessageFocusOffset + index);
+            }}
+            onPress={() => {
+              markNativeScreenReaderInteraction(`history:${item.id}`);
+              setHistoryIndex(historyMessageFocusOffset + index);
+              speakUserFocus(item.text);
+            }}
+            ref={registerAccessibilityNode(`history:${item.id}`)}
+            style={[
+              styles.menuItem,
+              historyIndex === historyMessageFocusOffset + index ? styles.menuItemFocused : undefined,
+            ]}
+          >
+            <Text style={[styles.historyText, localeTextDirectionStyle]}>{item.text}</Text>
+          </Pressable>
+        ))}
+        {historyMessages.length === 0 ? (
+          <Text
+            accessibilityLabel={historyEmptyText}
+            accessible
+            ref={registerAccessibilityNode("history:empty")}
+            style={[styles.historyText, localeTextDirectionStyle]}
+          >
+            {historyEmptyText}
+          </Text>
+        ) : null}
+      </ScrollView>
     </View>
   );
 
   const renderShortcutsOverlay = () => (
     <View style={styles.panel}>
-      <Text style={styles.panelTitle}>{localization.t("shortcuts-title")}</Text>
-      <ScrollView style={styles.scrollArea}>
+      <Text style={[styles.panelTitle, localeTextDirectionStyle]}>{localization.t("shortcuts-title")}</Text>
+      <ScrollView {...shortcutScroll} style={styles.scrollArea}>
         {shortcutItems.map((item, index) => (
           <Pressable
             accessibilityLabel={item.text}
@@ -4905,15 +5589,15 @@ export function PlayAuralApp() {
               index === shortcutFocusIndex ? styles.menuItemFocused : undefined,
             ]}
           >
-            <Text style={styles.menuText}>{item.text}</Text>
+            <Text style={[styles.menuText, localeTextDirectionStyle]}>{item.text}</Text>
           </Pressable>
         ))}
       </ScrollView>
       {currentMusic ? (
-        <Text style={styles.helpText}>{localization.t("current-music-track", { value: currentMusic })}</Text>
+        <Text style={[styles.helpText, localeTextDirectionStyle]}>{localization.t("current-music-track", { value: currentMusic })}</Text>
       ) : null}
       {currentAmbience ? (
-        <Text style={styles.helpText}>{localization.t("current-ambience-track", { value: currentAmbience })}</Text>
+        <Text style={[styles.helpText, localeTextDirectionStyle]}>{localization.t("current-ambience-track", { value: currentAmbience })}</Text>
       ) : null}
     </View>
   );
@@ -4924,24 +5608,25 @@ export function PlayAuralApp() {
     }
 
     return (
-      <View style={styles.inputOverlayScreen}>
-        <View style={styles.dialogCard}>
-          <Text style={styles.panelTitle}>{dialogState.title}</Text>
-          <Text style={styles.dialogMessage}>{dialogState.message}</Text>
+      <View accessibilityViewIsModal style={styles.inputOverlayScreen}>
+        <ScrollView {...dialogScroll} style={styles.dialogScroll} contentContainerStyle={styles.dialogCard}>
+          <Text accessibilityRole="header" style={[styles.panelTitle, localeTextDirectionStyle]}>{dialogState.title}</Text>
+          {dialogState.message ? <Text style={[styles.dialogMessage, localeTextDirectionStyle]}>{dialogState.message}</Text> : null}
           <View style={styles.dialogButtons}>
             {dialogState.buttons.map((button, index) => (
               <Pressable
                 accessibilityLabel={button.text}
-                accessibilityRole="button"
+                accessibilityRole={button.checked === undefined ? "button" : "radio"}
+                aria-checked={button.checked}
                 accessible
                 key={`${dialogState.id}-${button.id}`}
                 onFocus={() => {
-                  markNativeScreenReaderInteraction(`dialog:${dialogState.id}:${button.id}`);
-                  setDialogState((current) => current ? { ...current, focusIndex: index } : current);
+                  focusDialogButton(dialogState, index);
                 }}
                 onPress={() => {
                   void audio.handleUserInteraction();
-                  button.onPress();
+                  playMenuActivateSound();
+                  if (dialogStateRef.current?.buttons === dialogState.buttons) button.onPress();
                 }}
                 ref={registerAccessibilityNode(`dialog:${dialogState.id}:${button.id}`)}
                 style={[
@@ -4953,11 +5638,11 @@ export function PlayAuralApp() {
                   index === dialogState.focusIndex ? styles.authFocused : undefined,
                 ]}
               >
-                <Text style={styles.buttonText}>{button.text}</Text>
+                <Text style={[styles.buttonText, localeTextDirectionStyle]}>{button.text}</Text>
               </Pressable>
             ))}
           </View>
-        </View>
+        </ScrollView>
       </View>
     );
   };
@@ -4976,11 +5661,12 @@ export function PlayAuralApp() {
   };
 
   const renderAuthSwitcher = () => (
-    <View style={styles.authTabs}>
+    <View accessibilityRole="tablist" style={styles.authTabs}>
       {(["login", "register", "forgot"] as const).map((candidate) => (
         <Pressable
           accessibilityLabel={localization.t(`auth-mode-${candidate}`)}
-          accessibilityRole="button"
+          accessibilityRole="tab"
+          aria-selected={authMode === candidate}
           accessible
           key={candidate}
           onFocus={() => {
@@ -4998,30 +5684,53 @@ export function PlayAuralApp() {
             isAuthFocused(`tab-${candidate}`) ? styles.authFocused : undefined,
           ]}
         >
-          <Text style={styles.buttonText}>{localization.t(`auth-mode-${candidate}`)}</Text>
+          <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t(`auth-mode-${candidate}`)}</Text>
         </Pressable>
       ))}
           {authMode === "reset" ? (
-        <Pressable
-          ref={registerAccessibilityNode("auth:tab-reset")}
-          style={[styles.authTab, styles.authTabActive]}
-        >
-          <Text style={styles.buttonText}>{localization.t("auth-mode-reset")}</Text>
-        </Pressable>
+        <View style={[styles.authTab, styles.authTabActive]}>
+          <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-mode-reset")}</Text>
+        </View>
       ) : null}
     </View>
   );
 
+  const renderLanguageButton = () => (
+    <Pressable
+      accessibilityLabel={`${localization.t("locale")}: ${localization.getLocaleLabel(appLocale)}`}
+      accessibilityRole="button"
+      aria-disabled={!storageReady}
+      aria-expanded={dialogState?.id === "language-selection"}
+      accessible
+      disabled={!storageReady}
+      onFocus={() => focusAuthItemById("locale")}
+      onPress={() => {
+        void audio.handleUserInteraction();
+        focusAuthItemById("locale");
+        playMenuActivateSound();
+        openLanguageMenu();
+      }}
+      ref={registerAccessibilityNode("auth:locale")}
+      style={[styles.buttonSecondary, isAuthFocused("locale") ? styles.authFocused : undefined]}
+    >
+      <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("locale")}: {localization.getLocaleLabel(appLocale)}</Text>
+    </Pressable>
+  );
+
   const renderAuthCard = () => (
     <View style={styles.loginCard}>
+      <Text accessibilityRole="header" style={[styles.panelTitle, localeTextDirectionStyle]}>{localization.t("app-title")}</Text>
+      {renderLanguageButton()}
       {renderAuthSwitcher()}
 
       {authMode === "login" ? (
         <>
-          <View style={isAuthFocused("field-username") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-username") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("username")}
               autoCapitalize="none"
+              autoComplete="username"
+              autoCorrect={false}
               onChangeText={setUsername}
               onFocus={() => {
                 handleTextInputFocus("auth:field-username", () => {
@@ -5039,9 +5748,12 @@ export function PlayAuralApp() {
               value={username}
             />
           </View>
-          <View style={isAuthFocused("field-password") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-password") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("password")}
+              autoCapitalize="none"
+              autoComplete="current-password"
+              autoCorrect={false}
               onChangeText={setPassword}
               onFocus={() => {
                 handleTextInputFocus("auth:field-password", () => {
@@ -5075,10 +5787,10 @@ export function PlayAuralApp() {
               ref={registerAccessibilityNode("auth:button-connect")}
               style={[styles.button, isAuthFocused("button-connect") ? styles.authFocused : undefined]}
             >
-              <Text style={styles.buttonText}>{localization.t("auth-login-submit")}</Text>
+              <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-login-submit")}</Text>
             </Pressable>
           </View>
-          {username || password ? (
+          {hasAuthInput ? (
             <View style={styles.row}>
               <Pressable
                 accessibilityLabel={localization.t("auth-clear-account")}
@@ -5097,7 +5809,7 @@ export function PlayAuralApp() {
                   isAuthFocused("button-clear-account") ? styles.authFocused : undefined,
                 ]}
               >
-                <Text style={styles.buttonText}>{localization.t("auth-clear-account")}</Text>
+                <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-clear-account")}</Text>
               </Pressable>
             </View>
           ) : null}
@@ -5106,10 +5818,12 @@ export function PlayAuralApp() {
 
       {authMode === "register" ? (
         <>
-          <View style={isAuthFocused("field-username") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-username") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("username")}
               autoCapitalize="none"
+              autoComplete="username-new"
+              autoCorrect={false}
               onChangeText={setUsername}
               onFocus={() => {
                 handleTextInputFocus("auth:field-username", () => {
@@ -5127,10 +5841,12 @@ export function PlayAuralApp() {
               value={username}
             />
           </View>
-          <View style={isAuthFocused("field-register-email") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-register-email") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-email")}
               autoCapitalize="none"
+              autoComplete="email"
+              autoCorrect={false}
               keyboardType="email-address"
               onChangeText={setRegisterEmail}
               onFocus={() => {
@@ -5149,9 +5865,12 @@ export function PlayAuralApp() {
               value={registerEmail}
             />
           </View>
-          <View style={isAuthFocused("field-password") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-password") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("password")}
+              autoCapitalize="none"
+              autoComplete="new-password"
+              autoCorrect={false}
               onChangeText={setPassword}
               onFocus={() => {
                 handleTextInputFocus("auth:field-password", () => {
@@ -5170,9 +5889,12 @@ export function PlayAuralApp() {
               value={password}
             />
           </View>
-          <View style={isAuthFocused("field-register-confirm-password") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-register-confirm-password") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-confirm-password")}
+              autoCapitalize="none"
+              autoComplete="new-password"
+              autoCorrect={false}
               onChangeText={setRegisterConfirmPassword}
               onFocus={() => {
                 handleTextInputFocus("auth:field-register-confirm-password", () => {
@@ -5208,17 +5930,19 @@ export function PlayAuralApp() {
             ref={registerAccessibilityNode("auth:button-register")}
             style={[styles.button, isAuthFocused("button-register") ? styles.authFocused : undefined]}
           >
-            <Text style={styles.buttonText}>{localization.t("auth-register-submit")}</Text>
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-register-submit")}</Text>
           </Pressable>
         </>
       ) : null}
 
       {authMode === "forgot" ? (
         <>
-          <View style={isAuthFocused("field-forgot-email") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-forgot-email") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-email")}
               autoCapitalize="none"
+              autoComplete="email"
+              autoCorrect={false}
               keyboardType="email-address"
               onChangeText={setForgotEmail}
               onFocus={() => {
@@ -5251,17 +5975,19 @@ export function PlayAuralApp() {
             ref={registerAccessibilityNode("auth:button-forgot")}
             style={[styles.button, isAuthFocused("button-forgot") ? styles.authFocused : undefined]}
           >
-            <Text style={styles.buttonText}>{localization.t("auth-forgot-submit")}</Text>
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-forgot-submit")}</Text>
           </Pressable>
         </>
       ) : null}
 
       {authMode === "reset" ? (
         <>
-          <View style={isAuthFocused("field-reset-email") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-reset-email") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-email")}
               autoCapitalize="none"
+              autoComplete="email"
+              autoCorrect={false}
               keyboardType="email-address"
               onChangeText={setResetEmail}
               onFocus={() => {
@@ -5280,10 +6006,12 @@ export function PlayAuralApp() {
               value={resetEmail}
             />
           </View>
-          <View style={isAuthFocused("field-reset-code") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-reset-code") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-reset-code")}
               autoCapitalize="characters"
+              autoComplete="one-time-code"
+              autoCorrect={false}
               onChangeText={setResetCode}
               onFocus={() => {
                 handleTextInputFocus("auth:field-reset-code", () => {
@@ -5301,9 +6029,12 @@ export function PlayAuralApp() {
               value={resetCode}
             />
           </View>
-          <View style={isAuthFocused("field-reset-password") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-reset-password") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-new-password")}
+              autoCapitalize="none"
+              autoComplete="new-password"
+              autoCorrect={false}
               onChangeText={setResetPassword}
               onFocus={() => {
                 handleTextInputFocus("auth:field-reset-password", () => {
@@ -5322,9 +6053,12 @@ export function PlayAuralApp() {
               value={resetPassword}
             />
           </View>
-          <View style={isAuthFocused("field-reset-confirm-password") ? styles.authFieldFocused : undefined}>
-            <TextInput
+          <View style={[styles.authField, isAuthFocused("field-reset-confirm-password") ? styles.authFieldFocused : undefined]}>
+            <NativeTextInput
               accessibilityLabel={localization.t("auth-confirm-password")}
+              autoCapitalize="none"
+              autoComplete="new-password"
+              autoCorrect={false}
               onChangeText={setResetConfirmPassword}
               onFocus={() => {
                 handleTextInputFocus("auth:field-reset-confirm-password", () => {
@@ -5360,29 +6094,30 @@ export function PlayAuralApp() {
             ref={registerAccessibilityNode("auth:button-reset")}
             style={[styles.button, isAuthFocused("button-reset") ? styles.authFocused : undefined]}
           >
-            <Text style={styles.buttonText}>{localization.t("auth-reset-submit")}</Text>
+            <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-reset-submit")}</Text>
           </Pressable>
         </>
       ) : null}
 
-      {authStatusText ? <Text style={styles.helpText}>{authStatusText}</Text> : null}
+      {authStatusText ? <Text style={[styles.helpText, localeTextDirectionStyle]}>{authStatusText}</Text> : null}
       <View style={styles.row}>
         <Pressable
-          accessibilityLabel={`${localization.t("locale")}: ${localization.getLocaleLabel(appLocale)}`}
+          accessibilityLabel={localization.t("client-help")}
           accessibilityRole="button"
           accessible
           onFocus={() => {
-            focusAuthItemById("locale");
+            focusAuthItemById("help");
           }}
           onPress={() => {
             void audio.handleUserInteraction();
-            applyLocale(localization.nextLocale(appLocale));
+            focusAuthItemById("help");
+            openClientHelp("auth:help");
           }}
-          ref={registerAccessibilityNode("auth:locale")}
-          style={[styles.buttonSecondary, isAuthFocused("locale") ? styles.authFocused : undefined]}
+          ref={registerAccessibilityNode("auth:help")}
+          style={[styles.buttonSecondary, isAuthFocused("help") ? styles.authFocused : undefined]}
         >
-          <Text style={styles.buttonText}>
-            {localization.t("locale")}: {localization.getLocaleLabel(appLocale)}
+          <Text style={[styles.buttonText, localeTextDirectionStyle]}>
+            {localization.t("client-help")}
           </Text>
         </Pressable>
         <Pressable
@@ -5399,17 +6134,13 @@ export function PlayAuralApp() {
           ref={registerAccessibilityNode("auth:button-exit")}
           style={[styles.buttonDanger, isAuthFocused("button-exit") ? styles.authFocused : undefined]}
         >
-          <Text style={styles.buttonText}>{localization.t("auth-exit")}</Text>
+          <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("auth-exit")}</Text>
         </Pressable>
       </View>
     </View>
   );
 
   const renderScreenReaderOnlyControls = () => {
-    if (Platform.OS === "web" && !screenReaderEnabled && !WEB_SCREEN_READER_SUPPORT) {
-      return null;
-    }
-
     return (
       <Pressable
         accessibilityLabel={localization.t(
@@ -5432,7 +6163,7 @@ export function PlayAuralApp() {
         ref={registerAccessibilityNode("screen-reader:sv-toggle")}
         style={Platform.OS === "web" ? styles.screenReaderOnly : styles.nativeScreenReaderOnlyControl}
       >
-        <Text style={styles.nativeSelfVoicingToggleText}>
+        <Text style={[styles.nativeSelfVoicingToggleText, localeTextDirectionStyle]}>
           {localization.t(selfVoicingEnabled ? "sv-toggle-button-off" : "sv-toggle-button-on")}
         </Text>
       </Pressable>
@@ -5461,7 +6192,7 @@ export function PlayAuralApp() {
           <Pressable
             accessibilityLabel={tab.label}
             accessibilityRole="tab"
-            accessibilityState={{ selected: mode === tab.id }}
+            aria-selected={mode === tab.id}
             accessible
             key={tab.id}
             onFocus={() => {
@@ -5475,7 +6206,7 @@ export function PlayAuralApp() {
               mode === tab.id ? styles.nativeTabActive : undefined,
             ]}
           >
-            <Text style={styles.nativeTabText}>{tab.label}</Text>
+            <Text style={[styles.nativeTabText, localeTextDirectionStyle]}>{tab.label}</Text>
           </Pressable>
         ))}
       </View>
@@ -5500,17 +6231,18 @@ export function PlayAuralApp() {
         >
         {dialogState ? renderDialogOverlay() : inputState ? (
           <View style={styles.inputOverlayScreen}>
-            <View style={styles.inputOverlayCard}>
-              <Text style={styles.panelTitle}>{inputState.prompt}</Text>
+            <ScrollView {...inputScroll} style={styles.dialogScroll} contentContainerStyle={styles.inputOverlayCard}>
+              <Text style={[styles.panelTitle, localeTextDirectionStyle]}>{inputState.prompt}</Text>
               <View
                 style={[
                   styles.inputOverlayFocusRing,
                   inputOverlayFocus === 0 ? styles.authFieldFocused : undefined,
                 ]}
               >
-                <TextInput
+                <NativeTextInput
                   accessibilityLabel={inputState.prompt}
                   editable={!inputState.readOnly}
+                  key={inputState.inputId}
                   maxLength={inputState.maxLength}
                   multiline={inputState.multiline}
                   onChangeText={setInputValue}
@@ -5546,41 +6278,51 @@ export function PlayAuralApp() {
                 ref={registerAccessibilityNode("input:action")}
                 style={[styles.button, inputOverlayFocus === 1 ? styles.authFocused : undefined]}
               >
-                <Text style={styles.buttonText}>{inputOverlayButtonText}</Text>
+                <Text style={[styles.buttonText, localeTextDirectionStyle]}>{inputOverlayButtonText}</Text>
               </Pressable>
-            </View>
+            </ScrollView>
           </View>
         ) : (
           <>
             {renderNativeNavigationTabs()}
-            {!connected ? renderAuthCard() : null}
-            {renderOverlay()}
+            {!connected ? (
+              <ScrollView {...authScroll} style={styles.scrollArea} contentContainerStyle={styles.landingContent}>
+                {renderAuthCard()}
+                <Text style={[styles.subtitle, localeTextDirectionStyle]}>{statusText}</Text>
+              </ScrollView>
+            ) : renderOverlay()}
 
-            <View style={styles.footer}>
-              {selfVoicingEnabled ? (
-                <>
-                  <Text style={styles.helpText}>{localization.t("footer-gestures-line-1")}</Text>
-                  <Text style={styles.helpText}>{localization.t("footer-gestures-line-2")}</Text>
-                </>
-              ) : connected ? (
-                <Text style={styles.helpText}>{localization.t("native-mode-help")}</Text>
-              ) : null}
-              <Text style={styles.footerTitle}>{localization.t("app-title")}</Text>
-              <Text style={styles.subtitle}>{statusText}</Text>
-              <Text style={styles.subtitle}>{localization.t("client-label", { value: "Mobile" })}</Text>
-              <Text style={styles.subtitle}>{localization.t("build-label", { value: MOBILE_BUILD_STAMP })}</Text>
-            </View>
-            {Platform.OS === "web" ? (
-              <Text
-                accessibilityLiveRegion="polite"
-                key={`screen-reader-announcement-${screenReaderAnnouncement.id}`}
-                style={styles.screenReaderOnly}
-              >
-                {screenReaderAnnouncement.text}
-              </Text>
+            {connected ? (
+              <View style={styles.footer}>
+                <Text style={[styles.subtitle, styles.footerStatus, localeTextDirectionStyle]}>{statusText}</Text>
+                <Pressable
+                  accessibilityLabel={localization.t("client-help")}
+                  accessibilityRole="button"
+                  onFocus={() => markNativeScreenReaderInteraction("client:help")}
+                  onPress={() => openClientHelp("client:help")}
+                  ref={registerAccessibilityNode("client:help")}
+                  style={styles.buttonSecondary}
+                >
+                  <Text style={[styles.buttonText, localeTextDirectionStyle]}>{localization.t("client-help")}</Text>
+                </Pressable>
+              </View>
             ) : null}
           </>
         )}
+        {Platform.OS !== "ios" ? [0, 1].map((slot) => (
+          <Text
+            accessibilityLiveRegion={Platform.OS === "android" ? "polite" : undefined}
+            aria-live={Platform.OS === "web" ? "polite" : undefined}
+            key={`screen-reader-announcement-${slot}`}
+            pointerEvents="none"
+            style={[
+              Platform.OS === "web" ? styles.screenReaderOnly : styles.nativeScreenReaderAnnouncement,
+              localeTextDirectionStyle,
+            ]}
+          >
+            {screenReaderAnnouncement.id % 2 === slot ? screenReaderAnnouncement.text : ""}
+          </Text>
+        )) : null}
         </KeyboardAvoidingView>
       </AccessibilityOrderedView>
     </SafeAreaView>
@@ -5600,6 +6342,14 @@ const styles = StyleSheet.create({
     gap: 12,
     padding: 16,
   },
+  rtlText: {
+    direction: "rtl",
+    writingDirection: "rtl",
+  },
+  ltrText: {
+    direction: "ltr",
+    writingDirection: "ltr",
+  },
   screenReaderOnly: {
     height: 1,
     left: -10000,
@@ -5607,6 +6357,14 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     position: "absolute",
     top: 0,
+    width: 1,
+  },
+  nativeScreenReaderAnnouncement: {
+    bottom: 0,
+    height: 1,
+    opacity: 0.01,
+    overflow: "hidden",
+    position: "absolute",
     width: 1,
   },
   nativeScreenReaderOnlyControl: {
@@ -5642,6 +6400,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     gap: 10,
     padding: 14,
+    width: "100%",
+    maxWidth: 640,
+    alignSelf: "center",
+  },
+  landingContent: {
+    gap: 12,
+    paddingBottom: 12,
   },
   authTabs: {
     flexDirection: "row",
@@ -5651,6 +6416,10 @@ const styles = StyleSheet.create({
   authTab: {
     backgroundColor: "#32414d",
     borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "transparent",
+    minHeight: 48,
+    flexShrink: 1,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },
@@ -5659,10 +6428,15 @@ const styles = StyleSheet.create({
   },
   authFocused: {
     borderColor: "#8fe5ff",
-    borderWidth: 3,
   },
   authFieldFocused: {
     borderColor: "#8fe5ff",
+    borderRadius: 12,
+    borderWidth: 3,
+    padding: 2,
+  },
+  authField: {
+    borderColor: "transparent",
     borderRadius: 12,
     borderWidth: 3,
     padding: 2,
@@ -5691,6 +6465,9 @@ const styles = StyleSheet.create({
   button: {
     backgroundColor: "#3567e3",
     borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "transparent",
+    flexShrink: 1,
     minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
@@ -5704,6 +6481,9 @@ const styles = StyleSheet.create({
   buttonSecondary: {
     backgroundColor: "#32414d",
     borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "transparent",
+    flexShrink: 1,
     minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
@@ -5711,6 +6491,9 @@ const styles = StyleSheet.create({
   buttonDanger: {
     backgroundColor: "#a33b36",
     borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "transparent",
+    flexShrink: 1,
     minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
@@ -5742,19 +6525,21 @@ const styles = StyleSheet.create({
   scrollArea: {
     flex: 1,
   },
-  gridMenuArea: {
-    alignItems: "center",
-    flex: 1,
-    justifyContent: "center",
-    overflow: "hidden",
+  historyControls: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 10,
+    marginBottom: 10,
+  },
+  historyControlButton: {
+    flexGrow: 1,
+    flexBasis: 140,
   },
   gridMenuBoard: {
+    gap: 8,
     alignItems: "stretch",
     justifyContent: "flex-start",
     overflow: "hidden",
-  },
-  gridMenuHorizontalScroll: {
-    flexGrow: 0,
   },
   menuItem: {
     backgroundColor: "#0f141a",
@@ -5766,6 +6551,8 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   gridMenuItem: {
+    minWidth: 72,
+    padding: 4,
     alignItems: "center",
     backgroundColor: "#0f141a",
     borderColor: "#3a4a5a",
@@ -5773,7 +6560,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginBottom: 0,
     overflow: "hidden",
-    padding: 0,
   },
   gridMenuItemFocused: {
     backgroundColor: "#173044",
@@ -5783,16 +6569,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     overflow: "hidden",
   },
-  gridMenuScrollArea: {
-    flex: 1,
-  },
-  gridMenuScrollContent: {
-    alignItems: "center",
-    justifyContent: "flex-start",
-  },
   menuItemFocused: {
     borderColor: "#8fe5ff",
-    borderWidth: 3,
+    backgroundColor: "#173044",
   },
   menuText: {
     color: "#f6f7fb",
@@ -5840,6 +6619,11 @@ const styles = StyleSheet.create({
     padding: 16,
     width: "100%",
   },
+  dialogScroll: {
+    flexGrow: 0,
+    maxWidth: 640,
+    width: "100%",
+  },
   dialogMessage: {
     color: "#d8e0e6",
     fontSize: 16,
@@ -5853,16 +6637,18 @@ const styles = StyleSheet.create({
     padding: 2,
   },
   footer: {
-    gap: 2,
+    alignItems: "center",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
   },
-  footerTitle: {
-    color: "#f6f7fb",
-    fontSize: 18,
-    fontWeight: "700",
-    marginTop: 8,
+  footerStatus: {
+    flexGrow: 1,
+    flexShrink: 1,
   },
   nativeTabBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 6,
   },
   nativeTab: {
@@ -5870,9 +6656,11 @@ const styles = StyleSheet.create({
     borderColor: "#3a4a5a",
     borderRadius: 8,
     borderWidth: 2,
-    flexBasis: 0,
+    flexBasis: "auto",
     flexGrow: 1,
-    minHeight: 44,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minHeight: 48,
     paddingHorizontal: 8,
     paddingVertical: 10,
   },

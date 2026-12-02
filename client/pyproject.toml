@@ -4,21 +4,23 @@ build-backend = "hatchling.build"
 
 [project]
 name = "playaural-client"
-version = "1.0.0"
+version = "1.0.5.3"
 description = "PlayAural Game Client"
-readme = "../README.md"
 requires-python = ">=3.11"
 dependencies = [
     "wxPython>=4.2.0",
     "accessible-output2>=0.16",
     "websockets>=10.0",
-    "sound-lib>=0.2.2",
     "fluent-runtime>=0.4.0",
     "requests",
     "psutil",
     "keyring>=24.0",
     "livekit>=1.1.5",
+    # NumPy 2.4 raised its x86 baseline to x86-64-v2. Keep the official
+    # pre-2.4 wheels so the portable client still starts on older x86-64 CPUs.
+    "numpy>=1.26,<2.4",
     "sounddevice>=0.5.5",
+    "cosmos",
 ]
 
 [project.optional-dependencies]
@@ -33,3 +35,6 @@ playaural-client = "client:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
+
+[tool.uv.sources]
+cosmos = { path = "vendor/cosmos-0.3.1-cp311-abi3-win_amd64.whl" }

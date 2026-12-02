@@ -5,28 +5,47 @@ Ported from XG Legends buffer_system.lua
 """
 
 import time
-from typing import Dict, List, Set, Tuple, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 
 class BufferSystem:
     """Manages multiple message buffers for organizing game output."""
 
+    BUFFER_NAMES = ("all", "chat", "private", "game", "system", "misc")
     BUFFER_ALIASES = {
         "chats": "chat",
     }
+    DEFAULT_MAX_ITEMS_PER_BUFFER = 500
 
-    def __init__(self):
+    def __init__(self, max_items_per_buffer: int = DEFAULT_MAX_ITEMS_PER_BUFFER):
         """Initialize the buffer system."""
+        if (
+            isinstance(max_items_per_buffer, bool)
+            or not isinstance(max_items_per_buffer, int)
+            or max_items_per_buffer < 1
+        ):
+            raise ValueError("Buffer capacity must be a positive integer")
+        self.max_items_per_buffer = max_items_per_buffer
         self.buffers: Dict[str, List[Dict]] = {}  # name -> list of message items
         self.buffer_order: List[str] = []  # ordered list of buffer names
         self.current_buffer_index: int = 0  # which buffer user is viewing (0-based)
-        self.buffer_positions: Dict[str, int] = {}  # name -> position (0 = newest)
+        # None follows the live edge. An integer anchors navigation to the
+        # stable sequence of a historical item while newer items arrive.
+        self.buffer_anchors: Dict[str, Optional[int]] = {}
         self.muted_buffers: Set[str] = set()  # set of muted buffer names
+        self._next_item_sequence = 0
 
     @classmethod
-    def normalize_buffer_name(cls, name: str) -> str:
+    def normalize_buffer_name(cls, name: object) -> str:
         """Return the canonical name for a buffer."""
+        if not isinstance(name, str) or not name:
+            return "misc"
         return cls.BUFFER_ALIASES.get(name, name)
+
+    def create_default_buffers(self) -> None:
+        """Create the standard buffers in their shared client order."""
+        for name in self.BUFFER_NAMES:
+            self.create_buffer(name)
 
     def create_buffer(self, name: str) -> None:
         """
@@ -39,7 +58,7 @@ class BufferSystem:
         if name not in self.buffers:
             self.buffers[name] = []
             self.buffer_order.append(name)
-            self.buffer_positions[name] = 0
+            self.buffer_anchors[name] = None
 
     def add_item(self, buffer_name: str, text: str) -> None:
         """
@@ -55,15 +74,52 @@ class BufferSystem:
         if buffer_name not in self.buffers:
             self.create_buffer(buffer_name)
 
-        # Create message item
-        item = {"text": text, "timestamp": time.time()}
+        # Create one stable item shared by its source and the combined history.
+        self._next_item_sequence += 1
+        item = {
+            "id": f"message:{self._next_item_sequence}",
+            "sequence": self._next_item_sequence,
+            "text": text,
+            "timestamp": time.time(),
+        }
 
-        # Add to specified buffer
-        self.buffers[buffer_name].append(item)
+        # Add to the source even while it is muted so its backlog remains available.
+        self._append_item(buffer_name, item)
 
-        # Also add to "all" buffer (unless this IS the "all" buffer)
-        if buffer_name != "all" and "all" in self.buffers:
-            self.buffers["all"].append(item)
+        # Directly muted sources do not add new items to the combined view. A global
+        # All mute only suppresses output, so combined history continues accumulating.
+        if (
+            buffer_name != "all"
+            and "all" in self.buffers
+            and not self.is_muted(buffer_name)
+        ):
+            self._append_item("all", item)
+
+    def _append_item(self, buffer_name: str, item: Dict) -> None:
+        """Append one item and enforce the runtime retention limit."""
+        buffer = self.buffers[buffer_name]
+        buffer.append(item)
+        overflow = len(buffer) - self.max_items_per_buffer
+        if overflow > 0:
+            del buffer[:overflow]
+
+    def _merge_sources_into_all(self, source_names: Set[str]) -> None:
+        """Merge retained unmuted-source backlogs into All in arrival order."""
+        if "all" not in self.buffers:
+            return
+
+        items_by_id = {
+            item["id"]: item
+            for item in self.buffers["all"]
+        }
+        for source_name in source_names:
+            if source_name == "all":
+                continue
+            for item in self.buffers.get(source_name, []):
+                items_by_id[item["id"]] = item
+
+        merged = sorted(items_by_id.values(), key=lambda item: item["sequence"])
+        self.buffers["all"] = merged[-self.max_items_per_buffer :]
 
     def next_buffer(self) -> None:
         """Switch to the next buffer in the list (does not wrap)."""
@@ -100,6 +156,55 @@ class BufferSystem:
             return self.buffer_order[self.current_buffer_index]
         return ""
 
+    def _current_item_index(self, buffer_name: str) -> int:
+        """Resolve the selected item by stable identity, newest-first by default."""
+        buffer = self.buffers.get(buffer_name, [])
+        if not buffer:
+            self.buffer_anchors[buffer_name] = None
+            return -1
+
+        anchor = self.buffer_anchors.get(buffer_name)
+        if anchor is None:
+            return len(buffer) - 1
+
+        for index, item in enumerate(buffer):
+            if item.get("sequence") == anchor:
+                return index
+
+        # The selected item can disappear only when bounded retention prunes
+        # it. Fall forward to the oldest surviving item at or after its former
+        # sequence, then make that fallback the new stable anchor.
+        index = next(
+            (
+                candidate
+                for candidate, item in enumerate(buffer)
+                if isinstance(item.get("sequence"), int)
+                and item["sequence"] >= anchor
+            ),
+            len(buffer) - 1,
+        )
+        sequence = buffer[index].get("sequence")
+        self.buffer_anchors[buffer_name] = (
+            sequence if isinstance(sequence, int) else None
+        )
+        return index
+
+    def get_current_item_location(self) -> Tuple[int, int]:
+        """Return the selected chronological index and current buffer size."""
+        buffer_name = self.get_current_buffer_name()
+        if not buffer_name:
+            return (0, 0)
+        buffer = self.buffers.get(buffer_name, [])
+        index = self._current_item_index(buffer_name)
+        return (max(0, index), len(buffer))
+
+    def get_current_buffer_location(self) -> Tuple[int, int]:
+        """Return the selected buffer index and total buffer count."""
+        count = len(self.buffer_order)
+        if not count:
+            return (0, 0)
+        return (max(0, min(count - 1, self.current_buffer_index)), count)
+
     def move_in_buffer(self, direction: str) -> None:
         """
         Navigate through messages in the current buffer.
@@ -113,26 +218,30 @@ class BufferSystem:
 
         buffer = self.buffers[buffer_name]
         buffer_size = len(buffer)
-        current_position = self.buffer_positions.get(buffer_name, 0)
+        current_index = self._current_item_index(buffer_name)
 
         if direction == "older":
-            # Move back in history (increase position)
-            if current_position < buffer_size - 1:
-                self.buffer_positions[buffer_name] = current_position + 1
+            next_index = max(0, current_index - 1)
 
         elif direction == "newer":
-            # Move forward in history (decrease position)
-            if current_position > 0:
-                self.buffer_positions[buffer_name] = current_position - 1
+            next_index = min(buffer_size - 1, current_index + 1)
 
         elif direction == "oldest":
-            # Jump to oldest message
-            if buffer_size > 0:
-                self.buffer_positions[buffer_name] = buffer_size - 1
+            next_index = 0
 
         elif direction == "newest":
-            # Jump to newest message
-            self.buffer_positions[buffer_name] = 0
+            self.buffer_anchors[buffer_name] = None
+            return
+
+        else:
+            return
+
+        if buffer_size > 0:
+            self.buffer_anchors[buffer_name] = (
+                None
+                if direction == "newer" and next_index == buffer_size - 1
+                else buffer[next_index]["sequence"]
+            )
 
     def get_current_item(self) -> Optional[Dict]:
         """
@@ -146,19 +255,10 @@ class BufferSystem:
             return None
 
         buffer = self.buffers[buffer_name]
-        position = self.buffer_positions.get(buffer_name, 0)
-
-        if len(buffer) == 0:
+        if not buffer:
             return None
 
-        # Position 0 = newest (last item in array)
-        # Position increases as you go back in time
-        index = len(buffer) - 1 - position
-
-        if 0 <= index < len(buffer):
-            return buffer[index]
-
-        return None
+        return buffer[self._current_item_index(buffer_name)]
 
     def get_buffer_info(self) -> Tuple[str, int, int]:
         """
@@ -172,11 +272,12 @@ class BufferSystem:
             return ("", 0, 0)
 
         buffer = self.buffers[buffer_name]
-        position = self.buffer_positions.get(buffer_name, 0)
+        index = self._current_item_index(buffer_name)
+        position = max(0, len(buffer) - 1 - index)
 
         return (buffer_name, len(buffer), position)
 
-    def toggle_mute(self, buffer_name: str) -> None:
+    def toggle_mute(self, buffer_name: str) -> bool:
         """
         Toggle mute status for a buffer.
 
@@ -184,10 +285,33 @@ class BufferSystem:
             buffer_name: Name of buffer to mute/unmute
         """
         buffer_name = self.normalize_buffer_name(buffer_name)
+        if buffer_name != "all" and self.is_muted("all"):
+            return False
         if buffer_name in self.muted_buffers:
             self.muted_buffers.remove(buffer_name)
+            self._merge_sources_into_all({buffer_name})
         else:
             self.muted_buffers.add(buffer_name)
+        return True
+
+    def set_muted_buffers(self, buffer_names: object) -> bool:
+        """Replace direct mutes with canonical names for available buffers."""
+        next_muted = set()
+        if isinstance(buffer_names, list):
+            for buffer_name in buffer_names:
+                normalized = self.normalize_buffer_name(buffer_name)
+                if (
+                    isinstance(buffer_name, str)
+                    and (buffer_name in self.BUFFER_ALIASES or normalized in self.buffers)
+                ):
+                    next_muted.add(normalized)
+
+        previously_muted = self.muted_buffers.copy()
+        changed = next_muted != previously_muted
+        if changed:
+            self.muted_buffers = next_muted
+            self._merge_sources_into_all(previously_muted - next_muted)
+        return changed
 
     def is_muted(self, buffer_name: str) -> bool:
         """
@@ -222,6 +346,10 @@ class BufferSystem:
         """
         return self.muted_buffers.copy()
 
+    def get_muted_buffers_in_order(self) -> List[str]:
+        """Return direct mutes in stable buffer order for persistence."""
+        return [name for name in self.buffer_order if name in self.muted_buffers]
+
     def clear_buffer(self, buffer_name: str) -> None:
         """
         Clear all messages from a specific buffer.
@@ -232,10 +360,10 @@ class BufferSystem:
         buffer_name = self.normalize_buffer_name(buffer_name)
         if buffer_name in self.buffers:
             self.buffers[buffer_name] = []
-            self.buffer_positions[buffer_name] = 0
+            self.buffer_anchors[buffer_name] = None
 
     def clear_all_buffers(self) -> None:
         """Clear all messages from all buffers."""
         for buffer_name in self.buffers:
             self.buffers[buffer_name] = []
-            self.buffer_positions[buffer_name] = 0
+            self.buffer_anchors[buffer_name] = None

@@ -13,7 +13,6 @@ from ...game_utils.bot_helper import BotHelper
 from ...game_utils.poker_timer import PokerTurnTimer
 from ...messages.localization import Localization
 from ...ui.keybinds import KeybindState
-from ...users.bot import Bot
 from ...users.base import User
 from datetime import datetime
 from .bot import bot_think
@@ -144,61 +143,22 @@ class CrazyEightsGame(Game, TurnTimerMixin):
     def create_player(self, player_id: str, name: str, is_bot: bool = False) -> CrazyEightsPlayer:
         return CrazyEightsPlayer(id=player_id, name=name, is_bot=is_bot)
 
-    def broadcast_sound(self, name: str, volume: int = 100, pan: int = 0, pitch: int = 100) -> None:
-        """Suppress default system sounds that conflict with custom ones."""
-        if name in ("join.ogg", "leave.ogg"):
-            return
-        super().broadcast_sound(name, volume, pan, pitch)
-
-    def play_table_join_sound(
+    def _get_table_presence_sound(
         self,
-        player: Player | None = None,
+        event: str,
         *,
-        is_bot: bool | None = None,
-        is_spectator: bool | None = None,
-    ) -> None:
-        bot, spectator = self._table_presence_flags(
-            player,
-            is_bot=is_bot,
-            is_spectator=is_spectator,
-        )
-        if spectator:
-            super().play_table_join_sound(
-                player,
-                is_bot=bot,
-                is_spectator=spectator,
+        is_bot: bool,
+        is_spectator: bool,
+    ) -> str:
+        if is_spectator or event in {"disconnect", "reconnect"}:
+            return super()._get_table_presence_sound(
+                event,
+                is_bot=is_bot,
+                is_spectator=is_spectator,
             )
-            return
-        self.play_sound(
-            "game_crazyeights/botsit.ogg"
-            if bot
-            else "game_crazyeights/personsit.ogg"
-        )
-
-    def play_table_leave_sound(
-        self,
-        player: Player | None = None,
-        *,
-        is_bot: bool | None = None,
-        is_spectator: bool | None = None,
-    ) -> None:
-        bot, spectator = self._table_presence_flags(
-            player,
-            is_bot=is_bot,
-            is_spectator=is_spectator,
-        )
-        if spectator:
-            super().play_table_leave_sound(
-                player,
-                is_bot=bot,
-                is_spectator=spectator,
-            )
-            return
-        self.play_sound(
-            "game_crazyeights/botleave.ogg"
-            if bot
-            else "game_crazyeights/personleave.ogg"
-        )
+        actor = "bot" if is_bot else "person"
+        action = "sit" if event == "join" else "leave"
+        return f"game_crazyeights/{actor}{action}.ogg"
 
     def add_player(self, name: str, user: User) -> CrazyEightsPlayer:
         player = super().add_player(name, user)
@@ -206,17 +166,6 @@ class CrazyEightsGame(Game, TurnTimerMixin):
 
     def add_spectator(self, name: str, user: User) -> Player:
         return super().add_spectator(name, user)
-
-    def _action_add_bot(self, player: Player, bot_name: str, action_id: str) -> None:
-        bot_name = self._resolve_add_bot_name(player, bot_name)
-        if bot_name is None:
-            return
-
-        bot_user = Bot(bot_name)
-        bot_player = self.add_player(bot_name, bot_user)
-        self.broadcast_l("table-joined", buffer="game", player=bot_name)
-        self.play_table_join_sound(bot_player)
-        self.refresh_menus()
 
     def _action_remove_bot(self, player: Player, action_id: str) -> None:
         for i in range(len(self.players) - 1, -1, -1):
@@ -226,51 +175,6 @@ class CrazyEightsGame(Game, TurnTimerMixin):
                 self.remove_player(bot.id)
                 self.play_table_leave_sound(bot, is_bot=True)
                 break
-        self.refresh_menus()
-
-    def _perform_leave_game(self, player: Player) -> None:
-        if player.is_spectator:
-            # remove_spectator already broadcasts "spectator-left"
-            self.remove_spectator(player.id)
-            if self._table:
-                self._table.remove_member(player.name)
-            # Standard spectator leave sound
-            self.play_table_leave_sound(player, is_spectator=True)
-            self.refresh_menus()
-            return
-
-        if self.status == "playing" and not player.is_bot:
-            # Check if any humans remain (excluding spectators)
-            other_humans = any(not p.is_bot and not p.is_spectator and p.id != player.id for p in self.players)
-            
-            if other_humans:
-                self._replace_with_bot(player)
-                self.play_table_leave_sound(
-                    player,
-                    is_bot=False,
-                    is_spectator=False,
-                )
-                self.refresh_menus()
-                return
-
-        # Full removal logic
-        # remove_player already broadcasts "table-left"
-        self.remove_player(player.id)
-        if self.status == "waiting" and self._table:
-            self._table.remove_member(player.name)
-        
-        self.play_table_leave_sound(
-            player,
-            is_bot=player.is_bot,
-            is_spectator=False,
-        )
-
-        # Correct spectator eviction / destruction logic
-        has_humans = any(not p.is_bot and not p.is_spectator for p in self.players)
-        if not has_humans:
-            self.destroy()
-            return
-
         self.refresh_menus()
 
     # ==========================================================================
@@ -1513,11 +1417,7 @@ class CrazyEightsGame(Game, TurnTimerMixin):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot and not p.replaced_human,
-                )
+                PlayerResult.from_player(p)
                 for p in active
             ],
             custom_data={

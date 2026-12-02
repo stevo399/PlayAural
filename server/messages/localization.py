@@ -1,18 +1,44 @@
 """Localization system using Mozilla Fluent."""
 
 import json
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from babel import Locale
 from babel.core import UnknownLocaleError
+from babel.dates import format_datetime
 from fluent.runtime import FluentBundle, FluentResource
 from babel.lists import format_list
+
+from ..gender import normalize_gender
 
 
 DEFAULT_LOCALE = "en"
 PINNED_LOCALES = (DEFAULT_LOCALE, "vi")
 LOCALE_METADATA_FILENAME = "metadata.json"
+LOCALE_RESOLUTION_CACHE_SIZE = 128
+GENDER_TERM_FORMS = frozenset(
+    {
+        "subject",
+        "subject-capitalized",
+        "subject-be",
+        "subject-be-capitalized",
+        "subject-have",
+        "subject-have-capitalized",
+        "object",
+        "possessive-determiner",
+        "possessive-determiner-capitalized",
+        "possessive-pronoun",
+        "reflexive",
+    }
+)
+GENDER_TERM_CONTEXT_MAX_LENGTH = 64
+GENDER_TERM_CONTEXT_PATTERN = re.compile(
+    rf"[a-z][a-z0-9-]{{0,{GENDER_TERM_CONTEXT_MAX_LENGTH - 1}}}\Z"
+)
 
 
 @dataclass(frozen=True)
@@ -46,12 +72,28 @@ class Localization:
     _bundles: dict[str, FluentBundle] = {}
     _bundle_cache_by_dir: dict[Path, dict[str, FluentBundle]] = {}
     _locales_dir: Path | None = None
+    _available_locale_codes_cache: tuple[str, ...] | None = None
 
     @classmethod
     def init(cls, locales_dir: Path | str) -> None:
         """Initialize the localization system with a locales directory."""
         cls._locales_dir = Path(locales_dir).resolve()
         cls._bundles = cls._bundle_cache_by_dir.setdefault(cls._locales_dir, {})
+        cls.refresh_locale_catalog()
+
+    @classmethod
+    def refresh_locale_catalog(cls) -> None:
+        """Invalidate dynamically discovered locale and fallback results.
+
+        Installed locale directories are deployment configuration, not mutable
+        request data.  Keep their discovery dynamic, but scan the filesystem
+        once per initialization (or explicit refresh) instead of once for every
+        localized string.  Menu rendering can format hundreds of labels in one
+        event, so repeated directory enumeration otherwise blocks the asyncio
+        server loop.
+        """
+        cls._available_locale_codes_cache = None
+        cls._resolve_locale_from_catalog.cache_clear()
 
     @classmethod
     def preload_bundles(cls) -> None:
@@ -62,23 +104,35 @@ class Localization:
         for locale_code in cls.available_locale_codes():
             cls._get_bundle(locale_code)
 
+    @staticmethod
+    def _normalize_locale_candidate(locale: str | None) -> str:
+        """Return a normalized locale code, or an empty string if malformed."""
+        if not isinstance(locale, str):
+            return ""
+        normalized = locale.strip().replace("_", "-").lower()
+        if not normalized or "\x00" in normalized:
+            return ""
+        if any(ch in normalized for ch in ("/", "\\", ".")):
+            return ""
+        if not all(ch.isalnum() or ch == "-" for ch in normalized):
+            return ""
+        return normalized
+
     @classmethod
     def _sanitize_locale(cls, locale: str | None) -> str:
         """Return a safe normalized locale code suitable for lookup only."""
-        if not isinstance(locale, str):
-            return DEFAULT_LOCALE
-        normalized = locale.strip().replace("_", "-").lower()
-        if not normalized or "\x00" in normalized:
-            return DEFAULT_LOCALE
-        if any(ch in normalized for ch in ("/", "\\", ".")):
-            return DEFAULT_LOCALE
-        if not all(ch.isalnum() or ch == "-" for ch in normalized):
-            return DEFAULT_LOCALE
-        return normalized
+        return cls._normalize_locale_candidate(locale) or DEFAULT_LOCALE
+
+    @classmethod
+    def normalize_locale_code(cls, locale: str | None) -> str:
+        """Return a safe locale code, or an empty string when malformed."""
+        return cls._normalize_locale_candidate(locale)
 
     @classmethod
     def available_locale_codes(cls) -> list[str]:
         """Return available locale directory names in stable display order."""
+        if cls._available_locale_codes_cache is not None:
+            return list(cls._available_locale_codes_cache)
         if cls._locales_dir is None or not cls._locales_dir.exists():
             return []
         codes = sorted(
@@ -88,7 +142,17 @@ class Localization:
         )
         pinned = [code for code in PINNED_LOCALES if code in codes]
         community = [code for code in codes if code not in PINNED_LOCALES]
-        return pinned + community
+        cls._available_locale_codes_cache = tuple(pinned + community)
+        return list(cls._available_locale_codes_cache)
+
+    @classmethod
+    def official_locale_codes(cls) -> list[str]:
+        """Return installed locales marked official in their metadata."""
+        return [
+            code
+            for code in cls.available_locale_codes()
+            if cls.get_locale_metadata(code).official
+        ]
 
     @classmethod
     def _coerce_string_tuple(cls, value) -> tuple[str, ...]:
@@ -141,11 +205,27 @@ class Localization:
         cls, locale: str | None, *, fallback: str = DEFAULT_LOCALE
     ) -> str:
         """Resolve a requested locale to an installed locale code."""
-        available = set(cls.available_locale_codes())
+        requested = cls._sanitize_locale(locale)
+        fallback_code = cls._sanitize_locale(fallback)
+        return cls._resolve_locale_from_catalog(
+            requested,
+            fallback_code,
+            tuple(cls.available_locale_codes()),
+        )
+
+    @staticmethod
+    @lru_cache(maxsize=LOCALE_RESOLUTION_CACHE_SIZE)
+    def _resolve_locale_from_catalog(
+        requested: str,
+        fallback_code: str,
+        available_codes: tuple[str, ...],
+    ) -> str:
+        """Resolve against an immutable catalog with a bounded shared cache."""
+
+        available = set(available_codes)
         if not available:
             return DEFAULT_LOCALE
 
-        requested = cls._sanitize_locale(locale)
         if requested in available:
             return requested
 
@@ -153,7 +233,6 @@ class Localization:
         if language in available:
             return language
 
-        fallback_code = cls._sanitize_locale(fallback)
         if fallback_code in available:
             return fallback_code
         fallback_language = fallback_code.split("-", 1)[0]
@@ -161,7 +240,7 @@ class Localization:
             return fallback_language
         if DEFAULT_LOCALE in available:
             return DEFAULT_LOCALE
-        return sorted(available)[0]
+        return min(available)
 
     @classmethod
     def _get_bundle(cls, locale: str) -> FluentBundle:
@@ -171,13 +250,8 @@ class Localization:
                 "Localization not initialized. Call Localization.init() first."
             )
 
-        requested_locale = cls._sanitize_locale(locale)
-        if requested_locale in cls._bundles:
-            return cls._bundles[requested_locale]
-
-        actual_locale = cls.resolve_locale(requested_locale)
+        actual_locale = cls.resolve_locale(locale)
         if actual_locale in cls._bundles:
-            cls._bundles[requested_locale] = cls._bundles[actual_locale]
             return cls._bundles[actual_locale]
 
         locale_dir = cls._locales_dir / actual_locale
@@ -200,14 +274,75 @@ class Localization:
 
         # use_isolating=True matches the previous fluent_compiler default; the
         # bidi isolation characters it inserts are stripped in get().
-        bundle = FluentBundle([actual_locale], use_isolating=True)
+        bundle = FluentBundle(
+            [actual_locale],
+            use_isolating=True,
+            functions={
+                "GENDER_TERM": lambda gender, form, context="": (
+                    cls._format_gender_term(
+                        actual_locale,
+                        gender,
+                        form,
+                        context,
+                    )
+                )
+            },
+        )
         for ftl_file in ftl_files:
             bundle.add_resource(
                 FluentResource(ftl_file.read_text(encoding="utf-8"))
             )
         cls._bundles[actual_locale] = bundle
-        cls._bundles[requested_locale] = bundle
         return bundle
+
+    @classmethod
+    def _format_gender_term(
+        cls,
+        locale: str,
+        gender: object,
+        form: object,
+        context: object = "",
+    ) -> str:
+        """Render a validated grammatical form with an optional game override.
+
+        Locale authors own the actual words. A game may define, for example,
+        ``breachpoint-gender-term-subject`` and request context
+        ``"breachpoint"``; missing contextual forms fall back to the shared
+        form and missing translations fall back to English.
+        """
+        normalized_form = str(form).strip().lower()
+        if normalized_form not in GENDER_TERM_FORMS:
+            normalized_form = "subject"
+
+        normalized_context = str(context).strip().lower()
+        if not GENDER_TERM_CONTEXT_PATTERN.fullmatch(normalized_context):
+            normalized_context = ""
+
+        message_ids = []
+        if normalized_context:
+            message_ids.append(
+                f"{normalized_context}-gender-term-{normalized_form}"
+            )
+        message_ids.append(f"gender-term-{normalized_form}")
+
+        resolved_locale = cls.resolve_locale(locale)
+        locale_order = [resolved_locale]
+        if resolved_locale != DEFAULT_LOCALE:
+            locale_order.append(DEFAULT_LOCALE)
+        kwargs = {"gender": normalize_gender(gender).selector}
+        # Prefer a shared form in the listener's locale over a contextual form
+        # that exists only in English. This keeps the entire sentence in one
+        # language while still allowing English to be the final fallback.
+        for candidate_locale in locale_order:
+            for message_id in message_ids:
+                result = cls._format_from_bundle(
+                    candidate_locale,
+                    message_id,
+                    kwargs,
+                )
+                if result is not None:
+                    return result
+        return ""
 
     # Unicode bidi isolation characters that Fluent adds around variables
     _BIDI_CHARS = "\u2068\u2069"  # FIRST STRONG ISOLATE, POP DIRECTIONAL ISOLATE
@@ -275,6 +410,27 @@ class Localization:
         return message_id
 
     @classmethod
+    def format_utc_datetime(cls, locale: str, value: datetime) -> str:
+        """Render an aware instant as a readable, locale-aware UTC timestamp."""
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise ValueError("Localized timestamps require an aware datetime")
+        normalized = value.astimezone(timezone.utc).replace(microsecond=0)
+        try:
+            return format_datetime(
+                normalized,
+                format="long",
+                tzinfo=timezone.utc,
+                locale=cls._babel_locale(locale),
+            )
+        except (UnknownLocaleError, ValueError):
+            return format_datetime(
+                normalized,
+                format="long",
+                tzinfo=timezone.utc,
+                locale=DEFAULT_LOCALE,
+            )
+
+    @classmethod
     def has_message(cls, locale: str, message_id: str) -> bool:
         """Return whether a message exists in the resolved locale or English fallback."""
         try:
@@ -286,6 +442,57 @@ class Localization:
         except Exception:
             return False
         return False
+
+    @classmethod
+    def get_message_attribute_values(
+        cls,
+        locale: str,
+        message_id: str,
+        *,
+        include_fallback: bool = True,
+    ) -> tuple[str, ...]:
+        """Render a message's attributes in stable key order with fallback.
+
+        Attribute collections are useful for locale-owned extensible data such
+        as bot-name pools. A translated attribute overrides the matching
+        English attribute; omitted attributes fall back individually, while a
+        community locale may add new attributes without a code change. Callers
+        that need to exhaust locale-native data before using English can turn
+        off fallback and request the two pools separately.
+        """
+        if not isinstance(message_id, str) or not message_id or "." in message_id:
+            return ()
+        try:
+            resolved_locale = cls.resolve_locale(locale)
+            locale_order = [resolved_locale]
+            if include_fallback and resolved_locale != DEFAULT_LOCALE:
+                locale_order.append(DEFAULT_LOCALE)
+
+            attribute_names: set[str] = set()
+            for candidate_locale in locale_order:
+                bundle = cls._get_bundle(candidate_locale)
+                try:
+                    message = bundle.get_message(message_id)
+                except KeyError:
+                    message = None
+                if message is not None:
+                    attribute_names.update(message.attributes)
+
+            values: list[str] = []
+            for attribute_name in sorted(attribute_names):
+                attribute_id = f"{message_id}.{attribute_name}"
+                for candidate_locale in locale_order:
+                    value = cls._format_from_bundle(
+                        candidate_locale,
+                        attribute_id,
+                        {},
+                    )
+                    if value is not None:
+                        values.append(value)
+                        break
+            return tuple(values)
+        except Exception:
+            return ()
 
     @classmethod
     def _babel_locale(cls, locale: str) -> str:
@@ -367,6 +574,24 @@ class Localization:
             return language.get_display_name(display_locale)
         except (UnknownLocaleError, ValueError):
             return locale_code
+
+    @classmethod
+    def get_language_display_name(
+        cls, locale_code: str, display_language: str
+    ) -> str:
+        """Return a localized name for any valid language code.
+
+        Unlike ``get_available_languages()``, this is not limited to installed
+        PlayAural UI locales. It is used by data-driven features such as global
+        chat language channels.
+        """
+        normalized = cls.normalize_locale_code(locale_code)
+        if not normalized:
+            return ""
+        return cls._language_display_name(
+            normalized,
+            cls.resolve_locale(display_language),
+        )
 
     @classmethod
     def get_available_languages(

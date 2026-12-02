@@ -6,6 +6,25 @@ import {
   type RemoteParticipant,
   type RemoteTrackPublication,
 } from "livekit-client";
+import type { AppleAudioConfiguration } from "@livekit/react-native";
+import type { VoiceJoinInfoPacket } from "../network/packets";
+
+const VOICE_SETTINGS_PROTOCOL_VERSION = 1;
+const VOICE_PERSONAL_VOLUME_MIN = 10;
+const VOICE_PERSONAL_VOLUME_MAX = 100;
+const VOICE_PERSONAL_VOLUME_STEP = 10;
+const MAX_VOICE_SETTINGS_IDENTITIES = 256;
+const MAX_VOICE_IDENTITY_LENGTH = 128;
+
+type ParticipantVoiceSetting = {
+  muted: boolean;
+  volume: number;
+};
+
+type WebRemoteAudio = {
+  element: HTMLAudioElement;
+  participantId: string;
+};
 
 type NativeLiveKitModule = typeof import("@livekit/react-native");
 type VoiceBootstrapGlobal = typeof globalThis & {
@@ -14,19 +33,11 @@ type VoiceBootstrapGlobal = typeof globalThis & {
 
 export type MobileVoiceConnectionState = "connected" | "connecting" | "disconnected";
 
-export type VoiceJoinInfoPacket = {
-  context_id?: string;
-  provider?: string;
-  room?: string;
-  room_label?: string;
-  scope?: string;
-  token: string;
-  url: string;
-};
-
 type VoiceCallbacks = {
   onConnected?: () => void;
   onDisconnect?: (reason: "connection_lost") => void;
+  onJoinFailed?: () => void;
+  onMicBusy?: (busy: boolean) => void;
   onMicState?: (enabled: boolean) => void;
   onState?: (state: MobileVoiceConnectionState) => void;
   onStatus?: (messageKeyOrText: string, speak: boolean) => void;
@@ -39,13 +50,16 @@ export class MobileVoiceManager {
   private micEnabled = false;
   private micBusy = false;
   private connected = false;
-  private localDisconnectRequested = false;
   private intent = 0;
   private nativeAudioSessionStarted = false;
-  private remoteAudioElements = new Map<string, HTMLAudioElement>();
+  private lifecycleTail: Promise<void> = Promise.resolve();
+  private expectedDisconnectRooms = new WeakSet<Room>();
+  private remoteAudioElements = new Map<string, WebRemoteAudio>();
   private webAudioContainer: HTMLDivElement | null = null;
   // Voice volume: 0.1-1.0, applied to all remote audio elements
   private _voiceVolume = 0.8;
+  private hostMuted = false;
+  private participantSettings = new Map<string, ParticipantVoiceSetting>();
 
   setCallbacks(callbacks: VoiceCallbacks): void {
     this.callbacks = callbacks;
@@ -68,29 +82,38 @@ export class MobileVoiceManager {
 
   join(packet: VoiceJoinInfoPacket): void {
     const intent = this.nextIntent();
-    void this.joinInternal(packet, intent);
+    this.queueLifecycle(() => this.joinInternal(packet, intent));
   }
 
   leave(notify = true): void {
     this.nextIntent();
-    void this.leaveInternal(notify);
+    this.queueLifecycle(() => this.leaveInternal(notify));
   }
 
   setMicrophoneEnabled(enabled: boolean): void {
-    void this.setMicrophoneEnabledInternal(enabled);
+    if (this.micBusy) {
+      return;
+    }
+    if (enabled && this.hostMuted) {
+      this.callbacks.onStatus?.("voice-chat-host-muted", true);
+      return;
+    }
+    this.setMicBusy(true);
+    const intent = this.intent;
+    this.queueLifecycle(() => this.setMicrophoneEnabledInternal(enabled, intent));
   }
 
   configureIdleAudioProfile(): void {
-    void this.configureIdleAudioProfileInternal();
+    this.queueLifecycle(() => this.configureIdleAudioProfileInternal());
   }
 
   refreshAudioSession(): void {
-    void this.refreshAudioSessionInternal();
+    this.queueLifecycle(() => this.refreshAudioSessionInternal());
   }
 
   shutdown(): void {
     this.nextIntent();
-    void this.leaveInternal(false);
+    this.queueLifecycle(() => this.leaveInternal(false));
   }
 
   setVoiceVolume(volume: number): void {
@@ -98,14 +121,119 @@ export class MobileVoiceManager {
     const clamped = Number.isFinite(volume) ? Math.max(0.1, Math.min(1.0, volume)) : 0.8;
     this._voiceVolume = clamped;
     // Apply to all currently playing remote audio elements
-    this.remoteAudioElements.forEach((element) => {
-      element.volume = clamped;
+    this.applyAllParticipantVolumes();
+  }
+
+  applyVoiceSettings(payload: unknown, expectedContextId: string): boolean | null {
+    const parsed = this.parseVoiceSettings(payload);
+    if (!parsed || parsed.contextId !== expectedContextId) {
+      return null;
+    }
+    this.hostMuted = parsed.hostMuted;
+    this.participantSettings = parsed.participants;
+    this.applyAllParticipantVolumes();
+    if (this.hostMuted) {
+      this.queueLifecycle(() => this.enforceHostMute());
+    }
+    return this.hostMuted;
+  }
+
+  clearVoiceSettings(): void {
+    this.hostMuted = false;
+    this.participantSettings = new Map();
+    this.applyAllParticipantVolumes();
+  }
+
+  private parseVoiceSettings(payload: unknown): {
+    contextId: string;
+    hostMuted: boolean;
+    participants: Map<string, ParticipantVoiceSetting>;
+  } | null {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return null;
+    }
+    const raw = payload as Record<string, unknown>;
+    if (Object.keys(raw).sort().join(",") !== "context_id,host_muted,participants,type,version"
+        || raw.type !== "voice_settings"
+        || raw.version !== VOICE_SETTINGS_PROTOCOL_VERSION
+        || typeof raw.context_id !== "string"
+        || !raw.context_id.trim()
+        || raw.context_id !== raw.context_id.trim()
+        || raw.context_id.length > MAX_VOICE_IDENTITY_LENGTH
+        || typeof raw.host_muted !== "boolean"
+        || !Array.isArray(raw.participants)
+        || raw.participants.length > MAX_VOICE_SETTINGS_IDENTITIES) {
+      return null;
+    }
+    const participants = new Map<string, ParticipantVoiceSetting>();
+    for (const value of raw.participants) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return null;
+      }
+      const entry = value as Record<string, unknown>;
+      const participantId = typeof entry.participant_id === "string"
+        ? entry.participant_id.trim()
+        : "";
+      const volume = entry.volume;
+      if (Object.keys(entry).sort().join(",") !== "muted,participant_id,volume"
+          || !participantId
+          || participantId !== entry.participant_id
+          || participantId.length > MAX_VOICE_IDENTITY_LENGTH
+          || participants.has(participantId)
+          || !Number.isInteger(volume)
+          || (volume as number) < VOICE_PERSONAL_VOLUME_MIN
+          || (volume as number) > VOICE_PERSONAL_VOLUME_MAX
+          || ((volume as number) - VOICE_PERSONAL_VOLUME_MIN) % VOICE_PERSONAL_VOLUME_STEP !== 0
+          || typeof entry.muted !== "boolean") {
+        return null;
+      }
+      participants.set(participantId, {
+        muted: entry.muted,
+        volume: (volume as number) / 100,
+      });
+    }
+    return {
+      contextId: raw.context_id,
+      hostMuted: raw.host_muted,
+      participants,
+    };
+  }
+
+  private effectiveParticipantVolume(participantId: string): number {
+    const setting = this.participantSettings.get(participantId);
+    return setting?.muted ? 0 : this._voiceVolume * (setting?.volume ?? 1);
+  }
+
+  private applyAllParticipantVolumes(): void {
+    this.room?.remoteParticipants.forEach((participant) => {
+      participant.setVolume(
+        this.effectiveParticipantVolume(participant.identity),
+        Track.Source.Microphone,
+      );
     });
+    this.remoteAudioElements.forEach(({ element, participantId }) => {
+      element.volume = this.effectiveParticipantVolume(participantId);
+    });
+  }
+
+  private async enforceHostMute(): Promise<void> {
+    const room = this.room;
+    this.setMicBusy(false);
+    this.setMicState(false);
+    if (room) {
+      await room.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+    }
+    await this.applyNativeMediaAudioProfile(false).catch(() => undefined);
   }
 
   private nextIntent(): number {
     this.intent += 1;
     return this.intent;
+  }
+
+  private queueLifecycle(operation: () => Promise<void>): void {
+    const run = this.lifecycleTail.then(operation, operation);
+    this.lifecycleTail = run.catch(() => undefined);
   }
 
   private isCurrentIntent(intent: number): boolean {
@@ -122,10 +250,19 @@ export class MobileVoiceManager {
     this.callbacks.onMicState?.(enabled);
   }
 
+  private setMicBusy(busy: boolean): void {
+    if (this.micBusy === busy) {
+      return;
+    }
+    this.micBusy = busy;
+    this.callbacks.onMicBusy?.(busy);
+  }
+
   private async joinInternal(packet: VoiceJoinInfoPacket, intent: number): Promise<void> {
     if (!this.supported) {
       this.callbacks.onStatus?.("voice-chat-sdk-missing", true);
       this.setState("disconnected");
+      this.callbacks.onJoinFailed?.();
       return;
     }
 
@@ -157,73 +294,132 @@ export class MobileVoiceManager {
       }
 
       this.connected = true;
+      this.applyAllParticipantVolumes();
       this.setMicState(false);
       this.setState("connected");
       this.callbacks.onConnected?.();
-      this.callbacks.onStatus?.("voice-chat-listen-only", true);
+      this.callbacks.onStatus?.(
+        this.hostMuted ? "voice-chat-host-muted" : "voice-chat-listen-only",
+        true,
+      );
     } catch {
       await this.leaveInternal(false);
       if (this.isCurrentIntent(intent)) {
         this.callbacks.onStatus?.("voice-chat-connect-failed", true);
         this.setState("disconnected");
+        this.callbacks.onJoinFailed?.();
       }
     }
   }
 
   private bindRoomEvents(room: Room): void {
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      if (this.room !== room) {
+        return;
+      }
       if (Platform.OS === "web" && track.kind === Track.Kind.Audio) {
         this.attachWebTrack(track as Track, publication, participant);
       }
+      this.applyParticipantVolume(participant);
     });
 
     room.on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+      if (this.room !== room) {
+        return;
+      }
       if (Platform.OS === "web" && track.kind === Track.Kind.Audio) {
         this.detachWebTrack(publication);
       }
     });
 
     room.on(RoomEvent.Disconnected, () => {
-      const wasConnected = this.connected;
-      const expectedDisconnect = this.localDisconnectRequested;
-      this.connected = false;
-      this.cleanupWebAudioElements();
-      this.room = null;
-      this.setMicState(false);
-      this.setState("disconnected");
-      void this.stopNativeAudioSession().finally(() => {
-        this.configureIdleAudioProfile();
-        if (wasConnected && !expectedDisconnect) {
-          this.callbacks.onDisconnect?.("connection_lost");
-        }
-        this.localDisconnectRequested = false;
-      });
+      this.queueLifecycle(() => this.handleRoomDisconnected(room));
     });
 
     room.on(RoomEvent.MediaDevicesError, () => {
+      if (this.room !== room) {
+        return;
+      }
       this.callbacks.onStatus?.("voice-chat-mic-denied", true);
     });
   }
 
-  private async setMicrophoneEnabledInternal(enabled: boolean): Promise<void> {
-    if (!this.room || !this.connected) {
-      this.callbacks.onStatus?.("voice-chat-not-connected", true);
-      return;
-    }
-    if (this.micBusy || enabled === this.micEnabled) {
+  private async handleRoomDisconnected(room: Room): Promise<void> {
+    const expectedDisconnect = this.expectedDisconnectRooms.has(room);
+    this.expectedDisconnectRooms.delete(room);
+    if (this.room !== room) {
       return;
     }
 
-    this.micBusy = true;
+    const wasConnected = this.connected;
+    this.connected = false;
+    this.cleanupWebAudioElements();
+    this.room = null;
+    this.setMicBusy(false);
+    this.setMicState(false);
+    this.setState("disconnected");
+    await this.stopNativeAudioSession();
+    await this.configureIdleAudioProfileInternal();
+    if (wasConnected && !expectedDisconnect) {
+      this.callbacks.onDisconnect?.("connection_lost");
+    }
+  }
+
+  private async setMicrophoneEnabledInternal(
+    enabled: boolean,
+    intent: number,
+  ): Promise<void> {
     try {
-      await this.room.localParticipant.setMicrophoneEnabled(enabled);
+      if (!this.isCurrentIntent(intent)) {
+        return;
+      }
+      if (!this.room || !this.connected) {
+        this.callbacks.onStatus?.("voice-chat-not-connected", true);
+        return;
+      }
+      if (enabled === this.micEnabled) {
+        return;
+      }
+      if (enabled && this.hostMuted) {
+        this.callbacks.onStatus?.("voice-chat-host-muted", true);
+        return;
+      }
+
+      const room = this.room;
+      if (enabled) {
+        await this.applyNativeMediaAudioProfile(true);
+      }
+      if (!this.isCurrentIntent(intent) || this.room !== room) {
+        await this.applyNativeMediaAudioProfile(false);
+        return;
+      }
+
+      await room.localParticipant.setMicrophoneEnabled(enabled);
+      if (enabled && this.hostMuted) {
+        await room.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+        await this.applyNativeMediaAudioProfile(false);
+        this.callbacks.onStatus?.("voice-chat-host-muted", true);
+        return;
+      }
+      if (!this.isCurrentIntent(intent) || this.room !== room || !this.connected) {
+        if (enabled) {
+          await room.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+        }
+        await this.applyNativeMediaAudioProfile(false);
+        return;
+      }
+
+      // Reassert the media policy after WebRTC creates or removes its input
+      // track so no dependency callback can leave a call-oriented mode active.
+      await this.applyNativeMediaAudioProfile(enabled);
       this.setMicState(enabled);
       this.callbacks.onStatus?.(enabled ? "voice-chat-mic-on" : "voice-chat-mic-off", true);
     } catch {
       this.setMicState(false);
+      await this.applyNativeMediaAudioProfile(false).catch(() => undefined);
       this.callbacks.onStatus?.("voice-chat-mic-denied", true);
     } finally {
-      this.micBusy = false;
+      this.setMicBusy(false);
     }
   }
 
@@ -232,7 +428,7 @@ export class MobileVoiceManager {
     this.room = null;
 
     if (room) {
-      this.localDisconnectRequested = true;
+      this.expectedDisconnectRooms.add(room);
       try {
         await room.localParticipant.setMicrophoneEnabled(false);
       } catch {
@@ -246,6 +442,7 @@ export class MobileVoiceManager {
     }
 
     this.connected = false;
+    this.setMicBusy(false);
     this.cleanupWebAudioElements();
     await this.stopNativeAudioSession();
     await this.configureIdleAudioProfileInternal();
@@ -254,7 +451,6 @@ export class MobileVoiceManager {
     if (notify) {
       this.callbacks.onStatus?.("voice-chat-left", true);
     }
-    this.localDisconnectRequested = false;
   }
 
   private attachExistingWebTracks(room: Room): void {
@@ -291,13 +487,14 @@ export class MobileVoiceManager {
     element.controls = false;
     element.hidden = true;
     element.setAttribute("aria-hidden", "true");
-    element.volume = this._voiceVolume;
+    const participantId = participant.identity;
+    element.volume = this.effectiveParticipantVolume(participantId);
     this.ensureWebAudioContainer().appendChild(element);
     const playResult = element.play();
     if (playResult && typeof playResult.catch === "function") {
       playResult.catch(() => undefined);
     }
-    this.remoteAudioElements.set(key, element);
+    this.remoteAudioElements.set(key, { element, participantId });
   }
 
   private detachWebTrack(publication: RemoteTrackPublication): void {
@@ -305,15 +502,15 @@ export class MobileVoiceManager {
     if (!key) {
       return;
     }
-    const element = this.remoteAudioElements.get(key);
-    if (element?.parentNode) {
-      element.parentNode.removeChild(element);
+    const entry = this.remoteAudioElements.get(key);
+    if (entry?.element.parentNode) {
+      entry.element.parentNode.removeChild(entry.element);
     }
     this.remoteAudioElements.delete(key);
   }
 
   private cleanupWebAudioElements(): void {
-    this.remoteAudioElements.forEach((element) => {
+    this.remoteAudioElements.forEach(({ element }) => {
       if (element.parentNode) {
         element.parentNode.removeChild(element);
       }
@@ -337,6 +534,13 @@ export class MobileVoiceManager {
     return container;
   }
 
+  private applyParticipantVolume(participant: RemoteParticipant): void {
+    participant.setVolume(
+      this.effectiveParticipantVolume(participant.identity),
+      Track.Source.Microphone,
+    );
+  }
+
   private getNativeLiveKitModule(): NativeLiveKitModule | null {
     if (Platform.OS === "web") {
       return null;
@@ -357,7 +561,7 @@ export class MobileVoiceManager {
       return;
     }
 
-    await liveKitNative.AudioSession.configureAudio(this.getNativeAudioConfiguration(liveKitNative));
+    await this.applyNativeMediaAudioProfile(false, liveKitNative);
     await liveKitNative.AudioSession.startAudioSession();
     this.nativeAudioSessionStarted = true;
   }
@@ -382,7 +586,7 @@ export class MobileVoiceManager {
     }
 
     try {
-      await liveKitNative.AudioSession.configureAudio(this.getNativeAudioConfiguration(liveKitNative));
+      await this.applyNativeMediaAudioProfile(this.micEnabled, liveKitNative);
       await liveKitNative.AudioSession.startAudioSession();
       this.nativeAudioSessionStarted = true;
     } catch {
@@ -397,43 +601,79 @@ export class MobileVoiceManager {
     }
 
     try {
-      await liveKitNative.AudioSession.configureAudio({
-        android: {
-          audioTypeOptions: this.getAndroidMediaVoiceAudioOptions(liveKitNative),
-        },
-      });
+      await this.applyNativeMediaAudioProfile(false, liveKitNative);
     } catch {
       // Ignore idle-profile restore failures; they should not block gameplay audio.
     }
   }
 
-  private getNativeAudioConfiguration(liveKitNative: NativeLiveKitModule) {
-    const preferredOutputList: Array<"bluetooth" | "headset" | "speaker" | "earpiece"> = [
-      "bluetooth",
-      "headset",
-      "speaker",
-      "earpiece",
-    ];
-    const defaultOutput: "speaker" = "speaker";
-
-    return {
-      android: {
-        preferredOutputList,
-        // Keep LiveKit on Android's media route so microphone use does not collapse game audio to mono.
-        audioTypeOptions: this.getAndroidMediaVoiceAudioOptions(liveKitNative),
-      },
-      ios: {
-        defaultOutput,
-      },
-    };
+  private async applyNativeMediaAudioProfile(
+    microphoneEnabled: boolean,
+    liveKitNative = this.getNativeLiveKitModule(),
+  ): Promise<void> {
+    if (!liveKitNative || Platform.OS === "web") {
+      return;
+    }
+    if (Platform.OS === "android") {
+      await liveKitNative.AudioSession.configureAudio({
+        android: {
+          // MODE_NORMAL delegates wired/Bluetooth/speaker selection to
+          // Android. Supplying a preferred-output list would reintroduce
+          // call-style device routing through LiveKit's AudioSwitch layer.
+          audioTypeOptions: this.getAndroidMediaVoiceAudioOptions(liveKitNative),
+        },
+      });
+      return;
+    }
+    if (Platform.OS === "ios") {
+      await liveKitNative.AudioSession.setAppleAudioConfiguration(
+        this.getAppleMediaVoiceAudioOptions(microphoneEnabled),
+      );
+    }
   }
 
   private getAndroidMediaVoiceAudioOptions(liveKitNative: NativeLiveKitModule) {
     return {
       ...liveKitNative.AndroidAudioTypePresets.media,
-      audioAttributesContentType: "speech" as const,
+      // Pin every field that distinguishes media from call routing so an
+      // upstream preset change cannot silently opt PlayAural into mono voice.
+      audioMode: "normal" as const,
+      audioStreamType: "music" as const,
+      audioAttributesUsageType: "media" as const,
+      audioAttributesContentType: "music" as const,
       audioFocusMode: "gainTransientMayDuck" as const,
       manageAudioFocus: false,
+      forceHandleAudioRouting: false,
+    };
+  }
+
+  private getAppleMediaVoiceAudioOptions(
+    microphoneEnabled: boolean,
+  ): AppleAudioConfiguration {
+    if (microphoneEnabled) {
+      // Recording requires playAndRecord, but the default mode deliberately
+      // avoids voiceChat/videoChat processing and preserves media fidelity.
+      return {
+        audioCategory: "playAndRecord",
+        audioCategoryOptions: [
+          "allowAirPlay",
+          // Keep Bluetooth on stereo A2DP. Enabling the HFP option gives the
+          // mono hands-free route priority whenever microphone input is used.
+          "allowBluetoothA2DP",
+          "defaultToSpeaker",
+          "mixWithOthers",
+        ],
+        audioMode: "default",
+      };
+    }
+    return {
+      audioCategory: "playback",
+      audioCategoryOptions: [
+        "allowAirPlay",
+        "allowBluetoothA2DP",
+        "mixWithOthers",
+      ],
+      audioMode: "default",
     };
   }
 }

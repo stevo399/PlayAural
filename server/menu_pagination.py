@@ -50,19 +50,19 @@ def clamp_page(page: int, total: int, page_size: int) -> int:
 
 def page_for_selection(
     selection_id: str,
-    current_page: int,
-    page_count: int,
+    current_page: object,
+    page_count: object,
 ) -> int | None:
     """Resolve a pagination control id into the page it should display."""
     if selection_id not in MENU_PAGE_IDS:
         return None
     try:
         safe_current = int(current_page)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         safe_current = 1
     try:
         safe_count = max(1, int(page_count))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         safe_count = 1
 
     safe_current = min(max(1, safe_current), safe_count)
@@ -82,6 +82,11 @@ def page_for_selection(
 def is_page_refresh(selection_id: str) -> bool:
     """Return True when the pagination action is a manual refresh request."""
     return selection_id == MENU_PAGE_REFRESH
+
+
+def announce_page_refresh(user: Any) -> None:
+    """Speak transient refresh feedback without polluting message history."""
+    user.speak_l("menu-list-refreshed", buffer="system", history=False)
 
 
 def is_page_navigation(selection_id: str) -> bool:

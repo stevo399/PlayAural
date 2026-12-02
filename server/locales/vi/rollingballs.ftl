@@ -81,7 +81,7 @@ rb-you-reshuffle = Bạn xáo { $count } quả bóng đầu ống. { $penalty ->
 rb-player-reshuffles = { $player } xáo { $count } quả bóng đầu ống. { $penalty ->
     [0] { $player } không bị phạt điểm
    *[other] { $player } bị trừ { $penalty } điểm
-}; hiện họ có { $score } điểm và còn { $remaining } lần xáo.
+}; hiện { GENDER_TERM($player_gender, "subject-have") } { $score } điểm và còn { $remaining } lần xáo.
 rb-you-reshuffle-brief = Bạn xáo { $count } bóng; phạt { $penalty }, điểm { $score }, còn { $remaining } lần.
 rb-player-reshuffles-brief = { $player } xáo { $count } bóng; phạt { $penalty }, điểm { $score }, còn { $remaining } lần.
 
@@ -154,7 +154,6 @@ rb-error-invalid-ball-packs = Lựa chọn hiện có { $count } { $count ->
 }. Hãy bỏ các bộ này trước khi bắt đầu.
 
 # Bộ bóng
-rb-pack-all = Trộn tất cả bộ bóng
 rb-pack-international = Vòng quanh thế giới
 rb-pack-vietnam = Hành trình Việt Nam
 

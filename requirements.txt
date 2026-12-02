@@ -9,15 +9,21 @@ fluent-runtime>=0.4.0
 babel>=2.14
 openskill>=6.1.3
 argon2-cffi>=23.1
+livekit-api>=1.2.1,<2
 
 # ── Desktop Client ───────────────────────────────────────────────────────────
 wxPython>=4.2.0
 accessible-output2>=0.16
-sound-lib>=0.2.2
+# Cosmos audio engine (miniaudio + Steam Audio HRTF); built from cosmos/ and
+# shipped prebuilt in client/vendor/. Windows only.
+client/vendor/cosmos-0.3.1-cp311-abi3-win_amd64.whl; sys_platform == "win32"
 requests
 psutil
 keyring>=24.0
 livekit>=1.1.5
+# NumPy 2.4 raised its x86 baseline to x86-64-v2. Keep the official
+# pre-2.4 wheels so portable desktop builds support older x86-64 CPUs.
+numpy>=1.26,<2.4
 sounddevice>=0.5.5
 
 # ── Development / Testing ────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ import type { ClientPacket, ServerPacket } from "./packets";
 import { clientAuthMetadata } from "./clientInfo";
 
 type ConnectionHandlers = {
+  onConnecting?: () => void;
   onClose?: (reason?: string) => void;
   onError?: (message: string) => void;
   onOpen?: () => void;
@@ -17,8 +18,16 @@ export class PlayAuralConnection {
 
   connect(serverUrl: string, username: string, password: string, version: string): void {
     this.disconnect();
+    this.handlers.onConnecting?.();
 
-    const socket = new WebSocket(serverUrl);
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(serverUrl);
+    } catch {
+      this.handlers.onError?.("Connection error.");
+      this.handlers.onClose?.();
+      return;
+    }
     this.socket = socket;
 
     socket.onopen = () => {
@@ -103,11 +112,17 @@ export class PlayAuralConnection {
     });
   }
 
-  send(packet: ClientPacket): void {
+  send(packet: ClientPacket): boolean {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
-    this.socket.send(JSON.stringify(packet));
+    try {
+      this.socket.send(JSON.stringify(packet));
+      return true;
+    } catch {
+      this.handlers.onError?.("Connection error.");
+      return false;
+    }
   }
 
   requestTemporary(

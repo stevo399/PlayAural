@@ -13,7 +13,7 @@ from ..base import Game, Player, GameOptions
 from ..registry import register_game
 from ...game_utils.actions import Action, ActionSet, Visibility
 from ...game_utils.bot_helper import BotHelper
-from ...game_utils.dice import DiceSet
+from ...game_utils.dice import DiceSet, random_dice_throw_sound
 from ...game_utils.game_result import GameResult, PlayerResult
 from ...game_utils.options import IntOption, option_field
 from ...messages.localization import Localization
@@ -1097,7 +1097,7 @@ class FarkleGame(Game):
             brief_others_key="farkle-player-rolls-brief",
             count=num_dice,
         )
-        self.play_sound("game_pig/roll.ogg")
+        self.play_sound(random_dice_throw_sound())
 
         # Jolt bot to pause before next action
         BotHelper.jolt_bot(player, ticks=random.randint(10, 20))
@@ -1581,21 +1581,23 @@ class FarkleGame(Game):
 
         winner = sorted_players[0] if sorted_players else None
         winner_farkle: FarklePlayer = winner  # type: ignore
+        winner_ids = [
+            player.id
+            for player in sorted_players
+            if winner_farkle and player.score == winner_farkle.score  # type: ignore
+        ]
 
         return GameResult(
             game_type=self.get_type(),
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot and not p.replaced_human,
-                )
+                PlayerResult.from_player(p)
                 for p in self.get_active_players()
             ],
             custom_data={
                 "winner_name": winner.name if winner else None,
+                "winner_ids": winner_ids,
                 "winner_score": winner_farkle.score if winner_farkle else 0,
                 "final_scores": final_scores,
                 "player_stats": player_stats,

@@ -11,6 +11,7 @@ class PacketType(Enum):
     # Client to server
     AUTHORIZE = "authorize"
     MENU = "menu"
+    MENU_DESCRIPTION = "menu_description"
     KEYBIND = "keybind"
     ESCAPE = "escape"
     EDITBOX = "editbox"
@@ -19,13 +20,10 @@ class PacketType(Enum):
     # Server to client
     AUTHORIZE_SUCCESS = "authorize_success"
     SPEAK = "speak"
-    PLAY_SOUND = "play_sound"
-    PLAY_MUSIC = "play_music"
-    STOP_MUSIC = "stop_music"
-    PLAY_AMBIENCE = "play_ambience"
-    STOP_AMBIENCE = "stop_ambience"
+    AUDIO = "audio"
     MENU_RESPONSE = "menu"
     REQUEST_INPUT = "request_input"
+    REMOVE_EDITBOX = "remove_editbox"
     CLEAR_UI = "clear_ui"
     DISCONNECT = "disconnect"
     TABLE_CREATE = "table_create"

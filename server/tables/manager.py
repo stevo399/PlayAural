@@ -1,6 +1,7 @@
 """Table manager for tracking all active tables."""
 
 from typing import TYPE_CHECKING, Any
+import logging
 import uuid
 
 from .table import Table
@@ -22,8 +23,10 @@ class TableManager:
         game_type: str,
         host_username: str,
         host_user: "User",
+        *,
+        saved_state: dict[str, Any] | None = None,
     ) -> Table:
-        """Create a new table."""
+        """Create a new table, applying validated saved state before exposure."""
         table_id = str(uuid.uuid4())[:8]
         while table_id in self._tables:
             table_id = str(uuid.uuid4())[:8]
@@ -32,6 +35,8 @@ class TableManager:
             game_type=game_type,
             host=host_username,
         )
+        if saved_state is not None:
+            table.restore_saved_state(saved_state)
         table._manager = self
         table._server = self._server
         if self._server:
@@ -80,7 +85,13 @@ class TableManager:
     def on_tick(self) -> None:
         """Tick all active tables."""
         for table in list(self._tables.values()):
-            table.on_tick()
+            # One table's failure must not cost every later table its tick.
+            try:
+                table.on_tick()
+            except Exception as e:
+                logging.error(
+                    f"Error in tick for table {table.table_id}: {e}", exc_info=True
+                )
 
     def flush_menus(self) -> None:
         """Flush pending menu refreshes for every table's game.

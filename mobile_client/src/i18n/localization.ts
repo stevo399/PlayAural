@@ -6,6 +6,7 @@ import {
 } from "./localeCatalogs";
 
 export type { MobileLocale };
+export type TextDirection = "ltr" | "rtl";
 
 type Catalog = Record<string, string>;
 const MESSAGE_ALIASES: Record<string, string> = {
@@ -63,11 +64,9 @@ export class MobileLocalization {
     return metadata.nativeName;
   }
 
-  nextLocale(locale: string | undefined = this.locale): MobileLocale {
-    const locales = this.getAvailableLocales();
-    const current = this.resolveLocale(locale);
-    const currentIndex = locales.indexOf(current);
-    return locales[(currentIndex + 1) % locales.length] ?? DEFAULT_LOCALE;
+  getTextDirection(locale: string | undefined = this.locale): TextDirection {
+    const resolved = this.resolveLocale(locale);
+    return LOCALE_METADATA[resolved].direction;
   }
 
   has(key: string): boolean {

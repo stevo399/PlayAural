@@ -1459,7 +1459,10 @@ class TienLenGame(Game, TurnTimerMixin):
         if listener.id == actor.id:
             user.speak_l(self_key, buffer="game", **kwargs)
         else:
-            user.speak_l(other_key, buffer="game", player=actor.name, **kwargs)
+            payload = self._resolve_broadcast_kwargs(
+                user.locale, {"player": actor, **kwargs}
+            )
+            user.speak_l(other_key, buffer="game", **payload)
 
     def _broadcast_play(self, player: TienLenPlayer, combo: TienLenCombo) -> None:
         for table_player in self.players:
@@ -1793,11 +1796,7 @@ class TienLenGame(Game, TurnTimerMixin):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=player.id,
-                    player_name=player.name,
-                    is_bot=player.is_bot and not player.replaced_human,
-                )
+                PlayerResult.from_player(player)
                 for player in active_players
             ],
             custom_data={

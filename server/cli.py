@@ -60,20 +60,51 @@ try:
     # Try direct imports first (script execution)
     from messages.localization import Localization  # noqa: E402
     from games.registry import GameRegistry, get_game_class  # noqa: E402
-    from games.base import Game, BOT_NAMES  # noqa: E402
-    from users.base import User, generate_uuid  # noqa: E402
+    from games.base import Game  # noqa: E402
+    from game_utils.bot_names import get_localized_bot_name_pool  # noqa: E402
+    from audio import AudioCommand  # noqa: E402
+    from users.base import MenuItem, User, generate_uuid  # noqa: E402
     from users.bot import Bot  # noqa: E402
 except ImportError:
     # Fallback to package imports (module execution)
     HAS_SERVER_PACKAGE = True
     from server.messages.localization import Localization  # noqa: E402
     from server.games.registry import GameRegistry, get_game_class  # noqa: E402
-    from server.games.base import Game, BOT_NAMES  # noqa: E402
-    from server.users.base import User, generate_uuid  # noqa: E402
+    from server.games.base import Game  # noqa: E402
+    from server.game_utils.bot_names import get_localized_bot_name_pool  # noqa: E402
+    from server.audio import AudioCommand  # noqa: E402
+    from server.users.base import MenuItem, User, generate_uuid  # noqa: E402
     from server.users.bot import Bot  # noqa: E402
+
+if HAS_SERVER_PACKAGE:
+    from server.users.roles import (  # noqa: E402
+        USER_ROLE_TRUST_LEVELS,
+        user_role_name,
+    )
+else:
+    from users.roles import USER_ROLE_TRUST_LEVELS, user_role_name  # noqa: E402
 
 # Ensure localization is initialized for standalone CLI use (idempotent).
 Localization.init(_MODULE_DIR / "locales")
+
+
+def _render_captured_menu_items(user: User, items: list) -> list[str]:
+    """Render CLI-captured rows through the same hint policy as clients."""
+    show_descriptions = user.preferences.show_menu_hints
+    item_texts: list[str] = []
+    for item in items:
+        if isinstance(item, MenuItem):
+            item_texts.append(
+                item.display_text(
+                    user.locale,
+                    show_description=show_descriptions,
+                )
+            )
+        elif isinstance(item, dict):
+            item_texts.append(item.get("text", str(item)))
+        else:
+            item_texts.append(str(item))
+    return item_texts
 
 
 @dataclass
@@ -114,37 +145,21 @@ class SpectatorUser(User):
         if not self._quiet and not self._json_mode:
             print(f"  {text}")
 
-    def speak(self, text: str, buffer: str = "misc") -> None:
+    def speak(
+        self,
+        text: str,
+        buffer: str = "misc",
+        *,
+        history: bool = True,
+    ) -> None:
         self._log(text)
 
-    def play_sound(
-        self, name: str, volume: int = 100, pan: int = 0, pitch: int = 100
-    ) -> None:
-        self._sounds.append({"tick": self._tick, "sound": name})
-
-    def play_music(self, name: str, looping: bool = True) -> None:
-        pass  # Ignore music
-
-    def stop_music(self) -> None:
-        pass
-
-    def play_ambience(self, loop: str, intro: str = "", outro: str = "") -> None:
-        pass  # Ignore ambience
-
-    def stop_ambience(self) -> None:
-        pass
+    def send_audio_command(self, command: AudioCommand) -> None:
+        if command.command == "play" and command.kind == "sfx":
+            self._sounds.append({"tick": self._tick, "sound": command.asset})
 
     def show_menu(self, menu_id: str, items: list, **kwargs) -> None:
-        # Extract text from MenuItem objects
-        item_texts = []
-        for item in items:
-            if hasattr(item, "text"):
-                item_texts.append(item.text)
-            elif isinstance(item, dict):
-                item_texts.append(item.get("text", str(item)))
-            else:
-                item_texts.append(str(item))
-        self._menus[menu_id] = item_texts
+        self._menus[menu_id] = _render_captured_menu_items(self, items)
 
     def update_menu(
         self,
@@ -184,27 +199,34 @@ class CapturingBot(Bot):
         self.captured_sounds: list[dict] = []  # {tick, sound, volume, pan, pitch}
         self._tick: int = 0
 
-    def speak(self, text: str, buffer: str = "misc") -> None:
+    def speak(
+        self,
+        text: str,
+        buffer: str = "misc",
+        *,
+        history: bool = True,
+    ) -> None:
         self.captured_speech.append(text)
 
-    def play_sound(
-        self, name: str, volume: int = 100, pan: int = 0, pitch: int = 100
-    ) -> None:
-        self.captured_sounds.append(
-            {"tick": self._tick, "sound": name, "volume": volume, "pan": pan, "pitch": pitch}
-        )
+    def send_audio_command(self, command: AudioCommand) -> None:
+        if command.command == "play" and command.kind == "sfx":
+            self.captured_sounds.append(
+                {
+                    "tick": self._tick,
+                    "sound": command.asset,
+                    "volume": command.volume,
+                    "pan": command.pan,
+                    "pitch": command.pitch,
+                }
+            )
 
     def show_menu(self, menu_id: str, items: list, **kwargs) -> None:
-        item_texts = []
-        for item in items:
-            if hasattr(item, "text"):
-                item_texts.append(item.text)
-            elif isinstance(item, dict):
-                item_texts.append(item.get("text", str(item)))
-            else:
-                item_texts.append(str(item))
         self.captured_menus.append(
-            {"tick": self._tick, "menu_id": menu_id, "items": item_texts}
+            {
+                "tick": self._tick,
+                "menu_id": menu_id,
+                "items": _render_captured_menu_items(self, items),
+            }
         )
 
     def update_menu(
@@ -246,7 +268,7 @@ class GameSimulator:
         self.game: Game | None = None
         self.spectator: SpectatorUser | None = None
         self.game_class: type | None = None
-        self.capturing_bots: dict[str, CapturingBot] = {}  # name -> CapturingBot
+        self.capturing_bots: dict[str, CapturingBot] = {}  # UUID -> CapturingBot
 
     def setup(self) -> bool:
         """Set up the game. Returns True on success."""
@@ -302,17 +324,23 @@ class GameSimulator:
             _quiet=self.quiet,
         )
 
-        # Set up host
-        self.game.host = self.bot_names[0]
-
         # Add bot players using CapturingBot for menu/sound inspection
         for name in self.bot_names:
-            bot_user = CapturingBot(name, locale=self.locale)
-            self.capturing_bots[name] = bot_user
-            player = self.game.create_player(bot_user.uuid, name, is_bot=True)
+            display_name = self.game._allocate_bot_display_name(name)
+            bot_user = CapturingBot(display_name, locale=self.locale)
+            self.capturing_bots[bot_user.uuid] = bot_user
+            player = self.game.create_player(
+                bot_user.uuid,
+                display_name,
+                is_bot=True,
+            )
+            player.bot_name_base = name
             self.game.players.append(player)
             self.game.attach_user(player.id, bot_user)
             self.game.setup_player_actions(player)
+
+        self.game.ensure_bot_display_names(self.locale)
+        self.game.host = self.game.players[0].name
 
         # Add spectator as a player to receive broadcasts
         spectator_player = self.game.create_player(self.spectator.uuid, "__spectator__", is_bot=False)
@@ -447,7 +475,8 @@ class GameSimulator:
         # Per-player menu captures
         player_menus: dict[str, list[dict]] = {}
         player_sounds: dict[str, list[dict]] = {}
-        for name, bot in self.capturing_bots.items():
+        for bot in self.capturing_bots.values():
+            name = bot.username
             if bot.captured_menus:
                 player_menus[name] = bot.captured_menus
             if bot.captured_sounds:
@@ -637,7 +666,7 @@ def cmd_simulate(args):
     # Parse bot names
     if args.bots.isdigit():
         num_bots = int(args.bots)
-        bot_names = BOT_NAMES[:num_bots]
+        bot_names = list(get_localized_bot_name_pool(args.locale)[:num_bots])
     else:
         bot_names = [name.strip() for name in args.bots.split(",")]
 
@@ -727,18 +756,29 @@ def cmd_simulate(args):
 
 
 @contextmanager
-def open_auth_database():
+def open_auth_database(
+    *,
+    database_path: str | Path | None = None,
+    migration_backup_dir: str | Path | None = None,
+):
     """Open the production auth database for short CLI account operations."""
     if HAS_SERVER_PACKAGE:
         from server.persistence.database import Database
     else:
         from persistence.database import Database
 
-    db = Database()
+    resolved_database_path = Path(
+        database_path if database_path is not None else "PlayAural.db"
+    )
+    resolved_backup_dir = Path(
+        migration_backup_dir or (_MODULE_DIR / "backups")
+    )
+    db = Database(resolved_database_path)
     try:
-        # CLI account actions should not run historical pruning while the live
-        # server may be writing to the same SQLite file.
-        db.connect(prune=False, timeout=30.0, recover_corrupt=False)
+        db.connect(
+            timeout=30.0,
+            migration_backup_dir=resolved_backup_dir,
+        )
         yield db
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower():
@@ -748,16 +788,25 @@ def open_auth_database():
             )
         else:
             print(f"Error: Database operation failed: {exc}")
+        for note in getattr(exc, "__notes__", ()):
+            print(note)
         sys.exit(1)
     except sqlite3.DatabaseError as exc:
         if Database._is_corruption_error(exc):
             print(
                 "Error: The database appears to be corrupt. Restore a known-good "
-                "backup, or start the server so its guarded startup recovery can "
-                "quarantine the damaged file before rebuilding."
+                "backup or perform recovery on an offline copy. The original "
+                "database has been left untouched."
             )
         else:
             print(f"Error: Database operation failed: {exc}")
+        for note in getattr(exc, "__notes__", ()):
+            print(note)
+        sys.exit(1)
+    except (OSError, RuntimeError) as exc:
+        print(f"Error: Database storage operation failed: {exc}")
+        for note in getattr(exc, "__notes__", ()):
+            print(note)
         sys.exit(1)
     finally:
         db.close()
@@ -783,13 +832,18 @@ def cmd_create_user(args):
         if result == "ok":
             print(f"Success: User '{args.username}' created.")
             user = db.get_user(args.username)
-            if user and user.trust_level >= 2:
-                print("Note: User granted ADMIN privileges (First user).")
+            if user and user.trust_level in USER_ROLE_TRUST_LEVELS.values():
+                role_name = user_role_name(user.trust_level)
+                if role_name != "user":
+                    print(
+                        f"Note: User granted {role_name.upper()} privileges "
+                        "(first user)."
+                    )
         elif result == "username_taken":
             print(f"Error: User '{args.username}' already exists.")
             sys.exit(1)
-        elif result == "username_reserved_bot":
-            print(f"Error: User '{args.username}' is reserved for generated bots.")
+        elif result == "username_reserved":
+            print(f"Error: User '{args.username}' is reserved by PlayAural.")
             sys.exit(1)
         else:
             print(f"Error: Registration failed ({result}).")
@@ -811,11 +865,108 @@ def cmd_reset_password(args):
         auth = AuthManager(db)
 
         print(f"Resetting password for '{args.username}'...")
-        if auth.reset_password(args.username, password):
-            print(f"Success: Password updated for '{args.username}'.")
+        resolution = db.resolve_user(args.username)
+        if resolution.ambiguous:
+            print(
+                "Error: More than one legacy account matches that spelling. "
+                "Enter the exact registered spelling."
+            )
+            sys.exit(1)
+        user = resolution.user
+        if user and auth.reset_password(user.username, password):
+            print(f"Success: Password updated for '{user.username}'.")
         else:
             print(f"Error: User '{args.username}' not found.")
             sys.exit(1)
+
+
+def _exit_role_validation(message: str) -> None:
+    """Report a safe role-management rejection with a distinct exit code."""
+    print(f"Error: {message}")
+    raise SystemExit(2)
+
+
+def cmd_set_user_role(args):
+    """Apply one offline, backed-up account-role transition."""
+    if not args.confirm_server_stopped:
+        _exit_role_validation(
+            "The game service must be stopped before changing a user role. "
+            "Use sc.sh, or stop the service and pass --confirm-server-stopped."
+        )
+
+    database_path = Path(args.database).resolve()
+    backup_dir = Path(args.database_backup_dir).resolve()
+    try:
+        database_exists = database_path.is_file() and database_path.stat().st_size > 0
+    except OSError as exc:
+        print(f"Error: Could not inspect database {database_path}: {exc}")
+        raise SystemExit(1) from exc
+    if not database_exists:
+        print(
+            f"Error: Existing non-empty database not found at {database_path}. "
+            "No database was created."
+        )
+        raise SystemExit(1)
+
+    target_level = USER_ROLE_TRUST_LEVELS[args.role]
+    with open_auth_database(
+        database_path=database_path,
+        migration_backup_dir=backup_dir,
+    ) as db:
+        try:
+            preview = db.preview_user_trust_level_change(
+                args.username,
+                target_level,
+            )
+        except ValueError as exc:
+            _exit_role_validation(str(exc))
+        if preview is None:
+            _exit_role_validation(f"User '{args.username}' was not found.")
+        if preview.username != args.username:
+            _exit_role_validation(
+                f"The entered username resolves to '{preview.username}'. Enter "
+                "that exact registered spelling to confirm the target account."
+            )
+
+        previous_role = user_role_name(preview.previous_trust_level)
+        target_role = user_role_name(preview.trust_level)
+        if not preview.changed:
+            print(
+                f"No change needed: '{preview.username}' already has the "
+                f"{target_role} role (trust level {preview.trust_level})."
+            )
+            return
+
+        print(
+            f"Validated role change for '{preview.username}': "
+            f"{previous_role} ({preview.previous_trust_level}) -> "
+            f"{target_role} ({preview.trust_level})."
+        )
+        backup = db.backup_database(backup_dir, purpose="pre-role-change")
+        print(f"Verified safety backup: {backup.path}")
+
+        try:
+            change = db.update_user_trust_level(
+                preview.username,
+                target_level,
+                expected_trust_level=preview.previous_trust_level,
+            )
+        except ValueError as exc:
+            _exit_role_validation(str(exc))
+        if change is None:
+            raise sqlite3.DatabaseError(
+                "The target account disappeared before the role update"
+            )
+
+        verified = db.get_user(change.username)
+        if verified is None or verified.trust_level != target_level:
+            raise sqlite3.DatabaseError(
+                "The committed role change could not be verified"
+            )
+        print(
+            f"Success: '{verified.username}' now has the {target_role} role "
+            f"(trust level {verified.trust_level})."
+        )
 
 def main():
     parser = argparse.ArgumentParser(
@@ -890,6 +1041,33 @@ def main():
     reset_pw_parser = subparsers.add_parser("reset-password", help="Reset a user's password")
     reset_pw_parser.add_argument("username", help="Username")
 
+    # set-user-role command (offline operator maintenance only)
+    role_parser = subparsers.add_parser(
+        "set-user-role",
+        help="Change a user's role while the game service is stopped",
+    )
+    role_parser.add_argument("username", help="Username")
+    role_parser.add_argument(
+        "role",
+        choices=tuple(USER_ROLE_TRUST_LEVELS),
+        help="Target role",
+    )
+    role_parser.add_argument(
+        "--database",
+        default=str(_MODULE_DIR / "PlayAural.db"),
+        help="Existing PlayAural database path",
+    )
+    role_parser.add_argument(
+        "--database-backup-dir",
+        default=str(_MODULE_DIR / "backups"),
+        help="Directory for the verified pre-change backup",
+    )
+    role_parser.add_argument(
+        "--confirm-server-stopped",
+        action="store_true",
+        help="Confirm that the game service is stopped",
+    )
+
     args = parser.parse_args()
 
     if args.command == "list-games":
@@ -902,6 +1080,8 @@ def main():
         cmd_create_user(args)
     elif args.command == "reset-password":
         cmd_reset_password(args)
+    elif args.command == "set-user-role":
+        cmd_set_user_role(args)
     else:
         parser.print_help()
         sys.exit(1)

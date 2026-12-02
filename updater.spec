@@ -1,12 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+datas = [('client/locales', 'locales')]
+hiddenimports = ['psutil', 'fluent.runtime', 'fluent.syntax']
+
 a = Analysis(
     ['client\\updater.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=['requests', 'psutil'],
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

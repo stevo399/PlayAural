@@ -161,7 +161,10 @@ class MetalPipeGame(Game):
             if not user:
                 continue
 
-            payload = {"bonker": bonker.name, "bonked": bonked.name}
+            payload = self._resolve_broadcast_kwargs(
+                user.locale,
+                {"bonker": bonker, "bonked": bonked},
+            )
             if is_self:
                 if listener.id == bonker.id:
                     key = "metalpipe-you-hit-self"
@@ -338,8 +341,10 @@ class MetalPipeGame(Game):
                         text=Localization.get(
                             locale,
                             key,
-                            bonker=bonker.name,
-                            bonked=bonked.name,
+                            **self._resolve_broadcast_kwargs(
+                                locale,
+                                {"bonker": bonker, "bonked": bonked},
+                            ),
                         ),
                         id="last_bonk",
                     )
@@ -577,11 +582,7 @@ class MetalPipeGame(Game):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=player.id,
-                    player_name=player.name,
-                    is_bot=player.is_bot and not player.replaced_human,
-                )
+                PlayerResult.from_player(player)
                 for player in all_players
             ],
             custom_data={

@@ -14,7 +14,7 @@ from ..registry import register_game
 from .bot import bot_think as yahtzee_bot_think
 from ...game_utils.actions import Action, ActionSet, MenuInput, Visibility
 from ...game_utils.bot_helper import BotHelper
-from ...game_utils.dice import DiceSet
+from ...game_utils.dice import DiceSet, random_dice_throw_sound
 from ...game_utils.dice_game_mixin import DiceGameMixin
 from ...game_utils.game_result import GameResult, PlayerResult
 from ...game_utils.options import IntOption, option_field
@@ -303,7 +303,8 @@ class YahtzeeGame(Game, DiceGameMixin):
 
             payload = dict(kwargs)
             if not is_actor:
-                payload["player"] = actor.name
+                payload["player"] = actor
+            payload = self._resolve_broadcast_kwargs(user.locale, payload)
             user.speak_l(key, buffer="game", **payload)
 
     def _scorecard_players(self) -> list[YahtzeePlayer]:
@@ -585,7 +586,7 @@ class YahtzeeGame(Game, DiceGameMixin):
         else:
             rolled_indices = list(range(ytz_player.dice.num_dice))
 
-        self.play_sound("game_pig/roll.ogg")
+        self.play_sound(random_dice_throw_sound())
 
         user = self.get_user(player)
         clear_kept = (
@@ -1091,6 +1092,11 @@ class YahtzeeGame(Game, DiceGameMixin):
 
         final_scores = {p.name: p.get_total_score() for p in sorted_players}
         winner = sorted_players[0] if sorted_players else None
+        winner_ids = [
+            player.id
+            for player in sorted_players
+            if winner and player.get_total_score() == winner.get_total_score()
+        ]
         competitive = self._is_competitive_result()
 
         return GameResult(
@@ -1098,15 +1104,12 @@ class YahtzeeGame(Game, DiceGameMixin):
             timestamp=datetime.now().isoformat(),
             duration_ticks=self.sound_scheduler_tick,
             player_results=[
-                PlayerResult(
-                    player_id=p.id,
-                    player_name=p.name,
-                    is_bot=p.is_bot and not p.replaced_human,
-                )
+                PlayerResult.from_player(p)
                 for p in active_players
             ],
             custom_data={
                 "winner_name": winner.name if winner else None,
+                "winner_ids": winner_ids,
                 "winner_score": winner.get_total_score() if winner else 0,
                 "final_scores": final_scores,
                 "games_played": self.games_played,
@@ -1121,7 +1124,15 @@ class YahtzeeGame(Game, DiceGameMixin):
         final_scores = result.custom_data.get("final_scores", {})
         for i, (name, score) in enumerate(final_scores.items(), 1):
             points_str = Localization.get(locale, "game-points", count=score)
-            lines.append(f"{i}. {name}: {points_str}")
+            lines.append(
+                Localization.get(
+                    locale,
+                    "leaderboard-score-entry",
+                    rank=i,
+                    player=name,
+                    value=points_str,
+                )
+            )
         return lines
 
     # ==========================================================================

@@ -1,15 +1,12 @@
 auth-username-password-required = Yêu cầu tên đăng nhập và mật khẩu.
 auth-registration-success = Đăng ký thành công! Giờ bạn có thể đăng nhập.
 auth-username-taken = Tên đăng nhập đã có người dùng. Vui lòng chọn tên khác.
-auth-username-reserved-bot = Tên này được dành riêng cho bot PlayAural. Vui lòng chọn tên đăng nhập khác.
+auth-username-reserved = Tên này được PlayAural dành riêng. Vui lòng chọn tên đăng nhập khác.
 auth-registration-error = Đăng ký thất bại do lỗi máy chủ. Vui lòng thử lại.
 auth-error-wrong-password = Sai mật khẩu.
 auth-error-user-not-found = Người dùng không tồn tại.
+username-ambiguous = Có nhiều tài khoản cũ trùng với “{ $username }” khi không phân biệt chữ hoa chữ thường. Hãy nhập đúng từng ký tự như tên đã đăng ký.
 auth-kicked-logged-in-elsewhere = Bạn đã bị ngắt kết nối vì tài khoản của bạn vừa được đăng nhập từ một thiết bị khác.
-
-chat-global = { $player } nói chung: { $message }
-dev-announcement-broadcast = { $dev } là nhà phát triển của PlayAural.
-admin-announcement-broadcast = { $admin } là quản trị viên của PlayAural.
 
 admin-smtp-updated-success = Đã cập nhật thiết lập SMTP thành công
 admin-smtp-settings = Cài đặt SMTP
@@ -51,25 +48,23 @@ smtp-enc-ssl = Sử dụng SSL
 smtp-enc-tls = Tự động bật mã hóa TLS (STARTTLS)
 smtp-current-enc = * { $value }
 
-main-menu-title = Menu Chính
-
 play = Chơi
 view-active-tables = Xem các bàn đang hoạt động
 options = Tùy chỉnh
 logout = Đăng xuất
 back = Quay lại
 go-back = Quay lại
-context-menu = Menu ngữ cảnh.
+context-menu = Trình đơn ngữ cảnh.
 no-actions-available = Không có hành động nào.
 table-new-host-promoted = { $player } bây giờ là chủ bàn.
-return-to-lobby = Trở lại phòng chờ
+table-new-host-promoted-you = Bạn hiện là chủ bàn.
 return-to-table = Trở lại bàn
 create-table = Tạo bàn mới
 leave-table = Rời bàn
-start-game = Bắt đầu game
+start-game = Bắt đầu chơi
 add-bot = Thêm Bot
 remove-bot = Xóa Bot
-actions-menu = Menu hành động
+actions-menu = Trình đơn hành động
 save-table = Lưu bàn
 whose-turn = Lượt của ai
 whos-at-table = Ai đang ở trong bàn
@@ -77,36 +72,61 @@ check-scores = Xem điểm
 check-scores-detailed = Xem điểm chi tiết
 
 game-player-skipped = { $player } bị bỏ qua.
+game-player-skipped-you = Lượt của bạn bị bỏ qua.
 
 table-created = { $host } đã tạo bàn chơi { $game } mới.
 table-created-broadcast = { $host } đã tạo bàn chơi { $game } mới.
 table-joined = { $player } đã tham gia bàn.
+table-joined-you = Bạn đã tham gia bàn.
 table-left = { $player } đã rời bàn.
+table-left-you = Bạn đã rời bàn.
+table-reconnected = { $player } đã kết nối lại với bàn.
+table-reconnected-you = Bạn đã kết nối lại với bàn.
 new-host = { $player } giờ là chủ bàn.
+new-host-you = Bạn hiện là chủ bàn.
 waiting-for-players = Đang chờ người chơi. Tối thiểu {$min}, tối đa { $max }.
 game-starting = Trò chơi bắt đầu!
-table-listing = Bàn của { $host } ({ $count } người)
-table-listing-one = Bàn của { $host } ({ $count } người)
-table-listing-with = Bàn của { $host } ({ $count } người) cùng với { $members }
-table-listing-game = { $game }: Bàn của { $host } ({ $count } người)
-table-listing-game-one = { $game }: Bàn của { $host } ({ $count } người)
-table-listing-game-with = { $game }: Bàn của { $host } ({ $count } người) cùng với { $members }
-table-listing-game-status = { $game } [{ $status }]: Bàn của { $host } ({ $count } người)
-table-listing-game-one-status = { $game } [{ $status }]: Bàn của { $host } ({ $count } người)
-table-listing-game-with-status = { $game } [{ $status }]: Bàn của { $host } ({ $count } người) cùng với { $members }
+table-listing-game-composition-status = { $game } [{ $status }]: Bàn của { $host }. { $composition }.
+table-composition-human-players = { $count } { $count ->
+    [one] người chơi
+   *[other] người chơi
+}: { $names }
+table-composition-bots = { $count } { $count ->
+    [one] bot
+   *[other] bot
+}
+table-composition-spectators = { $count ->
+    [one] Khán giả
+   *[other] Khán giả
+}: { $names }
+table-composition-spectators-more = Khán giả: { $names }; cùng { $remaining } người khác
+table-composition-spectator-host = { $host } (chủ bàn)
+table-composition-two = { $first }; { $second }
+table-composition-three = { $first }; { $second }; { $third }
+table-composition-empty = không có ai
 table-status-waiting = Đang chờ
 table-status-playing = Đang chơi
 table-status-finished = Đã xong
 table-not-exists = Bàn chơi không còn tồn tại.
 table-full = Bàn đã đầy.
-player-replaced-by-bot = { $bot } đang chơi thay cho { $player }.
-player-reclaimed-from-bot = { $player } đã trở lại và lấy lại chỗ từ { $bot }.
-player-took-over = { $player } đã lấy lại chỗ từ { $bot }.
+table-closed-disconnect-timeout = Ván chơi đã bị hủy và bàn đã đóng vì không có người chơi hay chủ bàn nào trở lại trong vòng { $minutes } phút.
+table-paused-awaiting-return = Không còn người chơi nào kết nối. Bàn sẽ tạm dừng tối đa { $minutes } phút để chờ người chơi hoặc chủ bàn kết nối lại. Các bot không thể tự tiếp tục ván chơi.
+table-host-disconnected = Chủ bàn { $player } đã mất kết nối. Quyền chủ bàn được giữ để chờ kết nối lại.
+player-disconnected-grace = { $player } đã mất kết nối. Chờ tối đa { $seconds } giây trước khi bot tiếp quản.
+player-disconnected-grace-you = Bạn đã mất kết nối. Chờ tối đa { $seconds } giây trước khi bot tiếp quản chỗ của bạn.
+player-replaced-by-bot = { $bot } đã tiếp quản chỗ của { $player }.
+game-cancelled-last-player-left = { $player } đã rời bàn. Không còn người chơi nào để tiếp tục: ván chơi đã bị hủy và bàn đã đóng.
+game-cancelled-last-player-left-you = Bạn là người chơi cuối cùng rời bàn. Ván chơi đã bị hủy và bàn đã đóng.
+game-cancelled-no-controller = Ván chơi đã bị hủy và bàn đã đóng vì không còn người chơi hay chủ bàn nào để tiếp tục.
+player-reclaimed-from-bot = { $player } đã trở lại và lấy lại chỗ { GENDER_TERM($player_gender, "possessive-determiner") } từ { $bot }.
+player-reclaimed-from-bot-you = Bạn đã trở lại và lấy lại chỗ của mình từ { $bot }.
 spectator-joined = Đã tham gia bàn của { $host } với tư cách khán giả.
 
 spectate = Xem
 now-playing = { $player } đang chơi.
+now-playing-you = Bạn hiện đang chơi.
 now-spectating = { $player } đang xem.
+now-spectating-you = Bạn hiện đang xem.
 spectator-left = { $player } đã dừng xem.
 
 welcome = Chào mừng đến với PlayAural!
@@ -117,20 +137,38 @@ user-offline = { $player } đã ngoại tuyến.
 friend-online = Bạn của bạn { $player } hiện đã trực tuyến.
 friend-offline = Bạn của bạn { $player } đã ngoại tuyến.
 permission-denied = Bạn không có quyền thực hiện hành động này đối với Nhà phát triển.
-kick-user = Đuổi người chơi
+kick-user = Đuổi người dùng
 kick-broadcast = { $target } đã bị đuổi bởi { $actor }.
-you-were-kicked = Bạn đã bị đuổi bởi { $actor }.
-user-not-online = Người chơi { $target } không trực tuyến.
-kick-immune = Bạn không thể đuổi người này.
+kick-broadcast-actor = Bạn đã đuổi { $target }.
+user-not-online = Người dùng { $target } không trực tuyến.
 kick-confirm = Bạn có chắc chắn muốn đuổi { $player } không?
 no-users-to-kick = Không có người dùng nào để đuổi.
 usage-kick = Cách dùng: /kick <tên_người_dùng>
 online-users-none = Không có ai trực tuyến.
-online-users-one = 1 người: { $users }
-online-users-many = { $count } người: { $users }
-online-user-not-in-game = Menu chính
+online-users-summary = { $count ->
+    [one] { $count } người dùng đang trực tuyến. { $groups }
+   *[other] { $count } người dùng đang trực tuyến. { $groups }
+}
+online-users-group = { $role ->
+    [dev] { $count ->
+        [one] { $count } nhà phát triển: { $users }.
+       *[other] { $count } nhà phát triển: { $users }.
+    }
+    [admin] { $count ->
+        [one] { $count } quản trị viên: { $users }.
+       *[other] { $count } quản trị viên: { $users }.
+    }
+   *[user] { $staff_count ->
+        [0] { $users }.
+       *[other] { $count ->
+            [one] { $count } người dùng: { $users }.
+           *[other] { $count } người dùng: { $users }.
+        }
+    }
+}
+online-users-more = { $count } người khác
 online-user-waiting-approval = Đang chờ duyệt
-presence-status-main-menu = Menu chính
+presence-status-main-menu = Trình đơn chính
 presence-status-waiting-table = Đang chờ tại bàn { $game }
 presence-status-playing = Đang chơi { $game }
 presence-status-spectating = Đang xem { $game }
@@ -145,7 +183,6 @@ client-type-python = Máy tính
 client-type-mobile = Di động
 client-type-with-platform = { $client } ({ $platform })
 online-user-full-entry = { $username } ({ $role }, { $client }, { $language }): { $status }
-online-user-actions-title = Hành động cho { $username }
 user-not-online-anymore = Người dùng này không còn trực tuyến.
 close-menu = Đóng
 
@@ -163,20 +200,17 @@ language-menu-current-entry = Hiện tại: { $entry }
 option-on = Bật
 option-off = Tắt
 
-# Điều khiển trong menu tùy chọn nhiều lựa chọn
+# Điều khiển trong trình đơn tùy chọn nhiều lựa chọn
 option-back = Quay lại
 option-select-all = Chọn tất cả
 option-deselect-all = Bỏ chọn tất cả
 option-selected-count = Đã chọn { $count }
 option-deselected-count = Đã bỏ chọn { $count }
+option-multiselect-group = { $group } (đã chọn { $count } trên { $total })
 option-min-selected = Bạn phải chọn ít nhất { $count }.
 option-max-selected = Bạn chỉ được chọn tối đa { $count }.
 
-turn-sound-option = Âm thanh báo lượt: { $status }
-
 custom-bot-names-option = Tên bot tùy chỉnh: { $status }
-confirm-destructive-option = Xác nhận hành động rủi ro: { $status }
-clear-kept-option = Xóa xúc xắc đã giữ khi gieo: { $status }
 option-notify-table-created = Thông báo khi có bàn mới: { $status }
 option-notify-user-presence = Thông báo người dùng trực tuyến/ngoại tuyến: { $status }
 option-notify-friend-presence = Thông báo trạng thái bạn bè: { $status }
@@ -219,12 +253,9 @@ pref-desc-clear-kept-on-roll = Trong các trò xúc xắc có hỗ trợ, chẳn
 pref-desc-dice-keeping-style = Theo vị trí: dùng phím 1-5, hoặc 1-6 trong 1-4-24, để đổi trạng thái từng viên theo vị trí. Theo giá trị: dùng phím 1-6 để thả một viên đang giữ có mặt tương ứng, và Shift+1-6 để giữ lại một viên đã thả. Trong giai đoạn đổi của Tradeoff, phím 1-6 giữ lại một viên cùng mặt, còn Shift+1-6 đánh dấu một viên để đổi; trong giai đoạn lấy, phím số thường 1-6 lấy một viên cùng mặt từ hũ chung.
 
 cancel = Hủy
-no-bot-names-available = Không có tên bot nào.
 enter-bot-name = Nhập tên bot
 bot-name-invalid-length = Tên bot phải dài từ 3 đến 30 ký tự.
 bot-name-invalid-characters = Tên bot chỉ được dùng chữ cái, số và khoảng trắng.
-bot-name-already-used = Một người chơi hoặc bot với tên này đã có tại bàn.
-bot-name-registered-account = Tên này thuộc về một tài khoản đã đăng ký. Vui lòng chọn tên bot khác.
 table-name-already-used = Một người chơi hoặc bot với tên này đã có tại bàn.
 no-options-available = Không có tùy chọn nào.
 no-scores-available = Chưa có điểm số.
@@ -238,13 +269,14 @@ option-desc-multiselect = { $label }. Đang chọn: { $selected }. Số lựa ch
 option-desc-no-choices = hiện không có lựa chọn nào
 option-desc-none-selected = không có
 option-desc-no-maximum = không giới hạn
+menu-item-with-hint = { $label}: { $hint }
 
 general-desc-profile = Xem và chỉnh sửa thông tin hồ sơ công khai của bạn.
 general-desc-friends = Quản lý bạn bè, lời mời kết bạn, tin nhắn riêng và thao tác với bàn của bạn bè.
 general-desc-my-stats = Xem số ván thắng, thua, xếp hạng và các thống kê trò chơi có hỗ trợ.
-general-desc-general-options = Điều chỉnh ngôn ngữ, âm thanh, hỗ trợ tiếp cận và thông báo dùng chung cho tài khoản.
+general-desc-general-options = Điều chỉnh ngôn ngữ, trò chuyện chung, âm thanh, hỗ trợ tiếp cận, thông báo và tùy chỉnh lối chơi.
 general-desc-game-options = Điều chỉnh các tùy chỉnh lối chơi có thể áp dụng chung hoặc riêng cho từng trò chơi có hỗ trợ.
-general-desc-language = Chọn ngôn ngữ dùng cho menu, thông báo và tài liệu của máy chủ khi có bản dịch.
+general-desc-language = Chọn ngôn ngữ dùng cho trình đơn, thông báo và tài liệu của máy chủ khi có bản dịch.
 general-desc-audio = Điều chỉnh âm lượng nhạc, hiệu ứng, môi trường, trò chuyện thoại, âm thanh gõ phím và thiết bị đầu vào trên máy khách máy tính.
 general-desc-accessibility = Điều chỉnh cách đọc nội dung, nhập liệu và hành vi hỗ trợ tiếp cận đang có trên thiết bị này.
 general-desc-notifications = Chọn các thông báo trò chuyện, trạng thái hiện diện và tạo bàn mà bạn muốn nghe.
@@ -257,7 +289,9 @@ general-desc-play-typing-sounds = Phát âm thanh gõ phím nhỏ khi bạn nh�
 general-desc-web-speech-settings = Cấu hình giọng đọc trên web, gồm chế độ ARIA live hoặc Web Speech, tốc độ đọc và giọng đọc.
 general-desc-mobile-speech-settings = Cấu hình bộ máy đọc, giọng đọc và tốc độ đọc trên di động.
 general-desc-invert-multiline-enter = Đổi vai trò gửi và xuống dòng trong các ô nhập nhiều dòng trên máy khách máy tính.
+general-desc-menu-hints = Hiện phần mô tả có sẵn ngay trong từng mục trình đơn. Khi tắt, hãy chọn mục có mô tả rồi nhấn F1 trên ứng dụng máy tính hoặc bản web khi dùng bàn phím, hoặc chạm một lần bằng ba ngón ở chế độ tự đọc trên di động để nghe phần mô tả.
 general-desc-mute-global-chat = Không tự động đọc tin nhắn ở kênh chung.
+general-desc-global-chat-channel = Chọn kênh ngôn ngữ dùng để gửi và nhận tin nhắn trò chuyện chung. Bạn vẫn phải chọn kênh ngay cả khi đã bật trò chuyện chung.
 general-desc-mute-table-chat = Không tự động đọc tin nhắn trò chuyện trong bàn.
 general-desc-notify-user-presence = Thông báo khi người dùng trực tuyến hoặc ngoại tuyến.
 general-desc-notify-friend-presence = Thông báo khi bạn bè của bạn trực tuyến hoặc ngoại tuyến.
@@ -293,8 +327,12 @@ restore-table = Khôi phục
 delete-saved-table = Xóa
 saved-table-deleted = Đã xóa bàn đã lưu.
 missing-players = Không thể khôi phục: những người chơi này không có mặt: { $players }
+saved-table-blocked-by-you = Bàn đã lưu này có những người dùng bạn đã chặn: { $players }. Để khôi phục, hãy mở Cá nhân và Tùy chỉnh, chọn Bạn bè, rồi chọn Người dùng bị chặn và bỏ chặn họ. Sau đó, chỉ có thể khôi phục nếu mọi người đều có thể liên hệ trực tiếp với nhau. Bàn đã lưu vẫn được giữ lại.
+saved-table-social-blocked = Không thể khôi phục bàn đã lưu vì bạn và những người sau hiện không thể liên hệ trực tiếp qua các tính năng xã hội: { $players }. Bàn đã lưu vẫn được giữ lại.
+saved-table-social-blocked-mixed = Bàn đã lưu này có những người dùng bạn đã chặn: { $blocked }. Hãy mở Cá nhân và Tùy chỉnh, chọn Bạn bè, rồi chọn Người dùng bị chặn và bỏ chặn họ. Ngoài ra, bạn hiện không thể liên hệ trực tiếp với: { $unavailable }. Bàn đã lưu vẫn được giữ lại.
+saved-table-invalid = Không thể khôi phục bàn đã lưu này vì dữ liệu trò chơi hoặc người chơi trong đó không đầy đủ hay không còn tương thích. Bàn đã lưu vẫn được giữ lại.
 table-restored = Đã khôi phục bàn! Tất cả người chơi đã được chuyển vào.
-table-saved-destroying = Đã lưu bàn! Đang quay về menu chính.
+table-saved-destroying = Đã lưu bàn! Đang quay về trình đơn chính.
 game-type-not-found = Loại trò chơi không còn tồn tại.
 
 action-not-your-turn = Chưa đến lượt của bạn.
@@ -308,15 +346,16 @@ action-table-full = Bàn đã đầy.
 action-start-needs-more-players = Chưa thể bắt đầu. Số người đang tham gia: { $current }. Tối thiểu: { $minimum }.
 action-start-has-too-many-players = Chưa thể bắt đầu. Số người đang tham gia: { $current }. Tối đa: { $maximum }.
 action-start-requires-exact-players = Chưa thể bắt đầu. Số người đang tham gia: { $current }. Yêu cầu đúng: { $required }.
+action-start-needs-human-player = Không thể bắt đầu khi chỉ có bot. Phải có ít nhất một người chơi thật tham gia. Hãy chuyển từ khán giả sang người chơi; nếu bàn đã đầy, trước tiên hãy xóa một bot.
 action-no-bots = Không có bot nào để xóa.
 action-bots-cannot = Bot không thể làm điều này.
-action-no-scores = Chưa có điểm số nào.
-
+action-role-change-rate-limited = Bạn đang chuyển đổi giữa người chơi và khán giả quá nhanh. Hãy thử lại sau { $seconds ->
+    [one] 1 giây
+   *[other] { $seconds } giây
+}.
 options-category-audio = Âm thanh
 options-category-accessibility = Hỗ trợ tiếp cận
 options-category-notifications = Thông báo
-options-category-game = Trò chơi
-
 music-volume-option = Âm lượng nhạc: { $value }%
 sound-volume-option = Âm lượng hiệu ứng: { $value }%
 ambience-volume-option = Âm lượng môi trường: { $value }%
@@ -328,12 +367,20 @@ audio-input-device-option = Thiết bị đầu vào âm thanh: { $device }
 audio-input-device-default = Thiết bị đầu vào mặc định của hệ thống
 
 mute-global-chat-option = Tắt tiếng trò chuyện chung: { $status }
+global-chat-channel-option = Ngôn ngữ trò chuyện chung: { $channel }
+global-chat-channel-none = Chưa chọn kênh
+global-chat-channel-none-current = Chưa chọn kênh (hiện tại)
+global-chat-channel-name = { $language }
+global-chat-channel-recommended = { $language } (được đề xuất theo ngôn ngữ giao diện)
+global-chat-channel-current = { $language } (hiện tại)
+global-chat-channel-current-recommended = { $language } (hiện tại, được đề xuất theo ngôn ngữ giao diện)
+global-chat-channel-selected = Đã đặt ngôn ngữ trò chuyện chung thành { $language }. Trò chuyện chung không được giám sát theo thời gian thực. Nếu có người chửi tục hoặc xúc phạm bạn, hãy chặn họ. Vui lòng báo cáo hành vi nghiêm trọng hoặc lặp lại để được xem xét sau.
+global-chat-channel-cleared = Chưa chọn ngôn ngữ trò chuyện chung. Bạn sẽ không gửi hoặc nhận tin nhắn chung.
 mute-table-chat-option = Tắt tiếng trò chuyện trong bàn: { $status }
 invert-multiline-enter-option = Đảo ngược phím Enter: { $status }
+menu-hints-option = Gợi ý trong trình đơn: { $status }
+menu-hints-changed = Gợi ý trong trình đơn hiện đang { $status }.
 play-typing-sounds-option = Âm thanh gõ phím: { $status }
-enter-music-volume = Nhập âm lượng nhạc (0-100)
-enter-ambience-volume = Nhập âm lượng môi trường (0-100)
-enter-voice-volume = Nhập âm lượng trò chuyện thoại (10-100)
 invalid-volume = Âm lượng không hợp lệ.
 
 dice-not-rolled = Bạn chưa gieo xúc xắc.
@@ -344,21 +391,31 @@ table-players-many = { $count } người chơi: { $players }.
 table-spectators = Khán giả: { $spectators }.
 table-host-suffix = (Chủ bàn)
 table-voice-chat-suffix = (đang tham gia trò chuyện thoại)
-table-members-summary = Tóm tắt bàn: { $total } chỗ; { $real } người thật, { $bots } bot; { $active } đang tham gia, { $spectators } đang xem.
+table-members-summary-compact = Tóm tắt bàn: { $composition }.
+table-summary-human-players = { $count } { $count ->
+    [one] người chơi
+   *[other] người chơi
+}
+table-summary-bots = { $count } { $count ->
+    [one] bot
+   *[other] bot
+}
+table-summary-spectators = { $count } { $count ->
+    [one] khán giả
+   *[other] khán giả
+}
 table-members-empty = Hiện chưa có ai được liệt kê ở bàn này. Hãy dùng Quay lại để trở về và làm mới màn hình bàn.
 table-member-entry = { $player }: { $status }
 table-member-status-host = Chủ bàn
 table-member-status-player = Người chơi
 table-member-status-spectator = Khán giả
 table-member-status-bot = Bot
-table-member-status-online = Trực tuyến
-table-member-status-offline = Ngoại tuyến
 table-member-status-voice-chat = đang trong trò chuyện thoại
-table-member-status-bot-takeover = bot đang chơi thay: { $bot }
+table-member-status-bot-takeover = bot đang chơi thay cho { GENDER_TERM($member_gender, "object") }: { $bot }
 table-member-no-actions = Không có hành động nào cho { $player }.
 table-member-left = Người này không còn ở bàn này.
 table-member-bot-left = Bot này không còn ở bàn này.
-game-over = Kết thúc game
+game-over = Kết thúc trò chơi
 game-final-scores = Điểm tổng kết
 game-points = { $count } { $count ->
     [one] điểm
@@ -390,11 +447,10 @@ leaderboard-wins-entry = { $rank }: { $player }, { $wins } { $wins ->
 leaderboard-score-entry = { $rank }. { $player }: { $value }
 leaderboard-games-entry = { $rank }. { $player }: { $value } ván
 leaderboard-avg-entry = { $rank }. { $player }: { $value }
-
 leaderboard-no-player-stats = Bạn chưa chơi trò chơi này.
 
 leaderboard-no-ratings = Chưa có dữ liệu xếp hạng cho trò chơi này.
-leaderboard-rating-entry = { $rank }. { $player }: xếp hạng { $rating } ({ $mu } ± { $sigma })
+leaderboard-rating-entry = { $rank }. { $player }: xếp hạng { $rating }
 leaderboard-no-player-rating = Bạn chưa có xếp hạng cho trò chơi này.
 
 my-stats = Thống kê của tôi
@@ -408,27 +464,186 @@ my-stats-winrate = Tỷ lệ thắng: { $value }%
 my-stats-games-played = Số ván đã chơi: { $value }
 my-stats-total-score = Tổng điểm: { $value }
 my-stats-high-score = Điểm cao nhất: { $value }
-my-stats-rating = Xếp hạng kỹ năng: { $value } ({ $mu } ± { $sigma })
+my-stats-rating = Xếp hạng kỹ năng: { $value }
 my-stats-no-rating = Chưa có xếp hạng kỹ năng
+my-stats-custom = { $name }: { $value }
 my-stats-avg-per-turn = Điểm trung bình mỗi lượt: { $value }
 my-stats-best-turn = Lượt đi điểm cao nhất: { $value }
 my-stats-score-per-round = Điểm trung bình mỗi vòng: { $value }
 my-stats-most-enemies-defeated = Số địch hạ gục cao nhất: { $value }
 my-stats-deepest-wave-reached = Đợt vượt sâu nhất: { $value }
 
-predict-outcomes = Dự đoán kết quả
-predict-header = Kết quả dự đoán (theo xếp hạng kỹ năng)
-predict-note-multiplayer = Phần trăm thắng chỉ hiển thị khi đấu 2 người. Nếu có từ 3 người chơi thật trở lên, hệ thống chỉ hiển thị xếp hạng kỹ năng.
-predict-entry = { $rank }. { $player } (xếp hạng: { $rating })
-predict-entry-2p = { $rank }. { $player } (xếp hạng: { $rating }, tỷ lệ thắng { $probability }%)
-predict-unavailable = Dự đoán xếp hạng không khả dụng.
-predict-need-players = Cần ít nhất 2 người chơi thật để dự đoán.
-action-need-more-humans = Cần thêm người chơi thật.
 confirm-leave-game = Bạn có chắc chắn muốn rời bàn không?
 confirm-yes = Có
 confirm-no = Không
 
 administration = Quản trị
+
+admin-moderation = Kiểm duyệt trò chuyện
+admin-moderation-global-chat-toggle = Trò chuyện chung: { $status }
+admin-moderation-global-chat-toggle-description = Bật hoặc tắt việc gửi tin nhắn trên mọi kênh ngôn ngữ của trò chuyện chung. Thiết lập này vẫn được giữ sau khi máy chủ khởi động lại.
+admin-moderation-global-chat-status-description = Trạng thái hiện tại trên toàn máy chủ. Chỉ Nhà phát triển mới có thể thay đổi thiết lập này.
+admin-moderation-global-chat-update-failed = Không thể lưu thiết lập trò chuyện chung nên hệ thống chưa thay đổi gì. Vui lòng thử lại.
+global-chat-availability-enabled = Nhà phát triển đã bật trò chuyện chung. Hãy chọn một kênh ngôn ngữ trước khi gửi hoặc nhận tin nhắn chung.
+global-chat-availability-disabled = Nhà phát triển đã tạm thời tắt trò chuyện chung.
+admin-moderation-section-reports = Báo cáo
+admin-moderation-open-reports = Báo cáo đang mở: { $count }
+admin-moderation-closed-reports = Báo cáo đã đóng: { $count }
+admin-moderation-all-reports = Toàn bộ báo cáo đang lưu: { $count }
+admin-moderation-section-messages = Lịch sử tin nhắn chung
+admin-moderation-browse-messages = Duyệt và lọc toàn bộ tin nhắn chung
+admin-moderation-find-history = Tìm lịch sử trò chuyện chung theo tên người dùng chính xác
+admin-moderation-retained-summary = Bằng chứng đang lưu: { $messages } tin nhắn chung và { $closed } báo cáo đã đóng.
+admin-moderation-section-retention = Xóa vĩnh viễn
+admin-moderation-clear-history = Xóa toàn bộ tin nhắn trò chuyện chung đang lưu ({ $count })
+admin-moderation-clear-closed-reports = Xóa toàn bộ báo cáo đã đóng ({ $count })
+admin-moderation-open-report-list = Báo cáo đang mở, mới nhất trước
+admin-moderation-closed-report-list = Báo cáo đã đóng, mới nhất trước
+admin-moderation-all-report-list = Toàn bộ báo cáo đang lưu, mới nhất trước
+admin-moderation-report-row = Báo cáo số { $id }, gửi lúc { $time }. Người dùng bị báo cáo: { $target }, ID { $target_id }. Lý do: { $reason }. Người báo cáo: { $reporter }. Trạng thái: { $status }.
+admin-moderation-no-reports = Không có báo cáo nào phù hợp với chế độ xem này.
+admin-moderation-value-unknown = không xác định
+admin-moderation-status-open = đang mở
+admin-moderation-status-reviewed = đã xem xét
+admin-moderation-status-dismissed = đã bác bỏ
+admin-moderation-status-actioned = đã ghi nhận xử lý
+admin-moderation-status-unknown = không xác định
+admin-moderation-report-unavailable = Báo cáo này không còn tồn tại. Có thể một nhà phát triển khác đã xóa báo cáo.
+admin-moderation-report-id = ID báo cáo: { $id }
+admin-moderation-report-time = Thời điểm gửi: { $time }
+admin-moderation-report-status = Trạng thái: { $status }
+admin-moderation-report-origin = Nguồn: { $origin }
+admin-moderation-origin-manual = do người dùng gửi
+admin-moderation-origin-automatic = do Hệ thống tự động tạo
+admin-moderation-report-reporter = Người báo cáo: { $username }. ID tài khoản: { $uuid }
+admin-moderation-report-target = Người dùng bị báo cáo: { $username }. ID tài khoản: { $uuid }
+admin-moderation-report-reason = Lý do: { $reason }
+admin-moderation-report-channel = Kênh trò chuyện chung dùng làm ngữ cảnh: { $channel }
+admin-moderation-report-scope = Phát hiện tại: { $scope }
+admin-moderation-scope-global = trò chuyện chung
+admin-moderation-scope-table = trò chuyện trong bàn
+admin-moderation-detection-rate-limited = gửi tin nhắn quá nhanh
+admin-moderation-detection-repeated-message = lặp lại các tin nhắn giống nhau
+admin-moderation-automatic-evidence = Hệ thống tự động tạo báo cáo này chỉ để nhân viên xem xét thủ công; không có hình phạt nào được tự động áp dụng. Trong { $scope }, bộ phát hiện ghi nhận { $incidents } đợt spam riêng biệt và từ chối { $rejected } lần gửi trong khoảng theo dõi { $window }. Có { $accepted } tin nhắn gần đây được chấp nhận. Dấu hiệu: { $detection }. Tin nhắn bị từ chối gần nhất: { $sample }
+admin-moderation-automatic-evidence-unavailable = Hệ thống tự động tạo báo cáo này chỉ để nhân viên xem xét thủ công và không áp dụng hình phạt nào. Dữ liệu phát hiện có cấu trúc không còn khả dụng hoặc thuộc phiên bản chưa được hỗ trợ.
+admin-moderation-report-anchor = ID tin nhắn neo ngữ cảnh đã lưu: { $id }
+admin-moderation-report-anchor-unavailable = Không có tin nhắn neo ngữ cảnh đã lưu. Có thể tài khoản bị báo cáo chưa gửi tin nhắn nào được lưu trong kênh này, hoặc lịch sử trò chuyện đã bị xóa.
+admin-moderation-report-details = Chi tiết bổ sung: { $details }
+admin-moderation-report-review = Được xem xét bởi { $reviewer }, ID tài khoản { $reviewer_id }, lúc { $time }.
+admin-moderation-view-context = Xem cuộc trò chuyện quanh thời điểm báo cáo
+admin-moderation-view-target-history = Xem toàn bộ tin nhắn chung đang lưu của ID tài khoản bị báo cáo
+admin-moderation-mark-reviewed = Đánh dấu đã xem xét, không ghi nhận hình phạt
+admin-moderation-dismiss-report = Bác bỏ báo cáo
+admin-moderation-mark-actioned = Đánh dấu đã ghi nhận xử lý. Hành động này không áp dụng hình phạt.
+admin-moderation-context-heading = Ngữ cảnh của báo cáo số { $id }, gửi lúc { $time }. Kênh: { $channel }. Tin nhắn được xếp theo thời gian; tin của người dùng bị báo cáo được nêu rõ.
+admin-moderation-context-message = { $username }: { $message } Tin nhắn số { $id }, gửi lúc { $time }. ID tài khoản: { $uuid }. Ngôn ngữ: { $channel }.
+admin-moderation-context-target-message = Người dùng bị báo cáo { $username }: { $message } Tin nhắn số { $id }, gửi lúc { $time }. ID tài khoản: { $uuid }. Ngôn ngữ: { $channel }.
+admin-moderation-context-anchor-message = Tin nhắn neo của người dùng bị báo cáo { $username }: { $message } Tin nhắn số { $id }, gửi lúc { $time }. ID tài khoản: { $uuid }. Ngôn ngữ: { $channel }.
+admin-moderation-context-empty = Không còn tin nhắn chung nào được lưu quanh thời điểm báo cáo này.
+admin-moderation-copy-page = { $count ->
+    [one] Sao chép tin nhắn trên trang này (1)
+   *[other] Sao chép tin nhắn trên trang này ({ $count })
+}
+admin-moderation-copy-page-success = { $count ->
+    [one] Đã sao chép 1 tin nhắn trên trang này vào bảng nhớ tạm.
+   *[other] Đã sao chép { $count } tin nhắn trên trang này vào bảng nhớ tạm.
+}
+admin-moderation-copy-page-failed = Không thể sao chép trang này vào bảng nhớ tạm. Hãy kiểm tra quyền truy cập bảng nhớ tạm rồi thử lại.
+admin-moderation-history-prompt = Nhập chính xác tên người dùng có lịch sử trò chuyện chung bạn muốn tìm. Các ID tài khoản cũ từng dùng cùng tên sẽ được liệt kê riêng.
+admin-moderation-sender-results-heading = Các danh tính người gửi đang lưu khớp chính xác với tên người dùng "{ $username }".
+admin-moderation-sender-result = { $username }, ID tài khoản { $uuid }. { $count } tin nhắn từ { $first } đến { $last }.
+admin-moderation-no-sender-history = Không có lịch sử trò chuyện chung nào đang lưu khớp chính xác với tên người dùng "{ $username }".
+admin-moderation-history-heading = Lịch sử trò chuyện chung đang lưu của { $username }, ID tài khoản { $uuid }: { $count } tin nhắn, mới nhất trước.
+admin-moderation-history-message = { $username }: { $message } Tin nhắn số { $id }, gửi lúc { $time }. Ngôn ngữ: { $channel }.
+admin-moderation-history-empty = Không còn tin nhắn chung nào được lưu cho ID tài khoản này.
+admin-moderation-message-list-heading = Lịch sử tin nhắn chung. Có { $count } tin nhắn phù hợp. Thứ tự: { $sort }. Ngôn ngữ: { $channel }. Khoảng thời gian: { $period }. Mọi thời điểm đều theo UTC.
+admin-moderation-message-row = { $username }: { $message } Tin nhắn số { $id }, gửi lúc { $time }. ID tài khoản: { $uuid }. Ngôn ngữ: { $channel }.
+admin-moderation-message-list-empty = Không có tin nhắn chung đang lưu nào phù hợp với các bộ lọc này.
+admin-moderation-message-filter-sort = Thứ tự: { $sort }
+admin-moderation-message-filter-language = Ngôn ngữ: { $channel }
+admin-moderation-message-filter-period = Khoảng thời gian: { $period }
+admin-moderation-message-filter-reset = Đặt lại toàn bộ bộ lọc tin nhắn
+admin-moderation-message-sort-newest = mới nhất trước
+admin-moderation-message-sort-oldest = cũ nhất trước
+admin-moderation-message-language-all = mọi ngôn ngữ
+admin-moderation-message-period-all = toàn bộ thời gian
+admin-moderation-message-period-today = hôm nay
+admin-moderation-message-period-yesterday = hôm qua
+admin-moderation-message-period-last-7-days = 7 ngày qua
+admin-moderation-message-period-last-30-days = 30 ngày qua
+admin-moderation-message-period-current-month = tháng dương lịch hiện tại
+admin-moderation-message-period-previous-month = tháng dương lịch trước
+admin-moderation-message-language-menu = Lọc tin nhắn theo ngôn ngữ. Bộ lọc hiện tại là { $channel }.
+admin-moderation-message-period-menu = Lọc tin nhắn theo khoảng thời gian UTC. Bộ lọc hiện tại là { $period }.
+admin-moderation-message-filter-current = { $value } (hiện tại)
+admin-moderation-clear-history-confirm = Xóa vĩnh viễn toàn bộ { $count } tin nhắn trò chuyện chung đang lưu? Không thể hoàn tác. { $open } báo cáo đang mở sẽ được giữ lại, nhưng liên kết đến tin nhắn và ngữ cảnh trò chuyện đã lưu của chúng sẽ bị xóa.
+admin-moderation-clear-closed-confirm = Xóa vĩnh viễn toàn bộ { $count } báo cáo đã đóng? Báo cáo đang mở và lịch sử trò chuyện chung sẽ được giữ lại. Không thể hoàn tác.
+admin-moderation-report-already-closed = Báo cáo này đã được đóng bởi một thao tác xem xét khác. Bản ghi hiện tại đã được tải lại.
+admin-moderation-report-status-updated = Báo cáo số { $id } hiện được đánh dấu { $status }. Hệ thống không tự động áp dụng hình phạt nào.
+admin-new-manual-report = Báo cáo kiểm duyệt mới số { $id }: { $reporter } đã báo cáo { $target }.
+admin-new-automatic-report = Báo cáo spam mới do Hệ thống tạo, số { $id }, cần được xem xét thủ công: { $target }.
+admin-moderation-history-cleared = Đã xóa vĩnh viễn { $count } tin nhắn trò chuyện chung đang lưu. Các báo cáo hiện có được giữ lại nhưng không còn liên kết đến tin nhắn. Nếu không còn tin nhắn nào, số thứ tự tin nhắn sẽ bắt đầu lại từ 1.
+admin-moderation-closed-reports-cleared = Đã xóa vĩnh viễn { $count } báo cáo đã đóng. Các báo cáo đang mở được giữ lại. Nếu không còn báo cáo nào, số thứ tự báo cáo sẽ bắt đầu lại từ 1.
+
+admin-database-management = Quản lý cơ sở dữ liệu
+admin-database-management-summary = Bảo trì cơ sở dữ liệu chỉ dành cho Nhà phát triển. Phân tích là thao tác chỉ đọc. Sao lưu, dọn dẹp và thu gọn sẽ tạm dừng ván chơi cùng các thay đổi tài khoản trên toàn máy chủ.
+admin-database-backup = Sao lưu cơ sở dữ liệu
+admin-database-backup-confirm = Sao lưu cơ sở dữ liệu ngay bây giờ? Ván chơi và các thay đổi tài khoản sẽ tạm dừng trong khi SQLite tạo và kiểm tra một bản sao lưu khôi phục. Bản sao lưu sẽ được giữ trong thư mục sao lưu của máy chủ cho đến khi người vận hành chủ động xóa.
+admin-database-backup-success = Đã sao lưu cơ sở dữ liệu: { $filename } ({ $size }).
+admin-database-backup-failed = Không thể sao lưu cơ sở dữ liệu. Không có bản sao lưu chưa hoàn chỉnh nào được công bố. Hãy kiểm tra nhật ký máy chủ để biết chi tiết.
+admin-database-size-bytes = { $value ->
+    [one] { NUMBER($value, maximumFractionDigits: 0) } byte
+   *[other] { NUMBER($value, maximumFractionDigits: 0) } byte
+}
+admin-database-size-kib = { NUMBER($value, maximumFractionDigits: 1) } KiB
+admin-database-size-mib = { NUMBER($value, maximumFractionDigits: 1) } MiB
+admin-database-size-gib = { NUMBER($value, maximumFractionDigits: 1) } GiB
+admin-database-storage-analyze = Phân tích dữ liệu cần dọn dẹp
+admin-database-storage-analysis-summary = Kích thước cơ sở dữ liệu: { $size }. Dung lượng SQLite có thể tái sử dụng: { $reusable }. Bản ghi đủ điều kiện: { $records }.
+admin-database-storage-analysis-failed = Không thể phân tích dữ liệu lưu trữ. Không có dữ liệu nào bị thay đổi. Hãy kiểm tra nhật ký máy chủ để biết chi tiết.
+admin-database-storage-refresh-analysis = Làm mới kết quả phân tích
+admin-database-storage-cleanup = Dọn dẹp dữ liệu
+admin-database-storage-cleanup-confirm = Dọn dẹp dữ liệu an toàn ngay bây giờ? Ván chơi và các thay đổi tài khoản sẽ tạm dừng trong khi máy chủ tạo và kiểm tra một bản sao lưu an toàn, chỉ xóa các bản ghi tạm thời hoặc không còn liên kết được liệt kê, rồi kiểm tra kết quả. Tệp cơ sở dữ liệu sẽ không được thu gọn.
+admin-database-storage-cleanup-not-needed = Không cần dọn dẹp dữ liệu. Không tìm thấy bản ghi cơ sở dữ liệu đủ điều kiện hoặc tệp sao lưu tạm thời bị bỏ dở nào.
+admin-database-storage-cleanup-success = Đã dọn dẹp dữ liệu. Số bản ghi cơ sở dữ liệu đã xóa: { $records }. Số tệp sao lưu tạm thời bị bỏ dở đã xóa: { $files } ({ $file_size }). Dung lượng SQLite có thể tái sử dụng: { $reusable }. Hãy chạy thu gọn riêng nếu cần giảm kích thước tệp cơ sở dữ liệu. Bản sao lưu an toàn: { $filename }.
+admin-database-storage-cleanup-failed = Không thể dọn dẹp dữ liệu. Mọi bản sao lưu an toàn đã hoàn tất đều được giữ lại. Hãy kiểm tra nhật ký máy chủ trước khi thử lại.
+admin-database-storage-no-record-candidates = Hiện không có bản ghi cơ sở dữ liệu nào đủ điều kiện để dọn dẹp an toàn.
+admin-database-storage-temporary-files = Tệp sao lưu tạm PlayAural bị bỏ dở: { $count } ({ $size }).
+admin-database-storage-invalid-timestamps = Cảnh báo an toàn: { $count } bản ghi có mốc thời gian lưu giữ không hợp lệ. Hệ thống sẽ không tự đoán tuổi dữ liệu để coi chúng là đã hết hạn; hãy kiểm tra thủ công.
+admin-database-storage-exclusions = Luôn loại trừ khỏi dọn dẹp tự động: bàn đã lưu, kết quả ván chơi, lịch sử trò chuyện chung, báo cáo kiểm duyệt, tài khoản, bản ghi chặn còn hợp lệ, dữ liệu đang hoạt động, thống kê trò chơi, dữ liệu tương thích, bản sao lưu hợp lệ và nhật ký. Bàn đã lưu chỉ bị xóa khi chủ bàn hoặc Nhà phát triển chủ động thực hiện thao tác xóa.
+admin-database-storage-category-row = { $category }: { $count }
+admin-database-storage-category-expired-table-checkpoints = Bản lưu tạm để khôi phục bàn đã hết hạn
+admin-database-storage-category-expired-password-reset-tokens = Mã đặt lại mật khẩu đã hết hạn
+admin-database-storage-category-expired-bans = Bản ghi cấm đã được giữ quá { $days } ngày sau khi hết hạn
+admin-database-storage-category-stale-pending-friend-requests = Lời mời kết bạn đang chờ quá { $days } ngày
+admin-database-storage-category-orphaned-friendships = Quan hệ bạn bè không còn liên kết với tài khoản
+admin-database-storage-category-orphaned-user-blocks = Bản ghi chặn không còn liên kết với tài khoản
+admin-database-storage-category-stale-user-notifications = Thông báo người dùng cũ hơn { $days } ngày
+admin-database-storage-category-orphaned-user-notifications = Thông báo người dùng không còn liên kết với tài khoản
+admin-database-storage-category-expired-support-activity = Dữ liệu giới hạn gửi yêu cầu hỗ trợ đã hết hạn hoặc không còn chủ sở hữu
+admin-database-storage-category-expired-mutes = Bản ghi tắt tiếng đã hết hạn
+admin-database-storage-category-orphaned-mutes = Bản ghi tắt tiếng không còn liên kết với tài khoản
+admin-database-compact = Thu gọn cơ sở dữ liệu và thu hồi dung lượng trống
+admin-database-compact-confirm = Thu gọn cơ sở dữ liệu ngay bây giờ? Ván chơi và các thay đổi tài khoản sẽ tạm dừng. Một bản sao lưu an toàn đã được kiểm tra sẽ được tạo trước khi SQLite xây dựng lại cơ sở dữ liệu đang dùng. Thao tác này cần nhiều dung lượng đĩa tạm thời và nên được thực hiện vào lúc ít người dùng.
+admin-database-compact-success = Đã thu gọn cơ sở dữ liệu. Kích thước tệp thay đổi từ { $before } xuống { $after }; đã thu hồi { $reclaimed }. Bản sao lưu an toàn: { $filename }.
+admin-database-compact-failed = Không thể thu gọn cơ sở dữ liệu. Hệ thống không chủ ý thay đổi cơ sở dữ liệu đang dùng, và mọi bản sao lưu an toàn đã hoàn tất đều được giữ lại. Hãy kiểm tra nhật ký máy chủ để biết chi tiết.
+admin-database-maintenance-busy = Một thao tác độc quyền khác trên máy chủ đang hoạt động. Hãy chờ thao tác đó hoàn tất trước khi bắt đầu bảo trì cơ sở dữ liệu.
+database-maintenance-operation-backup = quá trình sao lưu cơ sở dữ liệu
+database-maintenance-operation-cleanup = quá trình dọn dẹp dữ liệu
+database-maintenance-operation-compaction = quá trình thu gọn cơ sở dữ liệu
+database-maintenance-not-active = Hiện không có hoạt động bảo trì cơ sở dữ liệu.
+database-maintenance-input-blocked = Máy chủ đang thực hiện { $operation }. Ván chơi, đăng nhập, đăng ký và các thay đổi tài khoản đang tạm dừng. Trình đơn hiện tại của bạn vẫn hiển thị, nhưng các thao tác sẽ không chạy cho đến khi bảo trì hoàn tất.
+database-maintenance-auth-blocked = Máy chủ đang bảo trì cơ sở dữ liệu. Đăng nhập, đăng ký và thay đổi mật khẩu đang tạm thời không khả dụng. Vui lòng thử lại sau khi bảo trì hoàn tất.
+database-maintenance-backup-started = Nhà phát triển đang sao lưu cơ sở dữ liệu của máy chủ. Ván chơi và các thay đổi tài khoản đang tạm dừng; trình đơn hiện tại vẫn hiển thị. Bạn sẽ được thông báo khi máy chủ hoạt động bình thường trở lại.
+database-maintenance-backup-completed = Đã sao lưu xong cơ sở dữ liệu của máy chủ. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại.
+database-maintenance-backup-failed = Không thể hoàn tất việc sao lưu cơ sở dữ liệu của máy chủ. Không có bản sao lưu chưa hoàn chỉnh nào được công bố. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại.
+database-maintenance-cleanup-started = Nhà phát triển đang dọn dẹp dữ liệu máy chủ. Ván chơi và các thay đổi tài khoản đang tạm dừng, nhưng trình đơn hiện tại vẫn hiển thị. Máy chủ sẽ tạo một bản sao lưu an toàn đã được kiểm tra trước. Bạn sẽ được thông báo khi dịch vụ hoạt động bình thường trở lại.
+database-maintenance-cleanup-completed = Đã dọn dẹp dữ liệu và kiểm tra cơ sở dữ liệu của máy chủ. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại.
+database-maintenance-cleanup-failed = Không thể dọn dẹp dữ liệu máy chủ một cách an toàn. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại.
+database-maintenance-compaction-started = Nhà phát triển đang thu gọn cơ sở dữ liệu của máy chủ. Ván chơi và các thay đổi tài khoản đang tạm dừng; trình đơn hiện tại vẫn hiển thị. Bạn sẽ được thông báo khi máy chủ hoạt động bình thường trở lại.
+database-maintenance-compaction-completed = Đã thu gọn xong cơ sở dữ liệu của máy chủ. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại.
+database-maintenance-compaction-failed = Không thể hoàn tất việc thu gọn cơ sở dữ liệu của máy chủ. Ván chơi và quyền truy cập tài khoản đang hoạt động bình thường trở lại mà không áp dụng việc thu gọn.
+database-maintenance-reopen-failed = Lỗi bảo trì cơ sở dữ liệu nghiêm trọng: không thể mở lại cơ sở dữ liệu đang dùng một cách an toàn, vì vậy máy chủ vẫn bị đóng băng. Vui lòng chờ Nhà phát triển khôi phục dịch vụ.
 
 account-approval = Duyệt tài khoản
 no-pending-accounts = Không có tài khoản nào chờ duyệt.
@@ -441,7 +656,6 @@ waiting-for-approval = Tài khoản của bạn đang chờ quản trị viên p
 account-approved-welcome = Tài khoản của bạn đã được duyệt! Chào mừng đến với PlayAural!
 account-declined-goodbye = Yêu cầu tài khoản của bạn đã bị từ chối.
 
-account-request = yêu cầu tài khoản
 account-action = đã thực hiện hành động tài khoản
 
 promote-admin = Thăng chức Admin
@@ -464,13 +678,16 @@ menu-page-last = Trang cuối
 admin-search-no-results = Không tìm thấy người dùng phù hợp. Hãy dùng Tìm theo tên người dùng để thử từ khóa khác.
 confirm-promote = Bạn có chắc muốn thăng chức admin cho { $player }?
 confirm-demote = Bạn có chắc muốn giáng chức admin của { $player }?
+admin-role-target-changed = { $player } không còn có vai trò như dự kiến. Hãy làm mới danh sách rồi thử lại.
 broadcast-to-all = Thông báo cho tất cả người dùng
 broadcast-to-admins = Chỉ thông báo cho các admin
 broadcast-to-nobody = Im lặng (không thông báo)
 promote-announcement = { $player } đã được thăng chức thành admin!
 promote-announcement-you = Bạn đã được thăng chức thành admin!
+promote-announcement-actor = Bạn đã thăng chức { $player } thành admin!
 demote-announcement = { $player } đã bị giáng chức khỏi vị trí admin.
 demote-announcement-you = Bạn đã bị giáng chức khỏi vị trí admin.
+demote-announcement-actor = Bạn đã giáng chức { $player } khỏi vị trí admin.
 not-admin-anymore = Bạn không còn là admin và không thể thực hiện hành động này.
 dev-only-action = Hành động này chỉ dành cho Nhà phát triển.
 
@@ -514,7 +731,10 @@ admin-penalty-remaining-minutes = { $count ->
 admin-penalty-remaining-less-minute = dưới 1 phút
 
 ban-broadcast = { $target } đã bị cấm bởi { $actor } vì { $reason }. Thời hạn: { $duration }.
+ban-broadcast-actor = Bạn đã cấm { $target } vì { $reason }. Thời hạn: { $duration }.
 unban-broadcast = { $target } đã được bỏ cấm bởi { $actor }.
+unban-broadcast-actor = Bạn đã bỏ cấm { $target }.
+unban-broadcast-target = Bạn đã được { $actor } bỏ cấm.
 
 banned-menu-title = Tài khoản bị cấm
 banned-reason = Lý do: { $reason }
@@ -522,7 +742,6 @@ banned-expires = Hết hạn: { $expires }
 banned-permanent = Hết hạn: Vĩnh viễn
 disconnect = Ngắt kết nối
 
-enter-custom-ban-reason = Nhập lý do cấm tùy chỉnh:
 
 mute-user = Tắt tiếng người dùng
 unmute-user = Bỏ tắt tiếng người dùng
@@ -535,22 +754,56 @@ mute-duration-1h = 1 giờ
 mute-duration-6h = 6 giờ
 mute-duration-1d = 1 ngày
 mute-duration-permanent = Vĩnh viễn
-enter-custom-mute-reason = Nhập lý do tắt tiếng tùy chỉnh:
 mute-broadcast = { $target } đã bị tắt tiếng bởi { $actor } vì { $reason }. Thời hạn: { $duration }.
+mute-broadcast-actor = Bạn đã tắt tiếng { $target } vì { $reason }. Thời hạn: { $duration }.
 unmute-broadcast = { $target } đã được bỏ tắt tiếng bởi { $actor }.
+unmute-broadcast-actor = Bạn đã bỏ tắt tiếng { $target }.
 you-have-been-muted = Bạn đã bị tắt tiếng. Lý do: { $reason }. Thời hạn: { $duration }.
 you-have-been-unmuted = Bạn đã được bỏ tắt tiếng. Bạn có thể trò chuyện lại.
 muted-remaining-seconds = Bạn đang bị tắt tiếng. Còn { $seconds } giây.
 muted-remaining-minutes = Bạn đang bị tắt tiếng. Còn { $minutes } phút.
 muted-permanent = Bạn đã bị tắt tiếng vĩnh viễn. Vui lòng liên hệ quản trị viên để biết thêm thông tin.
-auto-muted-seconds = Bạn đã bị tắt tiếng tạm thời vì spam. Còn { $seconds } giây.
-auto-muted-minutes = Bạn đã bị tắt tiếng tạm thời vì spam. Còn { $minutes } phút.
-auto-muted-applied-seconds = Bạn đã bị tự động tắt tiếng { $seconds } giây vì spam quá mức.
-auto-muted-applied-minutes = Bạn đã bị tự động tắt tiếng { $minutes } phút vì spam quá mức.
 chat-rate-limited = Chậm lại! Bạn đang gửi tin nhắn quá nhanh.
+chat-repeated-message = Vui lòng không gửi lặp lại cùng một tin nhắn.
 chat-global-disabled-send = Trò chuyện chung đang bị tắt trong tùy chọn của bạn. Hãy bật lại trò chuyện chung trước khi gửi tin nhắn chung.
+chat-global-channel-required-send = Hãy chọn ngôn ngữ cho trò chuyện chung trước khi gửi tin nhắn. Trò chuyện chung không được giám sát theo thời gian thực. Nếu có người chửi tục hoặc xúc phạm bạn, hãy chặn họ. Vui lòng báo cáo hành vi nghiêm trọng hoặc lặp lại để được xem xét sau.
+chat-global-log-unavailable = Trò chuyện chung đang tạm thời không khả dụng vì hệ thống không thể lưu tin nhắn này một cách an toàn. Vui lòng thử lại sau.
 chat-table-disabled-send = Trò chuyện trong bàn đang bị tắt trong tùy chọn của bạn. Hãy bật lại trò chuyện trong bàn trước khi gửi tin nhắn trong bàn.
-admin-spam-alert = Cảnh báo: { $username } đang spam quá mức và đã bị tự động tắt tiếng.
+chat-global-temporarily-disabled-send = Trò chuyện chung đã bị nhà phát triển tạm thời tắt.
+chat-invalid-channel = Kênh trò chuyện này không khả dụng.
+communication-channel-table = Trò chuyện bàn
+communication-channel-global = Trò chuyện chung
+communication-channel-team = Trò chuyện đội
+communication-channel-selected = Đã chọn { $channel }.
+communication-channel-stale = Kênh trò chuyện đó không còn khả dụng. Lựa chọn kênh của bạn đã được làm mới.
+communication-text-restricted = Bạn không thể gửi tin nhắn trong kênh này vào lúc này.
+communication-chat-message = { $player } trong { $channel }: { $message }
+communication-chat-message-you = Bạn trong { $channel }: { $message }
+communication-voice-room-label = Thoại { $channel }
+communication-voice-restricted = Bạn không thể dùng micrô trong kênh này vào lúc này.
+communication-voice-not-connected = Bạn phải kết nối trò chuyện thoại trước khi có thể dùng micrô.
+chat-invalid-message = Không thể gửi tin nhắn này vì định dạng không hợp lệ.
+chat-message-too-long = Tin nhắn quá dài. Mỗi tin nhắn chỉ được chứa tối đa { $limit } ký tự.
+
+report-user = Báo cáo người dùng
+enter-report-username = Nhập tên người dùng bạn muốn báo cáo.
+report-error-self = Bạn không thể báo cáo chính tài khoản của mình.
+report-select-reason = Báo cáo { $username }: hãy chọn lý do mô tả đúng nhất hành vi này.
+report-reason-spam = Spam hoặc liên tục gây rối
+report-reason-harassment = Quấy rối hoặc xúc phạm cá nhân
+report-reason-hateful-content = Nội dung thù ghét
+report-reason-sexual-content = Nội dung tình dục
+report-reason-threats = Đe dọa gây hại
+report-reason-personal-information = Chia sẻ thông tin cá nhân
+report-reason-other = Hành vi sai trái nghiêm trọng khác
+report-channel-unspecified = chưa chọn kênh trò chuyện chung
+report-confirm-summary = Báo cáo { $username } vì { $reason }. Kênh làm ngữ cảnh: { $channel }. Báo cáo sẽ được lưu để xem xét thủ công. Người dùng này sẽ không nhận thông báo và không tự động bị xử phạt.
+report-submit = Gửi báo cáo
+report-change-reason = Đổi lý do
+report-submitted = Báo cáo của bạn về { $username } đã được lưu cùng thời điểm gửi chính xác để xem xét thủ công. Người dùng này không nhận được thông báo. Bạn cũng có thể chặn { GENDER_TERM($username_gender, "object") } để ngăn liên hệ trực tiếp và ẩn tin nhắn chung { GENDER_TERM($username_gender, "possessive-determiner") }.
+report-target-cooldown = Gần đây bạn đã báo cáo { $username }. Chỉ gửi thêm báo cáo sau { $duration }; hãy dùng tính năng Chặn ngay nếu bạn không muốn nhận tin nhắn { GENDER_TERM($username_gender, "possessive-determiner") }.
+report-rate-limited = Gần đây bạn đã gửi nhiều báo cáo. Hãy thử lại sau { $duration }.
+report-failed = Không thể lưu báo cáo một cách an toàn. Vui lòng thử lại sau.
 
 broadcast-announcement = Gửi thông báo
 admin-broadcast-prompt = Nhập tin nhắn để thông báo cho tất cả người dùng đang trực tuyến. (Tin nhắn này sẽ gửi tới mọi người!)
@@ -562,9 +815,7 @@ view-motd = Xem MOTD hiện tại
 delete-motd = Xóa MOTD
 motd-version-prompt = Nhập số phiên bản MOTD mới (phải > 0):
 invalid-motd-version = Phiên bản MOTD không hợp lệ. Phải là một số dương.
-motd-prompt = Nhập MOTD cho ngôn ngữ { $language } (nhấn Enter để xuống dòng, Shift+Enter để gửi nếu đảo ngược phím):
 motd-created = Đã tạo thành công MOTD phiên bản { $version }.
-motd-cancelled = Đã hủy tạo MOTD.
 motd-deleted = MOTD đã bị xóa.
 motd-delete-empty = Không có MOTD nào đang hoạt động để xóa.
 motd-not-exists = Không có MOTD nào đang hoạt động.
@@ -573,7 +824,30 @@ motd-broadcast = Thông báo mới: { $message }
 error-no-languages = Lỗi: Không tìm thấy ngôn ngữ.
 ok = OK
 
+admin-localized-text-subject-motd = thông báo trong ngày
+admin-localized-text-subject-power = lý do tắt hoặc khởi động lại máy chủ
+admin-localized-text-subject-ban = lý do cấm tùy chỉnh
+admin-localized-text-subject-mute = lý do tắt tiếng tùy chỉnh
+admin-localized-text-instructions = Chỉnh sửa bản dịch { $subject }. Các ngôn ngữ chính thức là bắt buộc. Các ngôn ngữ cộng đồng là tùy chọn và sẽ dùng { $fallback } nếu để trống.
+admin-localized-text-motd-version = Phiên bản MOTD: { $version }
+admin-localized-text-official-heading = Ngôn ngữ chính thức, bắt buộc
+admin-localized-text-community-heading = Ngôn ngữ cộng đồng, tùy chọn
+admin-localized-text-field = { $language }: { $status }
+admin-localized-text-required-set = đã nhập, bắt buộc
+admin-localized-text-required-missing = chưa nhập, bắt buộc
+admin-localized-text-optional-set = đã nhập, tùy chọn
+admin-localized-text-optional-fallback = chưa nhập, tùy chọn, dùng ngôn ngữ dự phòng
+admin-localized-text-prompt = Nhập { $subject } bằng { $language }. Tối đa { $max } ký tự.
+admin-localized-text-too-long = Bản dịch quá dài. Giới hạn là { $max } ký tự.
+admin-localized-text-missing-required = Hãy nhập đủ các bản dịch bắt buộc trước. Còn thiếu: { $languages }.
+admin-localized-text-publish-motd = Đăng MOTD
+admin-localized-text-continue = Tiếp tục
+admin-localized-text-apply-ban = Áp dụng lệnh cấm
+admin-localized-text-apply-mute = Áp dụng lệnh tắt tiếng
+
 unknown-player = Người chơi không xác định
+unknown-user = Người dùng không xác định
+user-account-unavailable = Tài khoản người dùng này không còn tồn tại.
 
 logout-confirm-title = Bạn có chắc chắn muốn đăng xuất và thoát trò chơi không?
 logout-confirm-yes = Có, đăng xuất
@@ -581,7 +855,6 @@ logout-confirm-no = Không, ở lại
 
 system-name = Hệ thống
 server-restarting = Máy chủ sẽ khởi động lại trong { $seconds } giây nữa...
-server-restarting-now = Máy chủ đang khởi động lại ngay bây giờ. Vui lòng kết nối lại sau ít phút.
 server-shutting-down = Máy chủ sẽ tắt trong { $seconds } giây nữa...
 server-shutting-down-now = Máy chủ đang tắt ngay bây giờ. Tạm biệt!
 server-power-management = Quản lý nguồn máy chủ
@@ -607,31 +880,32 @@ server-power-reason-security = Bảo mật
 server-power-reason-technical = Sự cố kỹ thuật
 server-power-reason-custom = Lý do tùy chỉnh
 server-power-reason-unspecified = chưa nêu lý do
-server-power-custom-reason-prompt = Nhập lý do quản lý nguồn máy chủ cho { $language }:
 server-power-confirm-summary = Xác nhận { $action } sau { $duration }. Lý do: { $reason }.
 server-power-scheduled = Đã lên lịch { $action } sau { $duration }.
 server-power-already-scheduled = Đã có một lịch tắt hoặc khởi động lại máy chủ. Hãy hủy lịch hiện tại trước khi tạo lịch mới.
 server-power-cancel-none = Hiện không có lịch tắt hoặc khởi động lại máy chủ nào.
 server-power-cancelled = Đã hủy lịch tắt hoặc khởi động lại máy chủ.
 server-power-cancelled-broadcast = { $admin } đã hủy lịch { $action } máy chủ.
+server-power-cancelled-broadcast-you = Bạn đã hủy lịch { $action } máy chủ.
 server-power-command-removed = Lệnh chat /reboot và /stop đã được gỡ bỏ. Vui lòng dùng Quản trị, Quản lý nguồn máy chủ.
 server-power-finalizing-input-blocked = Máy chủ đang hoàn tất quá trình khởi động lại hoặc tắt. Vui lòng chờ máy khách tự ngắt kết nối.
+server-power-maintenance-active = Không thể lên lịch khởi động lại hoặc tắt máy chủ khi đang bảo trì cơ sở dữ liệu. Hãy chờ bảo trì hoàn tất rồi thử lại.
 server-power-finalize-failed = Không thể hoàn tất lịch { $action } một cách an toàn. Máy chủ vẫn đang hoạt động; vui lòng liên hệ quản trị viên.
 server-power-reboot-warning = Máy chủ sẽ khởi động lại sau { $duration }. Lý do: { $reason }. Đừng tự ngắt kết nối; máy khách sẽ tự kết nối lại, và các bàn đang chơi sẽ được giữ nguyên.
 server-power-shutdown-warning = Máy chủ sẽ tắt sau { $duration }. Lý do: { $reason }. Máy chủ sắp ngoại tuyến; hãy lưu các ván bạn muốn giữ trước khi máy chủ tắt.
 server-power-reboot-now = Máy chủ đang khởi động lại ngay bây giờ. Lý do: { $reason }. Đừng tự ngắt kết nối; máy khách sẽ tự kết nối lại, và các bàn đang chơi sẽ được giữ nguyên.
 server-power-shutdown-now = Máy chủ đang tắt ngay bây giờ. Lý do: { $reason }. Máy chủ sẽ ngoại tuyến.
 server-power-restore-waiting = Bàn này đã được khôi phục sau một lần khởi động lại theo lịch. Đang chờ tối đa { $seconds } giây để người chơi khác kết nối lại trước khi thay ghế vắng bằng bot.
-server-power-restore-input-blocked = Bàn này vẫn đang khôi phục sau lần khởi động lại theo lịch. Game tạm dừng tối đa { $seconds } giây nữa trong khi chờ { $players }; vui lòng thử lại sau khi hết thời gian chờ.
+server-power-restore-input-blocked = Bàn này vẫn đang khôi phục sau lần khởi động lại theo lịch. Ván chơi tạm dừng tối đa { $seconds } giây nữa trong khi chờ { $players }; vui lòng thử lại sau khi hết thời gian chờ.
 server-power-restore-missing-players-fallback = những người chơi còn lại
-server-power-restore-complete = Tất cả người chơi đang chơi đã kết nối lại sau lần khởi động lại theo lịch. Game tiếp tục.
-server-power-restore-complete-with-bots = Đã hết thời gian chờ kết nối lại sau lần khởi động lại theo lịch. Các ghế vắng đã được thay bằng bot, và game đang tiếp tục.
+server-power-restore-complete = Tất cả người chơi đang chơi đã kết nối lại sau lần khởi động lại theo lịch. Ván chơi tiếp tục.
+server-power-restore-complete-with-bots = Đã hết thời gian chờ kết nối lại sau lần khởi động lại theo lịch. Các ghế vắng đã được thay bằng bot.
 duration-seconds = { $count } giây
 duration-minutes = { $count } phút
 duration-hours = { $count } giờ
 duration-minutes-seconds = { $minutes } phút và { $seconds } giây
 duration-hours-minutes = { $hours } giờ và { $minutes } phút
-server-error-changing-language = Lỗi khi thay đổi ngôn ngữ: { $error }
+server-error-changing-language = Không thể thay đổi ngôn ngữ. Giao diện bằng ngôn ngữ trước đó vẫn được giữ nguyên.
 default-save-name = { $game } - { $date }
 
 speech-settings = Cài đặt giọng đọc
@@ -639,7 +913,6 @@ speech-mode-option = Chế độ đọc: { $status }
 speech-rate-option = Tốc độ đọc: { $value }%
 speech-voice-option = Giọng đọc: { $voice }
 select-voice = Chọn giọng đọc
-enter-speech-rate = Nhập tốc độ đọc (50-300)
 invalid-rate = Tốc độ đọc không hợp lệ. Vui lòng dùng giá trị từ 50 đến 300.
 mode-aria = Aria-live
 mode-web-speech = Web Speech API
@@ -655,8 +928,6 @@ mobile-tts-enter-rate = Nhập tốc độ đọc di động (50-200)
 mobile-tts-invalid-rate = Tốc độ đọc di động không hợp lệ. Vui lòng dùng giá trị từ 50 đến 200.
 
 player-kicked-offline = Người chơi { $player } đã bị đuổi (ngoại tuyến).
-game-paused-host-disconnect = Game tạm dừng. Đang chờ { $player } kết nối lại...
-game-resumed = { $player } đã kết nối lại. Tiếp tục game!
 
 auth-error-username-length = Tên đăng nhập phải dài từ 3 đến 30 ký tự.
 auth-error-username-invalid-chars = Tên đăng nhập chỉ được chứa chữ cái, chữ số và dấu cách (không được có nhiều dấu cách liên tiếp hoặc ký tự đặc biệt).
@@ -666,6 +937,7 @@ personal-and-options = Cá nhân và Tùy chỉnh
 profile = Hồ sơ
 friends = Bạn bè
 profile-registration-date = Ngày đăng ký: { $date }
+profile-date-unknown = Không xác định
 profile-username = Tên đăng nhập: { $username }
 profile-email = Email: { $email }
 admin-view-email = Chế độ xem của Quản trị viên - Email: { $email }
@@ -678,6 +950,76 @@ gender-male = Nam
 gender-female = Nữ
 gender-non-binary = Phi nhị giới
 gender-not-set = Chưa đặt
+
+# Các dạng ngữ pháp dùng chung theo giới tính tài khoản. Trò chơi có thể ghi
+# đè từng dạng bằng <context>-gender-term-<form> khi gọi GENDER_TERM; tên khóa
+# kỹ thuật context và form phải giữ nguyên, không dịch.
+gender-term-subject =
+    { $gender ->
+        [male] anh ấy
+        [female] cô ấy
+       *[other] họ
+    }
+gender-term-subject-capitalized =
+    { $gender ->
+        [male] Anh ấy
+        [female] Cô ấy
+       *[other] Họ
+    }
+gender-term-subject-be =
+    { $gender ->
+        [male] anh ấy
+        [female] cô ấy
+       *[other] họ
+    }
+gender-term-subject-be-capitalized =
+    { $gender ->
+        [male] Anh ấy
+        [female] Cô ấy
+       *[other] Họ
+    }
+gender-term-subject-have =
+    { $gender ->
+        [male] anh ấy có
+        [female] cô ấy có
+       *[other] họ có
+    }
+gender-term-subject-have-capitalized =
+    { $gender ->
+        [male] Anh ấy có
+        [female] Cô ấy có
+       *[other] Họ có
+    }
+gender-term-object =
+    { $gender ->
+        [male] anh ấy
+        [female] cô ấy
+       *[other] họ
+    }
+gender-term-possessive-determiner =
+    { $gender ->
+        [male] của anh ấy
+        [female] của cô ấy
+       *[other] của họ
+    }
+gender-term-possessive-determiner-capitalized =
+    { $gender ->
+        [male] Của anh ấy
+        [female] Của cô ấy
+       *[other] Của họ
+    }
+gender-term-possessive-pronoun =
+    { $gender ->
+        [male] của anh ấy
+        [female] của cô ấy
+       *[other] của họ
+    }
+gender-term-reflexive =
+    { $gender ->
+        [male] chính anh ấy
+        [female] chính cô ấy
+       *[other] chính họ
+    }
 
 action-set-edit = Đặt / Chỉnh sửa
 action-delete = Xóa
@@ -709,41 +1051,88 @@ auth-error-rate-limit = { error-rate-limit-login }
 friends-my-friends = Bạn bè của tôi
 friends-pending-requests = Lời mời kết bạn ({ $count })
 friends-no-pending-requests = Lời mời kết bạn
+friends-sent-requests = { $count ->
+    [0] Lời mời đã gửi
+   *[other] Lời mời đã gửi ({ $count })
+}
 friends-send-request = Gửi lời mời kết bạn
+friends-block-user = Chặn một người dùng
+enter-block-username = Nhập tên người dùng bạn muốn chặn:
+friends-blocked-users = { $count ->
+    [0] Người dùng bị chặn
+   *[other] Người dùng bị chặn ({ $count })
+}
+friends-blocked-empty = Bạn chưa chặn người dùng nào.
 friends-list-empty = Bạn chưa có người bạn nào.
 friend-status-offline = Ngoại tuyến
-friend-status-playing = Đang chơi { $game }
-friend-status-spectating = Đang xem { $game }
-friend-status-lobby = Menu chính
+friend-status-offline-last-online = Ngoại tuyến, trực tuyến lần cuối { $relative_time }
 friend-list-entry = { $username } ({ $status })
 
-friend-actions-title = Hành động cho { $username }
 view-profile = Xem hồ sơ
+block-user = Chặn người dùng
+unblock-user = Bỏ chặn người dùng
 join-table = Tham gia bàn
 remove-friend = Xóa bạn
 friend-remove-confirm = Xóa { $username } khỏi danh sách bạn bè của bạn?
 friend-remove-not-friends = { $username } không còn trong danh sách bạn bè của bạn.
 already-in-table = Bạn đã ở trong bàn này rồi.
 friend-removed-success = Đã xóa { $username } khỏi danh sách bạn bè của bạn.
-friend-removed-notify = { $username } đã xóa bạn khỏi danh sách bạn bè.
 
 no-pending-requests = Không có lời mời kết bạn nào đang chờ.
-friend-request-from = Lời mời kết bạn từ { $username }
+no-sent-requests = Bạn không có lời mời kết bạn đã gửi nào đang chờ.
+friend-request-to = Lời mời kết bạn đã gửi đến { $username }
 accept = Chấp nhận
 decline = Từ chối
 friend-accepted-success = Bạn và { $username } hiện đã là bạn bè.
-friend-accepted-notify = { $username } đã chấp nhận lời mời kết bạn của bạn!
 request-not-found = Lời mời kết bạn không còn tồn tại.
 friend-declined-success = Đã từ chối lời mời kết bạn.
-friend-declined-notify = { $username } đã từ chối lời mời kết bạn của bạn.
+friend-request-manage-sent = Quản lý lời mời kết bạn đã gửi
+friend-request-accept-action = Chấp nhận lời mời kết bạn
+friend-request-cancel-action = Hủy lời mời kết bạn
+friend-request-cancel-confirm = Hủy lời mời kết bạn đang chờ mà bạn đã gửi đến { $username }?
+friend-request-cancelled = Đã hủy lời mời kết bạn gửi đến { $username }.
+friend-request-cancel-unavailable = Lời mời kết bạn này không còn ở trạng thái chờ nên không thể hủy.
 
-public-profile-title = Hồ sơ của { $username }
+relative-time-just-now = vừa xong
+relative-time-minutes-ago = { $count ->
+    [one] 1 phút trước
+   *[other] { $count } phút trước
+}
+relative-time-hours-ago = { $count ->
+    [one] 1 giờ trước
+   *[other] { $count } giờ trước
+}
+relative-time-days-ago = { $count ->
+    [one] 1 ngày trước
+   *[other] { $count } ngày trước
+}
+relative-time-weeks-ago = { $count ->
+    [one] 1 tuần trước
+   *[other] { $count } tuần trước
+}
+relative-time-months-ago = { $count ->
+    [one] 1 tháng trước
+   *[other] { $count } tháng trước
+}
+relative-time-years-ago = { $count ->
+    [one] 1 năm trước
+   *[other] { $count } năm trước
+}
+
 enter-friend-username = Nhập tên người dùng bạn muốn kết bạn:
 friend-error-self = Bạn không thể gửi lời mời kết bạn cho chính mình.
 friend-error-already-friends = Bạn đã là bạn bè với người này.
 friend-error-duplicate = Bạn đã gửi một lời mời kết bạn cho người này rồi.
+friend-error-blocked-by-you = Bạn đã chặn { $username }. Hãy bỏ chặn { GENDER_TERM($username_gender, "object") } trước khi gửi lời mời kết bạn.
+friend-error-blocked = Bạn và { $username } không thể gửi lời mời kết bạn cho nhau.
 friend-request-sent = Đã gửi lời mời kết bạn đến { $username }.
-friend-request-received = Bạn đã nhận được một lời mời kết bạn mới từ { $username }.
+
+block-confirm = Chặn { $username }? Thao tác này sẽ xóa quan hệ bạn bè và mọi lời mời kết bạn đang chờ giữa hai người. Hai người sẽ không thể gửi lời mời kết bạn, tin nhắn riêng hoặc lời mời vào bàn cho nhau, đồng thời tin nhắn trò chuyện thông thường sẽ bị ẩn theo cả hai chiều. Khi lệnh chặn còn hiệu lực, mỗi người không thể vào một bàn mới do người kia làm chủ bàn hoặc khôi phục một bàn đã lưu có cả hai người. Việc chặn không đưa ai ra khỏi bàn chung, không cản trở việc trở lại chỗ đã được giữ và không tắt tiếng trò chuyện thoại trong bàn.
+block-success = Bạn đã chặn { $username }. Hai người không thể liên hệ trực tiếp qua các tính năng xã hội, tin nhắn trò chuyện thông thường { GENDER_TERM($username_gender, "possessive-determiner") } sẽ bị ẩn, đồng thời mỗi người không thể vào một bàn mới do người kia làm chủ bàn hoặc khôi phục một bàn đã lưu có cả hai người.
+block-error-self = Bạn không thể chặn chính mình.
+block-already-active = Bạn đã chặn { $username } rồi.
+block-no-longer-active = Lệnh chặn này không còn hiệu lực.
+unblock-success = Bạn đã bỏ chặn { $username }. Quan hệ bạn bè và các lời mời trước đây không được khôi phục.
 
 friends-grouped-requests = Bạn có lời mời kết bạn đang chờ từ: { $usernames }
 friends-grouped-accepted = Lời mời kết bạn của bạn đã được chấp nhận bởi: { $usernames }
@@ -754,8 +1143,10 @@ friends-and-others = { $names } và { $count } người khác
 send-private-message = Gửi tin nhắn riêng
 enter-pm-message = Nhập tin nhắn cho { $username }:
 pm-error-not-friends = Bạn chỉ có thể gửi tin nhắn riêng cho bạn bè.
+pm-error-blocked = Bạn và người dùng này không thể gửi tin nhắn riêng cho nhau.
 pm-error-offline = { $username } hiện không trực tuyến.
-pm-sent-success = Đã gửi tin nhắn đến { $username }.
+pm-error-self = Bạn không thể gửi tin nhắn riêng cho chính mình.
+pm-error-message-required = Hãy nhập tin nhắn riêng. Khi dùng ô trò chuyện, hãy kèm tên người dùng, ví dụ: @User xin chào.
 pm-sent-content = Bạn gửi đến { $username }: { $message }
 pm-received = Tin nhắn riêng từ { $username }: { $message }
 
@@ -764,39 +1155,115 @@ table-spectator-suffix = (Khán giả)
 host-management-set-private = Đặt bàn thành riêng tư
 host-management-set-public = Đặt bàn thành công khai
 host-management-invite = Mời bạn bè
+host-management-voice = Quản lý trò chuyện thoại
+host-management-switch-game = Chuyển sang trò chơi khác
 host-management-pass-host = Chuyển quyền chủ bàn
 host-management-kick = Đuổi người chơi
 host-management-kick-ban = Đuổi và cấm người chơi
+host-management-player-substitution = Thay người chơi
 host-management-restart-game = Khởi động lại ván chơi
 host-management-table-now-private = Bàn này hiện là riêng tư. Chỉ người được mời mới có thể tham gia.
 host-management-table-now-public = Bàn này hiện là công khai.
+host-game-switch-current = Trò chơi hiện tại: { $game }. { $seats ->
+    [one] Bàn đang có 1 chỗ chơi.
+   *[other] Bàn đang có { $seats } chỗ chơi.
+} Danh sách chỉ hiển thị những trò chơi đủ chỗ cho tất cả người đang chơi.
+host-game-switch-no-compatible-games = { $seats ->
+    [one] Hiện không có trò chơi nào khác đủ chỗ cho 1 người đang chơi.
+   *[other] Hiện không có trò chơi nào khác đủ chỗ cho cả { $seats } người đang chơi.
+}
+host-game-switch-confirm = Chuyển bàn này từ { $old_game } sang { $new_game }? Mọi người vẫn còn ở bàn sẽ được đưa vào phòng chờ mới và giữ nguyên vai trò người chơi hoặc khán giả; các bot cũng được giữ lại. Ván hoặc thiết lập phòng chờ hiện tại, tùy chọn, đội và trạng thái sẵn sàng sẽ bị hủy. Quyền chủ bàn, chế độ riêng tư, danh sách cấm và trò chuyện thoại vẫn được giữ nguyên. Những lời mời đang chờ của trò chơi cũ sẽ bị hủy.
+host-game-switch-target-unavailable = Trò chơi đó không còn khả dụng để chuyển sang. Không có trạng thái nào của bàn bị thay đổi.
+host-game-switch-roster-invalid = Danh sách thành viên đang kết nối của bàn không còn khớp với danh sách người tham gia ván, nên thao tác chuyển trò chơi đã bị chặn để không ai bị bỏ lại. Hãy trở về bàn và thử lại sau khi danh sách được cập nhật.
+host-game-switch-too-many-seats = Không thể chuyển sang { $game}: trò chơi này { $max ->
+    [one] chỉ hỗ trợ tối đa 1 chỗ chơi,
+   *[other] chỉ hỗ trợ tối đa { $max } chỗ chơi,
+} trong khi bàn hiện cần { $seats } chỗ.
+host-game-switch-failed = Không thể chuyển trò chơi một cách an toàn. Bàn và ván hiện tại vẫn được giữ nguyên.
+host-game-switch-you = Bạn đã chuyển bàn từ { $old_game } sang { $new_game }. Mọi người hiện ở phòng chờ mới; trò chuyện thoại của bàn vẫn được kết nối.
+host-game-switch-player = { $player } đã chuyển bàn từ { $old_game } sang { $new_game }. Mọi người hiện ở phòng chờ mới; trò chuyện thoại của bàn vẫn được kết nối.
 host-restart-confirm = Khởi động lại ván hiện tại và đưa bàn về phòng chờ? Người chơi hiện tại và trò chuyện thoại vẫn được giữ nguyên, nhưng ván đang chơi sẽ bị hủy.
 host-restart-broadcast = { $player } đã khởi động lại ván chơi. Bàn đã trở về phòng chờ.
+host-restart-you = Bạn đã khởi động lại ván chơi. Bàn đã trở về phòng chờ.
 host-restart-not-playing = Hiện không có ván nào đang chơi để khởi động lại.
+player-substitution-offer-action = Đưa một khán giả vào chỗ này
+player-substitution-seat-bot = Chỗ của bot: { $bot }
+player-substitution-seat-replacement = { $bot }, đang chơi ở chỗ dành riêng cho { $player }
+player-substitution-seat-self = Chỗ của bạn: { $player }
+player-substitution-seat-player = Chỗ của người chơi: { $player }
+player-substitution-no-seats = (Không có chỗ người chơi nào đang hoạt động)
+player-substitution-seat-unavailable = Chỗ người chơi đó không còn khả dụng để thay người. Không có vai trò nào thay đổi.
+player-substitution-no-spectators = (Không có khán giả phù hợp)
+player-substitution-spectator-unavailable = Khán giả đó không còn khả dụng để thay người. Không có vai trò nào thay đổi.
+player-substitution-user-busy = { $player } đang hoàn tất một phần nhập hoặc xem trạng thái khác. Hãy thử lại sau khi { GENDER_TERM($player_gender, "subject") } đóng phần đó.
+player-substitution-game-busy = Ván đang hoàn tất một lựa chọn đồng bộ hoặc khôi phục bàn nên tạm khóa việc thay người. Hãy thử lại sau khi quá trình đó kết thúc.
+player-substitution-offer-sent = Đã mời { $player } vào chỗ của { $seat }. Quyền điều khiển chỉ thay đổi sau khi { GENDER_TERM($player_gender, "subject") } chấp nhận.
+player-substitution-self-offer-sent = Đã mời { $player } vào chỗ của bạn. Nếu { GENDER_TERM($player_gender, "subject") } chấp nhận, bạn sẽ trở thành khán giả nhưng vẫn giữ quyền chủ bàn; kết quả cuối cùng của chỗ sẽ được ghi nhận cho { GENDER_TERM($player_gender, "object") }.
+player-substitution-self-incoming-consent-sent = Đã hỏi { $player } có đồng ý nhường chỗ { GENDER_TERM($player_gender, "possessive-determiner") } cho bạn hay không. Nếu { GENDER_TERM($player_gender, "subject") } đồng ý, bạn sẽ nhận quyền điều khiển ngay vì việc chọn chính mình đã xác nhận sự đồng ý của bạn.
+player-substitution-outgoing-consent-sent = Đã hỏi { $player } có đồng ý nhường chỗ { GENDER_TERM($player_gender, "possessive-determiner") } cho { $substitute } hay không. Nếu { GENDER_TERM($player_gender, "subject") } đồng ý, { $substitute } cũng phải chấp nhận trước khi quyền điều khiển thay đổi.
+player-substitution-offer-pending = { $player } đã có một yêu cầu thay người đang chờ trả lời.
+player-substitution-seat-offer-pending = Chỗ của { $seat } đã có một yêu cầu thay người đang chờ trả lời.
+player-substitution-self-seat-offer-pending = Chỗ của bạn đã có một yêu cầu thay người đang chờ trả lời.
+player-substitution-request-outgoing = { $host } muốn { $player } thay bạn ở chỗ hiện tại. Nếu chấp nhận, bạn sẽ trở thành khán giả và { GENDER_TERM($player_gender, "subject") } sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ. Không có bộ đếm giờ nào được đặt lại.
+player-substitution-request-outgoing-host-incoming = { $host } muốn thay bạn ở chỗ hiện tại. Nếu chấp nhận, bạn sẽ trở thành khán giả và { GENDER_TERM($host_gender, "subject") } sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ. Không có bộ đếm giờ nào được đặt lại.
+player-substitution-request-player = { $host } đang mời bạn vào chỗ của { $player } với sự đồng ý { GENDER_TERM($player_gender, "possessive-determiner") }. Nếu chấp nhận, bạn sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ; không có bộ đếm giờ nào được đặt lại và { GENDER_TERM($player_gender, "subject") } sẽ trở thành khán giả.
+player-substitution-request-host-seat = { $host } đang mời bạn vào chính chỗ { GENDER_TERM($host_gender, "possessive-determiner") }. Nếu chấp nhận, bạn sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ; không có bộ đếm giờ nào được đặt lại, còn { GENDER_TERM($host_gender, "subject") } sẽ trở thành khán giả nhưng vẫn giữ quyền chủ bàn.
+player-substitution-request-bot = { $host } đang mời bạn vào chỗ hiện do { $bot } điều khiển. Nếu chấp nhận, bạn sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ; không có bộ đếm giờ nào được đặt lại.
+player-substitution-request-replacement = { $host } đang mời bạn vào chỗ dành riêng cho { $player }, hiện do { $bot } điều khiển. Nếu chấp nhận, bạn sẽ nhận nguyên trạng thái ván, thông tin riêng, thời gian lượt còn lại cùng quyền được ghi nhận kết quả cuối cùng của chỗ; không có bộ đếm giờ nào được đặt lại và { GENDER_TERM($player_gender, "subject") } sẽ không thể trở lại chỗ này nữa.
+player-substitution-decline = Từ chối thay người
+player-substitution-accept = Chấp nhận thay người
+player-substitution-offer-expired = Yêu cầu thay người đã hết hạn. Không có vai trò nào thay đổi.
+player-substitution-offer-expired-host = { $player } đã không trả lời trước khi yêu cầu thay người hết hạn. Không có vai trò nào thay đổi.
+player-substitution-offer-declined = { $player } đã từ chối yêu cầu thay người. Không có vai trò nào thay đổi.
+player-substitution-no-longer-available = Yêu cầu thay người đó không còn khả dụng. Không có vai trò nào thay đổi.
+player-substitution-awaiting-incoming = { $player } giờ có thể chấp nhận hoặc từ chối việc thay người. Hiện chưa có vai trò nào thay đổi.
+player-substitution-complete-player-you = Bạn đã tiếp quản chỗ trước đây của { $player }. { GENDER_TERM($player_gender, "subject-capitalized") } giờ là khán giả.
+player-substitution-complete-outgoing-you = { $player } đã tiếp quản chỗ trước đây của bạn. Giờ bạn là khán giả.
+player-substitution-complete-player = { $player } đã tiếp quản chỗ trước đây của { $outgoing }. { GENDER_TERM($outgoing_gender, "subject-capitalized") } giờ là khán giả.
+player-substitution-complete-host-player-you = Bạn đã tiếp quản chỗ trước đây của { $player }. { GENDER_TERM($player_gender, "subject-capitalized") } giờ là khán giả và vẫn giữ quyền chủ bàn.
+player-substitution-complete-outgoing-host-you = { $player } đã tiếp quản chỗ trước đây của bạn. Giờ bạn là khán giả và vẫn giữ quyền chủ bàn.
+player-substitution-complete-host = { $player } đã tiếp quản chỗ trước đây của { $outgoing }. { GENDER_TERM($outgoing_gender, "subject-capitalized") } giờ là khán giả và vẫn giữ quyền chủ bàn.
+player-substitution-complete-bot-you = Bạn đã tiếp quản chỗ của { $bot }.
+player-substitution-complete-bot = { $player } đã tiếp quản chỗ của { $bot }.
+player-substitution-complete-replacement-you = Bạn đã tiếp quản chỗ dành riêng cho { $replaced_player } từ { $bot }. Quyền giữ chỗ trước đây đã kết thúc.
+player-substitution-complete-replacement = { $player } đã tiếp quản chỗ dành riêng cho { $replaced_player } từ { $bot }. Quyền giữ chỗ trước đây đã kết thúc.
 host-invite-no-friends = (Không có bạn bè nào để mời)
 host-invite-sent = Đã gửi lời mời đến { $player }.
-host-invite-friend-unavailable = Người bạn đó hiện không trực tuyến.
+host-invite-friend-unavailable = Hiện không thể mời người bạn đó.
 host-invite-already-pending = Lời mời đang chờ xử lý đã được gửi cho người bạn đó.
 host-invite-friend-busy = Người bạn đó đang trong một trò chơi.
+host-invite-pair-cooldown = Vui lòng chờ { $seconds ->
+    [one] 1 giây
+   *[other] { $seconds } giây
+} trước khi mời lại người bạn đó.
+host-invite-rate-limited = Bạn đang gửi lời mời vào bàn quá nhanh. Hãy thử lại sau { $seconds ->
+    [one] 1 giây
+   *[other] { $seconds } giây
+}.
 host-invite-declined = { $player } đã từ chối lời mời bàn của bạn.
-table-invite-received = { $host } đã mời bạn tham gia bàn { $game } của họ.
-table-invite-queued = { $host } đã mời bạn tham gia bàn { $game } của họ. Hãy hoàn tất phần nhập hiện tại để trả lời.
+table-invite-received = { $host } đã mời bạn tham gia bàn { $game } { GENDER_TERM($host_gender, "possessive-determiner") }.
+table-invite-queued = { $host } đã mời bạn tham gia bàn { $game } { GENDER_TERM($host_gender, "possessive-determiner") }. Hãy hoàn tất phần nhập hiện tại để trả lời.
 table-invite-expired = Lời mời bàn đã hết hạn.
+table-invite-no-longer-available = Lời mời vào bàn đó không còn hiệu lực.
 invite-accept = Chấp nhận lời mời
 invite-decline = Từ chối lời mời
 host-management-no-longer-host = Bạn không còn là chủ bàn này.
 host-pass-no-candidates = (Không có người chơi nào để chuyển quyền chủ bàn)
 host-pass-no-longer-host = Bạn đã chuyển quyền chủ bàn cho người chơi khác. Bạn không còn là chủ bàn này nữa.
 host-passed = { $player } hiện là chủ bàn.
+host-passed-you = Bạn hiện là chủ bàn.
 host-pass-failed = Không thể chuyển quyền chủ bàn. Người chơi có thể đã rời bàn.
 host-kick-no-candidates = (Không có người chơi nào để đuổi)
 host-kick-invalid-target = Mục tiêu đuổi không hợp lệ.
 host-kick-broadcast = { $player } đã bị đuổi khỏi bàn.
 host-kick-ban-broadcast = { $player } đã bị đuổi và cấm khỏi bàn.
+host-kick-confirm = Bạn đã đuổi { $player } khỏi bàn.
+host-kick-ban-confirm = Bạn đã đuổi và cấm { $player } khỏi bàn.
 host-kick-you = Bạn đã bị { $host } đuổi khỏi bàn.
 host-kick-ban-you = Bạn đã bị { $host } đuổi và cấm khỏi bàn.
 table-you-are-banned = Bạn bị cấm khỏi bàn này.
 table-private-invite-only = Bàn này là riêng tư. Bạn cần được chủ bàn mời để tham gia.
+table-join-social-blocked = Bạn không thể vào bàn này vì bạn và chủ bàn hiện không thể liên hệ trực tiếp qua các tính năng xã hội. Bạn vẫn có thể trở lại chỗ đã được giữ cho mình.
 
 voice-room-table-label = Thoại bàn { $game }
 voice-unavailable = Trò chuyện thoại hiện chưa khả dụng.
@@ -808,9 +1275,49 @@ voice-muted-seconds = Bạn đang bị tắt tiếng và không thể tham gia t
 voice-muted-minutes = Bạn đang bị tắt tiếng và không thể tham gia trò chuyện thoại. Còn { $minutes } phút.
 voice-muted-permanent = Bạn đang bị tắt tiếng và không thể tham gia trò chuyện thoại.
 voice-status-connected = { $player } đã kết nối vào trò chuyện thoại của bàn.
+voice-status-connected-you = Bạn đã kết nối vào trò chuyện thoại của bàn.
 voice-status-disconnected = { $player } đã ngắt kết nối khỏi trò chuyện thoại.
+voice-status-disconnected-you = Bạn đã ngắt kết nối khỏi trò chuyện thoại.
 voice-status-connection-lost = { $player } bị mất kết nối và đã bị đưa ra khỏi trò chuyện thoại.
+voice-status-connection-lost-you = Bạn đã bị mất kết nối và được đưa ra khỏi trò chuyện thoại.
 voice-status-left-table = { $player } đã rời bàn và rời khỏi trò chuyện thoại.
+voice-status-left-table-you = Bạn đã rời bàn và rời khỏi trò chuyện thoại.
+voice-member-status-connected = đang kết nối thoại
+voice-member-status-not-connected = chưa kết nối thoại
+voice-member-status-host-muted = bị chủ bàn tắt micrô
+voice-member-status-host-unmuted = được phép dùng micrô
+voice-member-entry = { $player}: { $status }
+voice-host-management-no-members = Không có thành viên nào khác trong bàn để quản lý.
+voice-host-target-summary = Trạng thái thoại của { $player}: { $voice_status}; { $moderation_status}.
+voice-host-mute-action = Tắt micrô của { $player }
+voice-host-unmute-action = Cho phép { $player } dùng micrô
+voice-host-cannot-mute-self = Khi đang là chủ bàn, bạn không thể tự tắt micrô của mình.
+voice-host-moderation-rate-limited = Trạng thái quản lý thoại đang bị thay đổi quá nhanh. Hãy thử lại sau { $seconds } giây.
+voice-host-muted-actor = Bạn đã tắt micrô của { $player } trong bàn này. Họ vẫn có thể nghe nhưng không thể phát âm thanh từ micrô.
+voice-host-muted-target = { $host } đã tắt micrô của bạn trong bàn này. Bạn vẫn có thể nghe nhưng không thể bật micrô.
+voice-host-muted-observer = { $host } đã tắt micrô của { $player } trong bàn này.
+voice-host-unmuted-actor = Bạn đã cho phép { $player } dùng lại micrô. Micrô của họ vẫn tắt cho đến khi họ chủ động bật lên.
+voice-host-unmuted-target = { $host } đã cho phép bạn dùng lại micrô. Micrô của bạn vẫn tắt cho đến khi bạn chủ động bật lên.
+voice-host-unmuted-observer = { $host } đã cho phép { $player } dùng lại micrô.
+voice-host-unmuted-self = Bạn đã tự cho phép mình dùng lại micrô. Micrô vẫn tắt cho đến khi bạn chủ động bật lên.
+voice-personal-settings-action = Cài đặt thoại cá nhân
+voice-personal-settings-summary = Cài đặt thoại cá nhân cho { $player}: âm lượng { $volume } phần trăm; { $mute_status}; { $connection_status}.
+voice-personal-status-muted = đã tắt tiếng riêng
+voice-personal-status-unmuted = chưa tắt tiếng riêng
+voice-personal-mute-action = Chỉ mình tôi không nghe { $player }
+voice-personal-unmute-action = Cho phép mình nghe lại { $player }
+voice-personal-volume-action = Đổi âm lượng riêng, hiện là { $volume } phần trăm
+voice-personal-volume-choice = { $volume } phần trăm
+voice-personal-reset-action = Đặt lại cài đặt thoại cá nhân
+voice-personal-muted = Bạn đã tắt tiếng riêng của { $player}. Chỉ mình bạn không còn nghe họ.
+voice-personal-unmuted = Bạn đã cho phép mình nghe lại { $player}.
+voice-personal-volume-set = Bạn đã đặt âm lượng riêng của { $player } thành { $volume } phần trăm.
+voice-personal-reset = Bạn đã đặt lại cài đặt thoại cá nhân cho { $player}.
+voice-member-left = Thành viên đó không còn ở bàn này. Các cài đặt thoại đang được giữ lại trong bàn không bị thay đổi.
+voice-settings-limit-reached = Bàn này đã đạt giới hạn an toàn cho cài đặt thoại. Không có cài đặt nào bị thay đổi.
+voice-settings-invalid = Cài đặt thoại đó không hợp lệ. Không có cài đặt nào bị thay đổi.
+voice-invalid-participant = Người tham gia thoại đó không hợp lệ.
+voice-moderation-provider-failed = Hiện chưa thể áp dụng thay đổi quản lý thoại. Không có cài đặt nào bị thay đổi; vui lòng thử lại.
 
 error-smtp-not-configured = Tính năng khôi phục mật khẩu hiện đang bị quản trị viên vô hiệu hóa.
 error-email-not-found = Không tìm thấy tài khoản nào với địa chỉ email đó.
@@ -818,3 +1325,12 @@ success-reset-email-sent = Mã khôi phục đã được gửi đến địa ch
 error-smtp-send-failed = Không thể gửi email khôi phục. Vui lòng thử lại sau.
 error-invalid-reset-code = Mã khôi phục không hợp lệ hoặc đã hết hạn.
 success-password-reset = Mật khẩu của bạn đã được đặt lại thành công. Bây giờ bạn có thể đăng nhập.
+
+game-paused-reconnect = Ván chơi tạm dừng để chờ người chơi bị mất kết nối trở lại.
+game-paused-no-human = Ván chơi tạm dừng: không còn người chơi nào trực tiếp điều khiển. Hãy nhận lại ghế của bạn hoặc nhờ chủ bàn đưa một người vào ghế trống.
+gameplay-resumed = Ván chơi tiếp tục.
+game-unranked-removed = Chỗ của { $player } đã bị xóa khỏi ván chơi. Ván này sẽ không được tính vào bảng xếp hạng hay điểm kỹ năng.
+game-unranked-removed-you = Chỗ của bạn đã bị xóa khỏi ván chơi. Ván này sẽ không được tính vào bảng xếp hạng hay điểm kỹ năng.
+game-unranked-released = Chỗ giữ cho { $player } đã được chuyển hẳn cho bot. Ván này sẽ không được tính vào bảng xếp hạng hay điểm kỹ năng.
+game-unranked-substituted = Một người chơi khác đã tiếp quản chỗ của { $player }. Ván này sẽ không được tính vào bảng xếp hạng hay điểm kỹ năng.
+game-unranked-substituted-you = Một người chơi khác đã tiếp quản chỗ của bạn. Ván này sẽ không được tính vào bảng xếp hạng hay điểm kỹ năng.

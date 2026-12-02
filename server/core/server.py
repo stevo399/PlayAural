@@ -3,13 +3,20 @@
 import asyncio
 import json
 import logging
+import math
 import re
+import secrets
 import signal
 import sys
-import unicodedata
-from datetime import datetime
+import time
+import weakref
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from ..game_utils import Player
 
 from .power import (
     POWER_REBOOT_EXIT_CODE,
@@ -18,19 +25,83 @@ from .power import (
     ScheduledPowerOperation,
     ServerPowerManager,
 )
+from .maintenance import ServerMaintenanceManager
+from .release_artifacts import (
+    RELEASE_DELIVERY_BROWSER,
+    RELEASE_DELIVERY_WINDOWS_ZIP,
+    RELEASE_KIND_APPLICATION,
+    RELEASE_KIND_SOUNDS,
+    ReleaseArtifact,
+    ReleaseArtifacts,
+    freeze_release_registry,
+    resolve_release_target,
+)
 from .tick import TickScheduler
-from ..administration.manager import ADMIN_MENU_IDS, AdministrationManager
+from ..administration.manager import (
+    ADMIN_DATABASE_BACKUP_CONFIRM_MENU,
+    ADMIN_DATABASE_COMPACT_CONFIRM_MENU,
+    ADMIN_DATABASE_MENU,
+    ADMIN_DATABASE_STORAGE_ANALYSIS_MENU,
+    ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU,
+    ADMIN_LOCALIZED_TEXT_MENU,
+    ADMIN_MENU_IDS,
+    ADMIN_MODERATION_CLEAR_CONFIRM_MENU,
+    ADMIN_MODERATION_CONTEXT_MENU,
+    ADMIN_MODERATION_HISTORY_MENU,
+    ADMIN_MODERATION_MESSAGES_MENU,
+    ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU,
+    ADMIN_MODERATION_MESSAGE_PERIOD_MENU,
+    ADMIN_MODERATION_MENU,
+    ADMIN_MODERATION_REPORT_DETAIL_MENU,
+    ADMIN_MODERATION_REPORTS_MENU,
+    ADMIN_MODERATION_SENDER_RESULTS_MENU,
+    AdministrationManager,
+)
 from ..network.websocket_server import WebSocketServer, ClientConnection
-from ..persistence.database import Database
+from ..persistence.database import Database, UserRecord
 from ..auth.auth import AuthManager, is_valid_email
 from ..auth.captcha import verify_captcha
 from ..auth.rate_limit import RateLimiter
-from ..auth.chat_rate_limit import ChatRateLimiter
+from ..auth.chat_rate_limit import (
+    ChatRateLimiter,
+    ChatRateLimitRejection,
+    ChatScope,
+    normalize_chat_content,
+)
 from ..auth.voice_rate_limit import VoiceRateLimiter
+from ..auth.table_interaction_rate_limit import (
+    TableInteractionRateLimiter,
+    TableInteractionScope,
+)
 from ..tables.manager import TableManager
+from ..tables.table import Table
+from ..copy_protocol import parse_copy_directive
 from ..users.network_user import NetworkUser
-from ..users.base import MenuItem, EscapeBehavior
+from ..gender import (
+    GENDER_OPTIONS,
+    Gender,
+    gender_localization_kwargs,
+    normalize_gender,
+)
+from ..users.base import (
+    EscapeBehavior,
+    MenuItem,
+    menu_selection_targets_server_inert,
+)
+from ..ui.confirmation import ConfirmationChoice, show_confirmation_menu
+from ..users.identity import find_username_prefix, normalize_username, username_key
 from ..users.preferences import UserPreferences, DiceKeepingStyle, PREF_CATEGORIES
+from ..users.roles import (
+    ADMIN_TRUST_LEVEL,
+    DEVELOPER_TRUST_LEVEL,
+    USER_TRUST_LEVEL,
+)
+from ..chat_channels import (
+    MAX_CHAT_MESSAGE_LENGTH,
+    normalize_global_chat_channel,
+    ordered_global_chat_channels,
+    recommended_global_chat_channel,
+)
 from ..games.registry import GameRegistry, get_game_class
 from ..games.categories import (
     CATEGORY_FILTER_ALL,
@@ -39,10 +110,21 @@ from ..games.categories import (
     normalize_categories,
 )
 from ..messages.localization import Localization
+from ..messages.localized_content import localized_penalty_reason_for_locale
+from ..messages.relative_time import format_relative_time, normalized_past_datetime
+from ..moderation.reports import (
+    AUTOMATED_SPAM_REPORT_COOLDOWN_SECONDS,
+    MODERATION_REPORT_NOTIFICATION_SOUND,
+    REPORT_REASON_CODE_SET,
+    REPORT_REASON_CODES,
+    AutomatedSpamEvidence,
+    report_reason_localization_key,
+)
 from ..menu_pagination import (
     DEFAULT_MENU_PAGE_SIZE,
     MENU_PAGE_IDS,
     PaginatedMenuPage,
+    announce_page_refresh,
     clamp_page,
     is_page_navigation,
     is_page_refresh,
@@ -53,35 +135,207 @@ from ..menu_pagination import (
 from ..documentation.manager import DocumentationManager
 from .smtp_mailer import SmtpMailer
 from ..users.bot import Bot
+from ..game_utils.stats_extractor import StatsExtractor
 from ..game_utils.stats_helpers import RatingHelper
-from ..voice import VoiceAuthorizationError, VoiceContext, VoiceService
+from ..voice import (
+    VOICE_PERSONAL_VOLUME_DEFAULT,
+    VOICE_SETTINGS_PROTOCOL_VERSION,
+    VoiceAuthorizationError,
+    VoiceContext,
+    VoiceService,
+    normalize_personal_voice_volume,
+    personal_voice_volume_choices,
+    validate_voice_settings_snapshot,
+)
 from ..game_utils.client_types import (
     is_mobile_client_type,
     is_web_client_type,
-    uses_self_voicing_settings_type,
 )
-from ..game_utils.bot_names import bot_name_key
 from ..game_utils.game_result import GameResult
+from ..audio import SameTurnAudioBatcher
 
 
-VERSION = "1.0.4.8"
-LATEST_CLIENT_VERSION = "1.0.4.8"
+VERSION = "1.0.5.3"
+# Legacy native-updater compatibility constants. Retain these exact names and
+# values until an explicit compatibility cleanup removes them.
 UPDATE_URL = "https://github.com/Daoductrung/PlayAural/releases/latest/download/PlayAural.zip"
 UPDATE_HASH = "" # Optional SHA256
 
-SOUNDS_VERSION = "2"
+SOUNDS_VERSION = "13"
 SOUNDS_URL = "https://github.com/Daoductrung/PlayAural/releases/latest/download/sounds.zip"
+SOUNDS_HASH = "" # Optional SHA256
+ANDROID_UPDATE_URL = "https://github.com/Daoductrung/PlayAural/releases/latest/download/PlayAural.apk"
+PUBLIC_LEADERBOARD_LIMIT = 10
+
+CLIENT_RELEASE_ARTIFACTS = freeze_release_registry(
+    {
+        "windows": ReleaseArtifacts(
+            target="windows",
+            application=ReleaseArtifact(
+                url=UPDATE_URL,
+                delivery=RELEASE_DELIVERY_WINDOWS_ZIP,
+                sha256=UPDATE_HASH,
+            ),
+            sounds=ReleaseArtifact(
+                url=SOUNDS_URL,
+                delivery=RELEASE_DELIVERY_WINDOWS_ZIP,
+                sha256=SOUNDS_HASH,
+            ),
+        ),
+        # Mobile sounds ship inside the APK, so either version gate downloads
+        # the same complete Android artifact.
+        "android": ReleaseArtifacts(
+            target="android",
+            application=ReleaseArtifact(
+                url=ANDROID_UPDATE_URL,
+                delivery=RELEASE_DELIVERY_BROWSER,
+            ),
+            sounds=ReleaseArtifact(
+                url=ANDROID_UPDATE_URL,
+                delivery=RELEASE_DELIVERY_BROWSER,
+            ),
+        ),
+        # Explicit placeholders keep unsupported/future targets visible in one
+        # registry without ever sending another platform's installer.
+        "macos": ReleaseArtifacts(target="macos"),
+        "linux": ReleaseArtifacts(target="linux"),
+        "ios": ReleaseArtifacts(target="ios"),
+        "web": ReleaseArtifacts(target="web"),
+    }
+)
 MAX_CLIENT_VOICE_IDENTIFIER_LENGTH = 512
 TABLE_CREATED_NOTIFICATION_SOUND = "table_created.ogg"
 TABLE_INVITE_NOTIFICATION_SOUND = "table_invite.ogg"
+TABLE_INVITE_ID_BYTES = 16
+TABLE_INVITE_ACTION_PREFIXES = {
+    "accept": "accept_invite_",
+    "decline": "decline_invite_",
+}
+PLAYER_SUBSTITUTION_NOTIFICATION_SOUND = TABLE_INVITE_NOTIFICATION_SOUND
+INTERACTIVE_TABLE_REQUEST_TIMEOUT_SECONDS = 30.0
 VOICE_CHAT_JOIN_SOUND = "voice_join.ogg"
 VOICE_CHAT_LEAVE_SOUND = "voice_leave.ogg"
+PRESENCE_AUDIO_PRIORITIES = {
+    "voice": 10,
+    "table": 20,
+}
+MAIN_MENU_MUSIC = "mainmus.ogg"
+WELCOME_SOUND = "welcome.ogg"
 ONLINE_USERS_PAGE_SIZE = DEFAULT_MENU_PAGE_SIZE
+ONLINE_USERS_SPOKEN_NAME_LIMIT = 20
+# Display order and classification shared by online summaries, menus and presence.
+USER_ROLE_MINIMUM_TRUST = {
+    "dev": DEVELOPER_TRUST_LEVEL,
+    "admin": ADMIN_TRUST_LEVEL,
+    "user": USER_TRUST_LEVEL,
+}
+ACTIVE_TABLE_SPECTATOR_PREVIEW_LIMIT = 3
+TABLE_CHAT_CONVERSATIONS = frozenset({"local", "table", "game"})
+SUPPORTED_CHAT_CONVERSATIONS = frozenset({"global", *TABLE_CHAT_CONVERSATIONS})
+# Global chat starts enabled and is controlled persistently from Chat
+# Moderation.
+GLOBAL_CHAT_ENABLED_SETTING_KEY = "global_chat_enabled"
+DEFAULT_GLOBAL_CHAT_SENDING_ENABLED = True
 VOICE_JOIN_AUTHORIZATION_WINDOW_SECONDS = 120
+SESSION_STATE_RETENTION_SECONDS = 300
+PRESENCE_OFFLINE_GRACE_SECONDS = 2.0
+PRESENCE_DUPLICATE_WINDOW_SECONDS = 5.0
+PRESENCE_EVENT_RETENTION_SECONDS = 300.0
+MAX_RECENT_PRESENCE_EVENTS = 4096
+PRESENCE_EVENT_SPECS = {
+    True: {
+        "message": "user-online",
+        "friend_message": "friend-online",
+        "sounds": {
+            "user": "online.ogg",
+            "friend": "onlinefriend.ogg",
+            "admin": "onlineadmin.ogg",
+            "developer": "onlinedev.ogg",
+        },
+    },
+    False: {
+        "message": "user-offline",
+        "friend_message": "friend-offline",
+        "sounds": {
+            "user": "offline.ogg",
+            "friend": "offlinefriend.ogg",
+            "admin": "offlineadmin.ogg",
+            "developer": "offlinedev.ogg",
+        },
+    },
+}
 HOST_RESTART_CONFIRM_MENU = "host_restart_confirm_menu"
+HOST_GAME_SWITCH_MENU = "host_game_switch_menu"
+HOST_GAME_SWITCH_CONFIRM_MENU = "host_game_switch_confirm_menu"
+HOST_GAME_SWITCH_ACTION_PREFIX = "switch_game_"
+HOST_SUBSTITUTION_SEAT_MENU = "host_substitution_seat_menu"
+HOST_SUBSTITUTION_SPECTATOR_MENU = "host_substitution_spectator_menu"
+PLAYER_SUBSTITUTION_PROMPT_MENU = "player_substitution_prompt_menu"
 FRIEND_REMOVE_CONFIRM_MENU = "friend_remove_confirm_menu"
+SENT_FRIEND_REQUESTS_MENU = "sent_friend_requests_menu"
+SENT_FRIEND_REQUEST_ACTIONS_MENU = "sent_friend_request_actions_menu"
+FRIEND_REQUEST_CANCEL_CONFIRM_MENU = "friend_request_cancel_confirm_menu"
+INCOMING_FRIEND_REQUEST_ITEM_PREFIX = "incoming_friend_request_"
+SENT_FRIEND_REQUEST_ITEM_PREFIX = "sent_friend_request_"
+USER_BLOCK_CONFIRM_MENU = "user_block_confirm_menu"
+USER_REPORT_REASON_MENU = "user_report_reason_menu"
+USER_REPORT_CONFIRM_MENU = "user_report_confirm_menu"
 TABLE_MEMBERS_MENU = "table_members_menu"
 TABLE_MEMBER_ACTIONS_MENU = "table_member_actions_menu"
+HOST_VOICE_MANAGEMENT_MENU = "host_voice_management_menu"
+HOST_VOICE_TARGET_MENU = "host_voice_target_menu"
+PERSONAL_VOICE_SETTINGS_MENU = "personal_voice_settings_menu"
+PERSONAL_VOICE_VOLUME_MENU = "personal_voice_volume_menu"
+PERSONAL_VOICE_VOLUME_ACTION_PREFIX = "personal_voice_volume_"
+FRIENDS_MENU_IDS = frozenset(
+    {
+        "friends_hub_menu",
+        "friends_list_menu",
+        "friend_actions_menu",
+        "friend_requests_menu",
+        "friend_request_actions_menu",
+        SENT_FRIEND_REQUESTS_MENU,
+        SENT_FRIEND_REQUEST_ACTIONS_MENU,
+        FRIEND_REQUEST_CANCEL_CONFIRM_MENU,
+        FRIEND_REMOVE_CONFIRM_MENU,
+        "blocked_users_menu",
+        "blocked_user_actions_menu",
+        USER_BLOCK_CONFIRM_MENU,
+        USER_REPORT_REASON_MENU,
+        USER_REPORT_CONFIRM_MENU,
+        "public_profile_menu",
+        "send_friend_request_input",
+        "block_user_input",
+        "report_user_input",
+        "send_pm_input",
+    }
+)
+NON_RESUMABLE_ACTION_MENUS = frozenset(
+    {
+        "broadcast_choice_menu",
+        "demote_confirm_menu",
+        "email_confirm_menu",
+        FRIEND_REMOVE_CONFIRM_MENU,
+        FRIEND_REQUEST_CANCEL_CONFIRM_MENU,
+        USER_BLOCK_CONFIRM_MENU,
+        USER_REPORT_REASON_MENU,
+        USER_REPORT_CONFIRM_MENU,
+        ADMIN_MODERATION_CLEAR_CONFIRM_MENU,
+        HOST_RESTART_CONFIRM_MENU,
+        HOST_GAME_SWITCH_CONFIRM_MENU,
+        PLAYER_SUBSTITUTION_PROMPT_MENU,
+        "kick_confirm_menu",
+        "logout_confirm_menu",
+        "promote_confirm_menu",
+        "server_power_confirm_menu",
+    }
+)
+RESTORE_FOCUS_FIELDS = (
+    "_last_selection_id",
+    "_last_selection_position",
+    "_restore_focus_id",
+    "_restore_focus_position",
+)
 OPTIONS_MENU_IDS = frozenset(
     {
         "options_menu",
@@ -89,6 +343,7 @@ OPTIONS_MENU_IDS = frozenset(
         "volume_selection_menu",
         "options_accessibility_submenu",
         "options_notifications_submenu",
+        "global_chat_channel_menu",
         "game_options_menu",
         "pref_category_menu",
         "pref_detail_menu",
@@ -189,22 +444,25 @@ class Server:
     # This prevents active games from swallowing interactions meant for global overlays (like options or online list).
     GLOBAL_SYSTEM_MENUS = {
         "main_menu", "personal_options_menu", "games_menu", "tables_menu",
-        "game_category_filter_menu", "active_tables_menu", "active_tables_filter_menu", "join_menu",
+        "game_category_filter_menu", "active_tables_menu", "active_tables_filter_menu",
         *OPTIONS_MENU_IDS,
         "saved_tables_menu", "saved_table_actions_menu",
         "leaderboards_menu", "leaderboard_types_menu", "game_leaderboard",
         "my_stats_menu", "my_game_stats", "profile_menu", "gender_menu",
-        "bio_actions_menu", "email_confirm_menu", "friends_hub_menu",
-        "friends_list_menu", "friend_actions_menu", "friend_requests_menu",
-        "friend_request_actions_menu", FRIEND_REMOVE_CONFIRM_MENU,
-        "public_profile_menu", "online_users",
-        "online_user_actions_menu", *ADMIN_MENU_IDS, "logout_confirm_menu",
+        "bio_actions_menu", "email_confirm_menu", *FRIENDS_MENU_IDS,
+        "online_users",
+        *ADMIN_MENU_IDS, "logout_confirm_menu",
         "documentation_menu", "doc_games_menu", "doc_viewer", "email_input",
-        "bio_input", "send_friend_request_input", "send_pm_input",
+        "bio_input",
         "speech_rate_input", "mobile_tts_rate_input", "waiting_for_approval",
         "host_management_menu", "host_invite_menu", "host_pass_menu",
         "host_kick_menu", "host_kick_ban_menu", HOST_RESTART_CONFIRM_MENU,
+        HOST_GAME_SWITCH_MENU, HOST_GAME_SWITCH_CONFIRM_MENU,
+        HOST_SUBSTITUTION_SEAT_MENU, HOST_SUBSTITUTION_SPECTATOR_MENU,
+        PLAYER_SUBSTITUTION_PROMPT_MENU,
         TABLE_MEMBERS_MENU, TABLE_MEMBER_ACTIONS_MENU,
+        HOST_VOICE_MANAGEMENT_MENU, HOST_VOICE_TARGET_MENU,
+        PERSONAL_VOICE_SETTINGS_MENU, PERSONAL_VOICE_VOLUME_MENU,
         "table_invite_prompt", "game_over",
     }
 
@@ -217,7 +475,11 @@ class Server:
     IN_GAME_OVERLAY_MENUS = {
         "host_management_menu", "host_invite_menu", "host_pass_menu",
         "host_kick_menu", "host_kick_ban_menu", HOST_RESTART_CONFIRM_MENU,
+        HOST_GAME_SWITCH_MENU, HOST_GAME_SWITCH_CONFIRM_MENU,
+        HOST_SUBSTITUTION_SEAT_MENU, HOST_SUBSTITUTION_SPECTATOR_MENU,
         TABLE_MEMBERS_MENU, TABLE_MEMBER_ACTIONS_MENU,
+        HOST_VOICE_MANAGEMENT_MENU, HOST_VOICE_TARGET_MENU,
+        PERSONAL_VOICE_SETTINGS_MENU, PERSONAL_VOICE_VOLUME_MENU,
     }
 
     GAMEPLAY_CLIENT_MENU_IDS = {
@@ -233,6 +495,7 @@ class Server:
         host: str = "0.0.0.0",
         port: int = 8000,
         db_path: str = "PlayAural.db",
+        database_backup_dir: str | Path | None = None,
         locales_dir: str | Path | None = None,
         ssl_cert: str | Path | None = None,
         ssl_key: str | Path | None = None,
@@ -254,8 +517,32 @@ class Server:
         self._users: dict[str, NetworkUser] = {}  # username -> NetworkUser
         self._user_states: dict[str, dict] = {}  # username -> UI state
         self._pending_disconnects: dict[str, asyncio.Task] = {} # username -> broadcast task
-        # Pending table invites: invitee_username -> {table_id, host_username, task, deferred, game_name}
+        # Runtime-only, bounded debounce state. Presence events are derived
+        # from live sessions and must never be persisted with account data.
+        self._recent_presence_events: dict[str, tuple[bool, float]] = {}
+        self._social_block_revision = 0
+        self._session_locks: weakref.WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = weakref.WeakValueDictionary()
+        self._table_voice_settings_locks: weakref.WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = weakref.WeakValueDictionary()
+        self._pending_session_state_cleanups: dict[str, asyncio.Task] = {}
+        # Ordered, runtime-only teardown hooks for authenticated activities.
+        # Clients request one generic logout; the server remains authoritative
+        # about every area that must be left before the session is retired.
+        self._session_exit_handlers: tuple[
+            Callable[[NetworkUser], Awaitable[None]], ...
+        ] = (self._leave_table_for_session_exit,)
+        # Pending table invites are runtime-only, expiry-bounded, and pinned to
+        # a unique generation plus both immutable account IDs.
         self._pending_invites: dict[str, dict] = {}
+        # Runtime-only consent requests. They are bounded by an expiry task and
+        # are cancelled on disconnect, table teardown, restart, host changes,
+        # blocking, or any stale acceptance precondition.
+        self._pending_player_substitutions: dict[str, dict[str, Any]] = {}
         # One deferred forward navigation per user while a read-only game
         # status box owns the UI. Last request wins.
         self._deferred_navigation: dict[
@@ -263,6 +550,10 @@ class Server:
             tuple[Callable[..., None], tuple[Any, ...], dict[str, Any]],
         ] = {}
         self.power_manager = ServerPowerManager(self)
+        self.maintenance_manager = ServerMaintenanceManager(
+            self,
+            backup_dir=database_backup_dir,
+        )
         self._stopping = False
         self._serve_stop_event: asyncio.Event | None = None
         self._requested_exit_code = 0
@@ -271,8 +562,20 @@ class Server:
             "table": self._resolve_table_voice_context,
         }
         self._voice_presence_by_user: dict[str, dict[str, str]] = {}
-        self._voice_join_authorizations_by_user: dict[str, dict[str, str | float]] = {}
+        self._voice_join_authorizations_by_user: dict[
+            str,
+            dict[str, str | float | bool],
+        ] = {}
+        self._next_voice_join_authorization_expiry: float | None = None
+        self._presence_audio_batcher = SameTurnAudioBatcher()
+        self._pending_voice_context_closures: dict[
+            tuple[str, str, str], asyncio.Task
+        ] = {}
         self._audio_input_devices_by_user: dict[str, list[dict[str, str]]] = {}
+        # The database-backed value replaces this default immediately after
+        # startup connects. Keeping a local copy makes the chat hot path
+        # synchronous and avoids a settings query for every message.
+        self._global_chat_sending_enabled = DEFAULT_GLOBAL_CHAT_SENDING_ENABLED
 
         # Initialize admin manager
         self.admin_manager = AdministrationManager(self)
@@ -281,6 +584,7 @@ class Server:
         self._rate_limiter = RateLimiter()
         self._chat_rate_limiter = ChatRateLimiter()
         self._voice_rate_limiter = VoiceRateLimiter()
+        self._table_interaction_rate_limiter = TableInteractionRateLimiter()
 
         # Initialize localization
         if locales_dir is None:
@@ -300,6 +604,62 @@ class Server:
     def user_states(self) -> dict[str, dict]:
         return self._user_states
 
+    @property
+    def global_chat_sending_enabled(self) -> bool:
+        """Return the live server-wide global-chat availability state."""
+        return bool(
+            getattr(
+                self,
+                "_global_chat_sending_enabled",
+                DEFAULT_GLOBAL_CHAT_SENDING_ENABLED,
+            )
+        )
+
+    def _load_persistent_server_settings(self) -> None:
+        """Load server-wide controls after the database is connected."""
+        try:
+            enabled = self._db.get_boolean_server_setting(
+                GLOBAL_CHAT_ENABLED_SETTING_KEY,
+                default=DEFAULT_GLOBAL_CHAT_SENDING_ENABLED,
+            )
+        except ValueError:
+            logging.getLogger("playaural").exception(
+                "Invalid persisted global-chat setting; global chat is disabled"
+            )
+            enabled = False
+        self._global_chat_sending_enabled = enabled
+
+    def set_global_chat_sending_enabled(self, enabled: bool) -> None:
+        """Persist and apply the server-wide global-chat availability state."""
+        if type(enabled) is not bool:
+            raise TypeError("Global-chat availability requires a bool value")
+        self._db.set_boolean_server_setting(
+            GLOBAL_CHAT_ENABLED_SETTING_KEY,
+            enabled,
+        )
+        self._global_chat_sending_enabled = enabled
+
+    def _prune_obsolete_game_data(self) -> None:
+        """Remove data outside the current registered game/stat schema."""
+        game_classes = GameRegistry.get_all()
+        valid_game_types = {game_class.get_type() for game_class in game_classes}
+        supported_stats = {
+            game_class.get_type(): StatsExtractor.supported_persisted_stat_keys(
+                game_class
+            )
+            for game_class in game_classes
+        }
+        rating_game_types = {
+            game_class.get_type()
+            for game_class in game_classes
+            if "rating" in game_class.get_supported_leaderboards()
+        }
+        self._db.prune_unregistered_game_data(valid_game_types)
+        self._db.prune_unsupported_leaderboard_data(
+            supported_stats,
+            rating_game_types,
+        )
+
     async def start(self) -> None:
         """
 PlayAural Server
@@ -309,85 +669,75 @@ PlayAural Server
         self._requested_exit_code = 0
         self._stopping = False
 
-        # Connect to database. Server startup owns guarded corruption recovery:
-        # a malformed SQLite file is quarantined before a fresh schema is built.
-        self._db.connect(recover_corrupt=True)
-        self._db.prune_unregistered_game_data(
-            {game_class.get_type() for game_class in GameRegistry.get_all()}
+        # Startup is fail-closed: the database layer never replaces a suspect
+        # file, and an older schema receives a durable backup before migration.
+        self._db.connect(
+            migration_backup_dir=self.maintenance_manager.backup_dir,
         )
-        stat_keys_by_game, rating_game_types = self._get_leaderboard_prune_spec()
-        self._db.prune_unsupported_leaderboard_data(
-            stat_keys_by_game,
-            rating_game_types,
-        )
-        self._auth = AuthManager(self._db)
+        try:
+            self._prune_obsolete_game_data()
+            self._load_persistent_server_settings()
+            self._auth = AuthManager(self._db)
 
-        # Initialize trust levels for users
-        promoted_user = self._db.initialize_trust_levels()
-        if promoted_user:
-            print(f"User '{promoted_user}' has been promoted to admin (trust level 2).")
+            # Initialize trust levels for users
+            promoted_user = self._db.initialize_trust_levels()
+            if promoted_user:
+                print(
+                    f"User '{promoted_user}' has been promoted to developer "
+                    f"(trust level {DEVELOPER_TRUST_LEVEL})."
+                )
 
-        # Load existing tables
-        self._load_tables()
+            # Load existing tables without consuming their recovery records.
+            # The records remain durable until every startup stage succeeds.
+            self._load_tables()
 
-        # Start WebSocket server
-        self._ws_server = WebSocketServer(
-            host=self.host,
-            port=self.port,
-            on_connect=self._on_client_connect,
-            on_disconnect=self._on_client_disconnect,
-            on_message=self._on_client_message,
-            ssl_cert=self._ssl_cert,
-            ssl_key=self._ssl_key,
-        )
-        await self._ws_server.start()
+            # Start WebSocket server
+            self._ws_server = WebSocketServer(
+                host=self.host,
+                port=self.port,
+                on_connect=self._on_client_connect,
+                on_disconnect=self._on_client_disconnect,
+                on_message=self._on_client_message,
+                ssl_cert=self._ssl_cert,
+                ssl_key=self._ssl_key,
+            )
+            await self._ws_server.start()
 
-        # Start tick scheduler
-        self._tick_scheduler = TickScheduler(self._on_tick)
-        await self._tick_scheduler.start()
+            # Start tick scheduler
+            self._tick_scheduler = TickScheduler(self._on_tick)
+            await self._tick_scheduler.start()
+
+            # Checkpoints are one-time recovery records. Consume them only
+            # after SQLite, deserialization, networking, and ticking are ready.
+            self._db.delete_all_tables()
+        except BaseException:
+            if self._tick_scheduler is not None:
+                try:
+                    await self._tick_scheduler.stop()
+                except BaseException:
+                    logging.getLogger("playaural").exception(
+                        "Failed to stop the tick scheduler after startup failed"
+                    )
+                self._tick_scheduler = None
+            if self._ws_server is not None:
+                try:
+                    await self._ws_server.stop()
+                except BaseException:
+                    logging.getLogger("playaural").exception(
+                        "Failed to stop the WebSocket server after startup failed"
+                    )
+                self._ws_server = None
+            self._discard_restored_tables_after_failed_startup()
+            try:
+                self._db.close()
+            except BaseException:
+                logging.getLogger("playaural").exception(
+                    "Failed to close SQLite after startup failed"
+                )
+            raise
 
         protocol = "wss" if self._ssl_cert else "ws"
         print(f"Server running on {protocol}://{self.host}:{self.port}")
-
-    def _get_leaderboard_prune_spec(self) -> tuple[dict[str, set[str]], set[str]]:
-        """Build persisted leaderboard stat allowlists from registered games."""
-        built_in_stat_keys = {
-            "games_played": {"games_played"},
-            "wins": {"wins", "losses"},
-            "total_score": {"total_score"},
-            "high_score": {"high_score"},
-        }
-        stat_keys_by_game: dict[str, set[str]] = {}
-        rating_game_types: set[str] = set()
-
-        for game_class in GameRegistry.get_all():
-            game_type = game_class.get_type()
-            supported = set(game_class.get_supported_leaderboards())
-            stat_keys: set[str] = set()
-            for leaderboard_type, stat_keys_for_type in built_in_stat_keys.items():
-                if leaderboard_type in supported:
-                    stat_keys.update(stat_keys_for_type)
-            if "rating" in supported:
-                rating_game_types.add(game_type)
-
-            for config in game_class.get_leaderboard_types():
-                leaderboard_id = config["id"]
-                aggregate = config.get("aggregate", "sum")
-                if config.get("path"):
-                    if aggregate == "max":
-                        stat_keys.add(f"custom_{leaderboard_id}_high")
-                    elif aggregate == "avg":
-                        stat_keys.add(f"custom_{leaderboard_id}_sum")
-                        stat_keys.add(f"custom_{leaderboard_id}_count")
-                    else:
-                        stat_keys.add(f"custom_{leaderboard_id}")
-                elif config.get("numerator") and config.get("denominator"):
-                    stat_keys.add(f"custom_{leaderboard_id}_numerator")
-                    stat_keys.add(f"custom_{leaderboard_id}_denominator")
-
-            stat_keys_by_game[game_type] = stat_keys
-
-        return stat_keys_by_game, rating_game_types
 
     async def stop(
         self,
@@ -405,12 +755,18 @@ PlayAural Server
         self._stopping = True
         print("Stopping server...")
 
+        # A worker-thread backup or VACUUM cannot be cancelled safely. Wait for
+        # its SQLite handle to close before shutdown touches the live database.
+        await self.maintenance_manager.wait_until_storage_idle()
+        self.maintenance_manager.wake_blocked_work_for_shutdown()
+
         # Stop tick scheduler first so no more game ticks fire during shutdown.
         if self._tick_scheduler:
             await self._tick_scheduler.stop()
             self._tick_scheduler = None
 
-        if preserve_tables and save_before_disconnect:
+        database_connected = self._db._conn is not None
+        if preserve_tables and save_before_disconnect and database_connected:
             self._save_tables(
                 checkpoint_kind=checkpoint_kind,
                 checkpoint_expires_at=checkpoint_expires_at,
@@ -434,10 +790,19 @@ PlayAural Server
         for task in list(self._pending_disconnects.values()):
             task.cancel()
         self._pending_disconnects.clear()
+        self._recent_presence_events.clear()
+        for task in list(self._pending_session_state_cleanups.values()):
+            task.cancel()
+        self._pending_session_state_cleanups.clear()
+        for task in list(self._pending_voice_context_closures.values()):
+            task.cancel()
+        self._pending_voice_context_closures.clear()
+        self._presence_audio_batcher.cancel()
 
-        if clear_table_checkpoints:
+        database_connected = self._db._conn is not None
+        if clear_table_checkpoints and database_connected:
             self._db.delete_all_tables()
-        elif preserve_tables and not save_before_disconnect:
+        elif preserve_tables and not save_before_disconnect and database_connected:
             # Save all tables after all connections have been processed.
             self._save_tables(
                 checkpoint_kind=checkpoint_kind,
@@ -455,20 +820,22 @@ PlayAural Server
 
         tables = self._db.load_all_tables()
         for table in tables:
-            self._tables.add_table(table)
+            game_class = get_game_class(table.game_type)
+            if not game_class:
+                raise RuntimeError(
+                    "Could not restore table "
+                    f"{table.table_id!r}: unknown game type {table.game_type!r}"
+                )
 
             # Restore game from JSON if present
             if table.game_json:
-                game_class = get_game_class(table.game_type)
-                if not game_class:
-                    print(f"WARNING: Could not find game class for {table.game_type}")
-                    continue
-
                 # Deserialize game and rebuild runtime state
                 game = game_class.from_json(table.game_json)
                 game.rebuild_runtime_state()
                 table.game = game
                 game._table = table
+                game.ensure_bot_display_names()
+                table.game_json = game.to_json()
 
                 # Setup keybinds (runtime only, not serialized)
                 game.setup_keybinds()
@@ -482,11 +849,35 @@ PlayAural Server
             if getattr(table, "_checkpoint_kind", "") == "planned_reboot":
                 table.mark_power_restored(POWER_RESTORE_GRACE_SECONDS)
 
+        # Publish restored tables only after the complete checkpoint set has
+        # validated, so a failed retry cannot inherit a partial runtime roster.
+        for table in tables:
+            self._tables.add_table(table)
+
         print(f"Loaded {len(tables)} tables from database.")
 
-        # Delete all tables from database after loading to prevent stale data
-        # on subsequent restarts. Tables will be re-saved on shutdown.
-        self._db.delete_all_tables()
+    def _discard_restored_tables_after_failed_startup(self) -> None:
+        """Release unpublished runtime restores while preserving checkpoints."""
+        for table in self._tables.get_all_tables():
+            game = table.game
+            if game is not None:
+                try:
+                    game._destroyed = True
+                    game.on_discard()
+                except BaseException:
+                    logging.getLogger("playaural").exception(
+                        "Failed to release a restored game after startup failed"
+                    )
+                finally:
+                    game._users.clear()
+                    game._table = None
+            table._users.clear()
+            table._manager = None
+            table._server = None
+            table._db = None
+
+        self._tables = TableManager()
+        self._tables._server = self
 
     def _save_tables(
         self,
@@ -553,10 +944,20 @@ PlayAural Server
 
     async def _close_all_voice_contexts_for_power(self) -> None:
         """Close runtime voice contexts before a server power transition."""
-        active_voice_sessions = list(self._voice_presence_by_user.items())
+        active_voice_sessions = dict(self._voice_join_authorizations_by_user)
+        active_voice_sessions.update(self._voice_presence_by_user)
         self._voice_presence_by_user.clear()
-        for voice_username, presence in active_voice_sessions:
-            self._clear_voice_join_authorization(voice_username)
+        self._voice_join_authorizations_by_user.clear()
+        self._next_voice_join_authorization_expiry = None
+        for task in list(
+            getattr(self, "_pending_voice_context_closures", {}).values()
+        ):
+            task.cancel()
+        getattr(self, "_pending_voice_context_closures", {}).clear()
+        presence_audio_batcher = getattr(self, "_presence_audio_batcher", None)
+        if presence_audio_batcher is not None:
+            presence_audio_batcher.cancel()
+        for voice_username, presence in active_voice_sessions.items():
             voice_user = self._users.get(voice_username)
             if not voice_user:
                 continue
@@ -568,6 +969,9 @@ PlayAural Server
 
     def _on_tick(self) -> None:
         """Called every tick (50ms)."""
+        if self.maintenance_manager.is_active:
+            return
+        self._expire_voice_join_authorizations()
         # Tick all tables
         self._tables.on_tick()
 
@@ -577,15 +981,79 @@ PlayAural Server
         # Flush queued messages for all users
         self._flush_user_messages()
 
+    async def _pause_ticks_for_database_maintenance(self) -> None:
+        """Pause authoritative game time before an exclusive SQLite operation."""
+        if self._tick_scheduler:
+            await self._tick_scheduler.stop()
+            self._tick_scheduler = None
+
+    async def _resume_ticks_after_database_maintenance(self) -> None:
+        """Resume authoritative game time after SQLite has reopened safely."""
+        if self._tick_scheduler is not None or self._stopping:
+            return
+        self._tick_scheduler = TickScheduler(self._on_tick)
+        await self._tick_scheduler.start()
+
     def _flush_user_messages(self) -> None:
         """Send all queued messages for all users."""
         for username, user in list(self._users.items()):
+            if not self._ws_server:
+                continue
+            client = self._ws_server.get_client_by_username(username)
+            if not (
+                client
+                and user.connection is client
+                and client.authenticated
+                and not getattr(client, "retired", False)
+                and getattr(client, "session_ready", True)
+            ):
+                continue
             messages = user.get_queued_messages()
-            if messages and self._ws_server:
-                client = self._ws_server.get_client_by_username(username)
-                if client:
-                    for msg in messages:
-                        asyncio.create_task(client.send(msg))
+            if not messages:
+                continue
+            sender = getattr(client, "send_many", None)
+            if sender:
+                asyncio.create_task(sender(messages))
+            else:
+                for message in messages:
+                    asyncio.create_task(client.send(message))
+
+    def _session_lock_for(self, username: str) -> asyncio.Lock:
+        """Return a casing-stable account lock without retaining idle locks."""
+        key = username_key(username)
+        lock = self._session_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[key] = lock
+        return lock
+
+    def _table_voice_settings_lock_for(self, table_id: str) -> asyncio.Lock:
+        """Serialize provider and table voice-policy changes for one table."""
+        lock = self._table_voice_settings_locks.get(table_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._table_voice_settings_locks[table_id] = lock
+        return lock
+
+    def _active_user_for_client(
+        self,
+        client: ClientConnection,
+    ) -> NetworkUser | None:
+        """Return the user only when this exact transport owns the session."""
+        if (
+            not client.authenticated
+            or getattr(client, "retired", False)
+            or not client.username
+        ):
+            return None
+        user = self._users.get(client.username)
+        if (
+            not user
+            or not getattr(user, "active", True)
+            or user.connection is not client
+        ):
+            return None
+        return user
 
     async def _on_client_connect(self, client: ClientConnection) -> None:
         """Handle new client connection."""
@@ -594,160 +1062,450 @@ PlayAural Server
     async def _on_client_disconnect(self, client: ClientConnection) -> None:
         """Handle client disconnection."""
         print(f"Client disconnected: {client.address}")
-        if client.username:
-            # Check if the disconnecting user is an admin before cleanup
-            user = self._users.get(client.username)
-            is_admin = user and user.trust_level >= 2
+        username = client.username
+        if not username:
+            return
+        if self._stopping and self._db._conn is None:
+            # A fail-closed maintenance error can leave SQLite unavailable.
+            # Shutdown must still be able to close transports without trying
+            # to mutate runtime or persistent account state.
+            return
 
-            # Check if user is banned (we don't want offline broadcast for them)
-            # We must check the database directly in case the user state was already
-            # cleaned up or not fully initialized, ensuring we never broadcast for banned users.
-            is_banned = False
-            active_ban = self._db.get_active_ban(client.username)
-            if active_ban:
-                is_banned = True
+        if not await self.maintenance_manager.begin_tracked_work_when_available():
+            return
 
-            # Broadcast offline announcement to all users with appropriate sound
-            if user and user.trust_level >= 3:
-                offline_sound = "offlinedev.ogg"
-            elif is_admin:
-                offline_sound = "offlineadmin.ogg"
-            else:
-                offline_sound = "offline.ogg"
-            # Clean up users immediately so they can rejoin
-            # Table cleanup is now handled by Table.on_tick timeout
-            # and visibility is hidden immediately by menu filtering.
-            
-            # Clean up chat rate limiter state
-            self._chat_rate_limiter.remove_user(client.username)
-            self._voice_rate_limiter.remove_user(client.username)
-            self._clear_voice_join_authorization(client.username)
-            self._audio_input_devices_by_user.pop(client.username, None)
-
-            # Cancel any pending invite where this user was the invitee
-            if client.username in self._pending_invites:
-                self._cancel_invite(client.username)
-
-            # Auto-substitute with bot if in a playing game (requested feature)
-            table = self._tables.find_user_table(client.username)
-            await self._clear_voice_presence(
-                client.username,
-                "voice-status-connection-lost",
-                table=table,
-            )
-            if (
-                not self.power_manager.is_finalizing
-                and table
-                and table.game
-                and table.game.status == "playing"
-            ):
-                # We need the user UUID. The user object is about to be popped, so get it now.
-                if user:
-                    table.game.on_player_disconnect(user.uuid)
-
-            # Clean up user state immediately so they can rejoin
-            # FIX: Only remove from memory if the currently registered user actually belongs to this disconnecting client object
-            if user and user.connection == client:
-                self._users.pop(client.username, None)
-                self._user_states.pop(client.username, None)
-                self._deferred_navigation.pop(client.username, None)
-
-            # Schedule delayed offline broadcast to prevent spam on quick reconnects
-            # Only broadcast if this client was actually the active one AND not banned
-            if (
-                not self.power_manager.is_finalizing
-                and user
-                and user.connection == client
-                and not is_banned
-            ):
-                task = asyncio.create_task(self._delayed_offline_broadcast(
-                    client.username, user.uuid, offline_sound, user.trust_level
-                ))
-                self._pending_disconnects[client.username] = task
-
-    async def _delayed_offline_broadcast(self, username: str, user_uuid: str, sound: str, trust_level: int) -> None:
-        """Wait briefly then broadcast offline message if user hasn't reconnected."""
         try:
-            await asyncio.sleep(2.0) # 2 seconds grace period
-            
-            # If we are here, user hasn't reconnected (or task wasn't cancelled)
-            self._pending_disconnects.pop(username, None)
-            
-            # Broadcast
-            self._broadcast_presence_l("user-offline", username, user_uuid, sound, trust_level)
-            
+            async with self._session_lock_for(username):
+                user = self._active_user_for_client(client)
+                if not user:
+                    # A replaced socket's close callback must never mutate the new
+                    # owner's table, voice, invitation, UI, or rate-limit state.
+                    return
+
+                active_ban = self._db.get_active_ban(username)
+
+                self._db.update_user_last_seen(username)
+
+                client.authenticated = False
+                client.retired = True
+                if self._ws_server:
+                    self._ws_server.unregister_client_username(username, client)
+                deactivator = getattr(user, "deactivate", None)
+                if deactivator:
+                    deactivator()
+                self._users.pop(username, None)
+                self._deferred_navigation.pop(username, None)
+                self._clear_voice_join_authorization(username)
+                self._audio_input_devices_by_user.pop(username, None)
+
+                if username in self._pending_invites:
+                    self._cancel_invite(username)
+                self._cancel_player_substitution_requests_for_user(username)
+
+                table = self._tables.find_user_table(username)
+                self._refresh_table_session_presence(table)
+                await self._clear_voice_presence(
+                    username,
+                    "voice-status-connection-lost",
+                    table=table,
+                )
+                self._handle_user_table_disconnect(user, table)
+
+                cleanup = self._pending_session_state_cleanups.pop(username, None)
+                if cleanup:
+                    cleanup.cancel()
+                self._pending_session_state_cleanups[username] = asyncio.create_task(
+                    self._expire_disconnected_session_state(username)
+                )
+
+                if not self.power_manager.is_finalizing and not active_ban:
+                    task = asyncio.create_task(
+                        self._delayed_offline_broadcast(
+                            username,
+                            user.uuid,
+                            user.trust_level,
+                        )
+                    )
+                    previous = self._pending_disconnects.pop(username, None)
+                    if previous:
+                        previous.cancel()
+                    self._pending_disconnects[username] = task
+        finally:
+            self.maintenance_manager.end_tracked_work()
+
+    async def _expire_disconnected_session_state(self, username: str) -> None:
+        """Prune resumable runtime UI state after its bounded grace period."""
+        task = asyncio.current_task()
+        try:
+            await asyncio.sleep(SESSION_STATE_RETENTION_SECONDS)
+            async with self._session_lock_for(username):
+                if (
+                    username not in self._users
+                    and self._pending_session_state_cleanups.get(username) is task
+                ):
+                    self._user_states.pop(username, None)
+                    self._deferred_navigation.pop(username, None)
         except asyncio.CancelledError:
-            # User reconnected in time
             pass
         finally:
-            self.on_user_presence_changed()
+            if self._pending_session_state_cleanups.get(username) is task:
+                self._pending_session_state_cleanups.pop(username, None)
 
-    def _broadcast_presence_l(
-        self, message_id: str, player_name: str, player_uuid: str, default_sound: str, target_trust_level: int = 1
+    async def _retire_account_session_locked(
+        self,
+        username: str,
+        *,
+        record_last_seen: bool = True,
+    ) -> tuple[NetworkUser | None, ClientConnection | None]:
+        """Retire the current owner while the canonical account lock is held."""
+        user = self._users.get(username)
+        if not user:
+            return None, None
+
+        if record_last_seen:
+            self._db.update_user_last_seen(username)
+
+        client = getattr(user, "connection", None)
+        if client:
+            client.authenticated = False
+            if self._ws_server:
+                self._ws_server.unregister_client_username(
+                    username,
+                    client,
+                )
+        deactivator = getattr(user, "deactivate", None)
+        if deactivator:
+            deactivator()
+        if self._users.get(username) is user:
+            self._users.pop(username, None)
+
+        pending = self._pending_disconnects.pop(username, None)
+        if pending:
+            pending.cancel()
+        cleanup = self._pending_session_state_cleanups.pop(username, None)
+        if cleanup:
+            cleanup.cancel()
+        self._user_states.pop(username, None)
+        self._deferred_navigation.pop(username, None)
+        self._clear_voice_join_authorization(username)
+        self._audio_input_devices_by_user.pop(username, None)
+        if username in self._pending_invites:
+            self._cancel_invite(username)
+        self._cancel_player_substitution_requests_for_user(username)
+
+        table = self._tables.find_user_table(username)
+        self._refresh_table_session_presence(table)
+        await self._clear_voice_presence(
+            username,
+            "voice-status-connection-lost",
+            table=table,
+        )
+        self._handle_user_table_disconnect(user, table)
+
+        if client:
+            client.retired = True
+        return user, client
+
+    def _handle_user_table_disconnect(self, user: NetworkUser, table) -> None:
+        """Apply one authoritative table disconnect transition."""
+        if self.power_manager.is_finalizing or not table or not table.game:
+            return
+        game = table.game
+        if game.status == "playing":
+            game.on_player_disconnect(user.uuid)
+            return
+        player = game.get_player_by_id(user.uuid)
+        if player and not player.is_bot:
+            game.play_table_disconnect_sound(player)
+
+    @staticmethod
+    async def _close_retired_session(
+        client: ClientConnection | None,
+        packet: dict,
     ) -> None:
-        """Broadcast a localized presence announcement to all approved online users with sound."""
-        is_online_event = (message_id == "user-online")
-        friend_message_id = "friend-online" if is_online_event else "friend-offline"
-        friend_sound = "onlinefriend.ogg" if is_online_event else "offlinefriend.ogg"
+        """Deliver one terminal packet and close a retired transport."""
+        if not client:
+            return
+        sender = getattr(client, "send_control", client.send)
+        await sender(packet)
+        await client.close()
 
-        # Optimization: Fetch the connected player's friends once to avoid N+1 queries.
-        # The database returns a list of UUIDs for friends.
-        connecting_player_friends_uuids = set(self._db.get_friends(player_uuid))
+    async def _evict_account_session(
+        self,
+        username: str,
+        packet: dict,
+    ) -> NetworkUser | None:
+        """Atomically evict an account for a security or moderation event."""
+        async with self._session_lock_for(username):
+            user, client = await self._retire_account_session_locked(username)
 
-        for user in self._users.values():
-            if not user.approved:
+        await self._close_retired_session(client, packet)
+        if user:
+            self.on_user_presence_changed()
+        return user
+
+    async def _delete_account_and_evict(
+        self,
+        username: str,
+        packet: dict,
+    ) -> bool:
+        """Serialize account deletion with login and retire any live owner."""
+        affected_social_peers: set[str] = set()
+        async with self._session_lock_for(username):
+            account = self._db.get_user(username)
+            if account:
+                affected_social_peers = self._db.get_social_peer_ids(account.uuid)
+            if not self._db.delete_user(username):
+                return False
+            canonical_username = account.username if account else username
+            self._cancel_social_invites_for_user(canonical_username)
+            self._social_block_revision = (
+                getattr(self, "_social_block_revision", 0) + 1
+            )
+            user, client = await self._retire_account_session_locked(
+                username,
+                record_last_seen=False,
+            )
+            self._remove_deleted_account_from_tables(
+                canonical_username,
+                account.uuid,
+            )
+            for table in self._tables.get_all_tables():
+                table.discard_voice_account_settings(account.uuid)
+            self._chat_rate_limiter.remove_user(account.uuid)
+            self._voice_rate_limiter.remove_user(username)
+            self._table_interaction_rate_limiter.remove_account(account.uuid)
+
+        await self._close_retired_session(client, packet)
+        if affected_social_peers:
+            self.on_social_relationships_changed(*affected_social_peers)
+        if user:
+            self.on_user_presence_changed()
+        return True
+
+    def _remove_deleted_account_from_tables(
+        self,
+        username: str,
+        account_id: str,
+    ) -> None:
+        """Release every live seat and membership owned by a deleted account."""
+        if not account_id:
+            raise ValueError("Account deletion cleanup requires an immutable id")
+
+        # A reversible kick can leave a UUID-owned reservation behind after the
+        # account is no longer a table member, and one account may therefore
+        # have reservations in more than one durable table. Scan the bounded
+        # live-table registry instead of trusting its one-current-membership
+        # index so deletion cannot leave an orphaned result owner.
+        for table in list(self._tables.get_all_tables()):
+            game = table.game
+            player = game.get_player_by_id(account_id) if game else None
+            if player is not None:
+                if game.status == "playing" and not player.is_spectator:
+                    game.permanently_release_player_seat(player)
+                    game.play_table_leave_sound(
+                        player,
+                        is_bot=False,
+                        is_spectator=False,
+                    )
+                else:
+                    game._perform_leave_game(player, allow_bot_takeover=False)
+
+            if not table._destroyed:
+                table.remove_member(username)
+
+    async def _delayed_offline_broadcast(
+        self,
+        username: str,
+        user_uuid: str,
+        trust_level: int,
+    ) -> None:
+        """Wait briefly then broadcast offline message if user hasn't reconnected."""
+        task = asyncio.current_task()
+        work_tracked = False
+        try:
+            await asyncio.sleep(PRESENCE_OFFLINE_GRACE_SECONDS)
+            if not await self.maintenance_manager.begin_tracked_work_when_available():
+                return
+            work_tracked = True
+            async with self._session_lock_for(username):
+                if (
+                    username in self._users
+                    or self._pending_disconnects.get(username) is not task
+                ):
+                    return
+                self._pending_disconnects.pop(username, None)
+                self._broadcast_presence(
+                    username,
+                    user_uuid,
+                    trust_level=trust_level,
+                    is_online=False,
+                )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if work_tracked:
+                self.maintenance_manager.end_tracked_work()
+            if self._pending_disconnects.get(username) is task:
+                self._pending_disconnects.pop(username, None)
+            if (
+                not self.maintenance_manager.is_active
+                and self._db._conn is not None
+            ):
+                self.on_user_presence_changed()
+
+    def _claim_presence_event(self, player_uuid: str, is_online: bool) -> bool:
+        """Atomically debounce duplicate presence events for one account.
+
+        Opposite transitions always pass so a genuine offline/online cycle is
+        never hidden. Repeated identical events extend the quiet window, which
+        prevents a faulty or racing caller from producing periodic bursts.
+        """
+        now = time.monotonic()
+        key = str(player_uuid)
+        previous = self._recent_presence_events.get(key)
+        if (
+            previous is not None
+            and previous[0] == is_online
+            and now - previous[1] < PRESENCE_DUPLICATE_WINDOW_SECONDS
+        ):
+            self._recent_presence_events.pop(key, None)
+            self._recent_presence_events[key] = (is_online, now)
+            return False
+
+        self._recent_presence_events.pop(key, None)
+        self._recent_presence_events[key] = (is_online, now)
+
+        cutoff = now - PRESENCE_EVENT_RETENTION_SECONDS
+        stale_keys = [
+            event_key
+            for event_key, (_, recorded_at) in self._recent_presence_events.items()
+            if recorded_at < cutoff
+        ]
+        for event_key in stale_keys:
+            self._recent_presence_events.pop(event_key, None)
+        while len(self._recent_presence_events) > MAX_RECENT_PRESENCE_EVENTS:
+            oldest_key = next(iter(self._recent_presence_events))
+            self._recent_presence_events.pop(oldest_key, None)
+        return True
+
+    @staticmethod
+    def _get_user_role(trust_level: int) -> str:
+        """Classify an account by its highest applicable role."""
+        for role, minimum_trust in USER_ROLE_MINIMUM_TRUST.items():
+            if trust_level >= minimum_trust:
+                return role
+        return "user"
+
+    @classmethod
+    def _presence_sound_role(cls, *, trust_level: int, is_friend: bool) -> str:
+        """Resolve the highest-priority sound role for a presence event."""
+        role = cls._get_user_role(trust_level)
+        if role == "dev":
+            return "developer"
+        if role != "user":
+            return role
+        return "friend" if is_friend else "user"
+
+    def _broadcast_presence(
+        self,
+        player_name: str,
+        player_uuid: str,
+        *,
+        trust_level: int,
+        is_online: bool,
+    ) -> bool:
+        """Send one preference-aware localized presence event.
+
+        Friend messaging takes precedence when enabled. Privileged role audio
+        takes precedence over friend audio, while every recipient still opts in
+        through either the friend or general presence preference.
+        """
+        if not self._claim_presence_event(player_uuid, is_online):
+            return False
+
+        spec = PRESENCE_EVENT_SPECS[is_online]
+        friend_uuids = set(self._db.get_friends(player_uuid))
+        socially_blocked_uuids = self._db.get_socially_blocked_ids(player_uuid)
+
+        for user in tuple(self._users.values()):
+            if (
+                not user.approved
+                or user.uuid == player_uuid
+                or user.uuid in socially_blocked_uuids
+            ):
                 continue
 
-            # Check if this connected user's UUID is in the joining/leaving player's friend list.
-            # Friendship is bidirectional, so checking one side is sufficient.
-            is_friend = False
-            if user.preferences.notify_friend_presence:
-                is_friend = user.uuid in connecting_player_friends_uuids
-
-            if is_friend:
-                # Play friend priority notification
-                user.speak_l(friend_message_id, buffer="system", player=player_name)
-                user.play_sound(friend_sound)
+            use_friend_notification = (
+                user.preferences.notify_friend_presence
+                and user.uuid in friend_uuids
+            )
+            if use_friend_notification:
+                message_id = spec["friend_message"]
+            elif user.preferences.notify_user_presence:
+                message_id = spec["message"]
             else:
-                # If target is a normal user (trust level < 2) and this user has general presence notifications off, skip
-                if target_trust_level < 2 and not user.preferences.notify_user_presence:
-                    continue
-                # Use "system" buffer for joins/parts
-                user.speak_l(message_id, buffer="system", player=player_name)
-                # Play default sound
-                user.play_sound(default_sound)
+                continue
 
-    async def _broadcast_admin_announcement(self, admin_name: str) -> None:
-        """Broadcast an admin announcement to all approved online users."""
-        for user in self._users.values():
-            if user.approved:
-                user.speak_l("admin-announcement-broadcast", buffer="system", admin=admin_name)
+            sound_role = self._presence_sound_role(
+                trust_level=trust_level,
+                is_friend=use_friend_notification,
+            )
+            user.speak_l(
+                str(message_id),
+                buffer="system",
+                player=player_name,
+            )
+            user.play_sound(spec["sounds"][sound_role])
+        return True
 
-    async def _broadcast_dev_announcement(self, dev_name: str) -> None:
-        """Broadcast a developer announcement to all approved online users."""
-        for user in self._users.values():
-            if not user.approved:
-                continue  # Don't send broadcasts to unapproved users
-            user.speak_l("dev-announcement-broadcast", buffer="system", dev=dev_name)
+    def _notify_admins(
+        self,
+        message_id: str,
+        sound: str,
+        *,
+        exclude_username: str | None = None,
+        **kwargs: object,
+    ) -> None:
+        """Send one localized system alert to every authorized online staff member."""
+        for user in tuple(self._users.values()):
+            if (
+                self._users.get(user.username) is not user
+                or not user.approved
+                or user.trust_level < ADMIN_TRUST_LEVEL
+                or user.username == exclude_username
+            ):
+                continue
+            user.speak_l(message_id, buffer="system", **kwargs)
+            user.play_sound(sound, buffer="system")
 
-    def _notify_admins(self, message_id: str, sound: str) -> None:
-        """Notify all online admins (trust level >= 2) with a message and sound."""
-        for user in self._users.values():
-            if user.trust_level >= 2:
-                user.speak_l(message_id, buffer="system")
-                user.play_sound(sound)
+    def _notify_new_moderation_report(
+        self,
+        report_id: int,
+        target_username: str,
+        *,
+        reporter_username: str | None = None,
+    ) -> None:
+        """Announce one newly persisted report; suppressed reports never alert."""
+        if reporter_username is None:
+            self._notify_admins(
+                "admin-new-automatic-report",
+                MODERATION_REPORT_NOTIFICATION_SOUND,
+                id=report_id,
+                target=target_username,
+            )
+            return
+        self._notify_admins(
+            "admin-new-manual-report",
+            MODERATION_REPORT_NOTIFICATION_SOUND,
+            id=report_id,
+            reporter=reporter_username,
+            target=target_username,
+        )
 
     def _get_auth_client_type(self, packet: dict) -> str:
-        """Return the normalized client type for auth-related packets.
-
-        If the packet doesn't specify a client type, treat it as ``python``.
-        """
-        client_type = str(
-            packet.get("client", packet.get("client_type", "python"))
-        ).strip().lower()
-        if client_type == "desktop":
-            client_type = "python"
-        return client_type or "python"
+        """Return the canonical client type from an auth-related packet."""
+        return str(packet.get("client", "")).strip().lower()
 
     @staticmethod
     def _sanitize_client_platform(value: object) -> str:
@@ -766,9 +1524,7 @@ PlayAural Server
 
     def _get_auth_client_platform(self, packet: dict) -> str:
         """Return sanitized optional platform metadata for online presence."""
-        return self._sanitize_client_platform(
-            packet.get("platform", packet.get("client_platform", ""))
-        )
+        return self._sanitize_client_platform(packet.get("platform", ""))
 
     async def _verify_captcha_if_required(
         self, client: ClientConnection, packet: dict
@@ -779,102 +1535,215 @@ PlayAural Server
         token. The desktop client cannot, so it relies on the existing server
         rate limits and validation rules instead.
         """
-        if self._get_auth_client_type(packet) != "web":
+        if self._get_auth_client_type(packet) in {"python", "mobile"}:
             return True, ""
         return await verify_captcha(packet.get("captcha_token", ""), client.ip_address)
+
+    def _client_release_metadata(
+        self,
+        *,
+        client_type: str,
+        client_platform: str = "",
+        release_platform: object = "",
+    ) -> dict[str, Any]:
+        """Return release metadata selected for one authenticated client."""
+        release_target = resolve_release_target(
+            client_type,
+            release_platform,
+            client_platform,
+        )
+        artifacts = CLIENT_RELEASE_ARTIFACTS[release_target]
+        return {
+            "version": VERSION,
+            "update_info": artifacts.packet(RELEASE_KIND_APPLICATION, VERSION),
+            "sounds_info": artifacts.packet(RELEASE_KIND_SOUNDS, SOUNDS_VERSION),
+            "voice": self._voice.capability_packet(),
+            "reset_ui": True,
+        }
 
     async def _on_client_message(self, client: ClientConnection, packet: dict) -> None:
         """Handle incoming message from client."""
         packet_type = packet.get("type")
 
-        if packet_type == "authorize":
-            await self._handle_authorize(client, packet)
-        elif packet_type == "register":
-            await self._handle_register(client, packet)
-        elif packet_type == "request_password_reset":
-            await self._handle_request_password_reset(client, packet)
-        elif packet_type == "submit_reset_code":
-            await self._handle_submit_reset_code(client, packet)
-        elif not client.authenticated:
-            # Ignore non-auth packets from unauthenticated clients
-            return
-        elif packet_type == "ping":
-            # Always allow ping to keep connection alive
-            await self._handle_ping(client)
-        else:
-            user = self._users.get(client.username)
-
-            if self.power_manager.is_finalizing:
-                if user and user.approved:
-                    user.speak_l(
-                        "server-power-finalizing-input-blocked",
-                        buffer="system",
-                    )
+        if self.maintenance_manager.is_active:
+            if packet_type == "ping" and client.authenticated:
+                await self._handle_ping(client)
+                return
+            if packet_type != "logout" or not client.authenticated:
+                await self.maintenance_manager.reject_packet(client, packet)
                 return
 
-            if user:
-                # Check if user is in lockdown state (banned)
-                state = self._user_states.get(client.username, {})
-                if state.get("menu") == "banned_menu":
-                    # Banned users can only interact with the banned menu (Disconnect)
-                    if packet_type == "menu":
-                        await self._handle_menu(client, packet)
+            # Preserve an authenticated intentional exit across the exclusive
+            # database barrier. It will run as soon as normal runtime mutation
+            # is safe again instead of degrading into a resumable disconnect.
+            if not await self.maintenance_manager.begin_tracked_work_when_available():
+                return
+        elif not self.maintenance_manager.begin_tracked_work():
+            if packet_type == "logout" and client.authenticated:
+                if not await self.maintenance_manager.begin_tracked_work_when_available():
                     return
+            else:
+                await self.maintenance_manager.reject_packet(client, packet)
+                return
 
-                # For all other packets, check if user is approved
-                if not user.approved:
-                    # Unapproved users can only ping - drop all other packets
+        try:
+            if packet_type == "authorize":
+                await self._handle_authorize(client, packet)
+            elif packet_type == "register":
+                if (
+                    not client.authenticated
+                    and not client.username
+                    and not getattr(client, "retired", False)
+                ):
+                    await self._handle_register(client, packet)
+            elif packet_type == "request_password_reset":
+                if (
+                    not client.authenticated
+                    and not client.username
+                    and not getattr(client, "retired", False)
+                ):
+                    await self._handle_request_password_reset(client, packet)
+            elif packet_type == "submit_reset_code":
+                if (
+                    not client.authenticated
+                    and not client.username
+                    and not getattr(client, "retired", False)
+                ):
+                    await self._handle_submit_reset_code(client, packet)
+            elif not client.authenticated:
+                # Ignore non-auth packets from unauthenticated clients
+                return
+            else:
+                username = client.username
+                if not username:
                     return
+                async with self._session_lock_for(username):
+                    # Recheck after taking the account lock. A device takeover may
+                    # have retired this socket while its packet was waiting.
+                    user = self._active_user_for_client(client)
+                    if not user:
+                        return
+                    await self._handle_authenticated_message(
+                        client,
+                        user,
+                        packet,
+                    )
+        finally:
+            self.maintenance_manager.end_tracked_work()
 
+    async def _handle_authenticated_message(
+        self,
+        client: ClientConnection,
+        user: NetworkUser,
+        packet: dict,
+    ) -> None:
+        """Dispatch one packet for the currently owning account session."""
+        packet_type = packet.get("type")
+        if packet_type == "ping":
+            await self._handle_ping(client)
+            return
+        if packet_type == "logout":
+            await self._complete_logout(
+                user,
+                leave_activities=not self.power_manager.is_finalizing,
+            )
+            return
+
+        if self.power_manager.is_finalizing:
+            if user.approved:
+                user.speak_l(
+                    "server-power-finalizing-input-blocked",
+                    buffer="system",
+                )
+            return
+
+        state = self._user_states.get(user.username, {})
+        if state.get("menu") == "banned_menu":
             if packet_type == "menu":
                 await self._handle_menu(client, packet)
-            elif packet_type == "escape":
-                await self._handle_menu(
-                    client,
-                    {**packet, "type": "menu", "selection_id": "back"},
-                )
-            elif packet_type == "keybind":
-                await self._handle_keybind(client, packet)
-            elif packet_type == "editbox":
-                await self._handle_editbox(client, packet)
-            elif packet_type == "read_documentation":
-                 await self._handle_read_documentation(client, packet)
-            elif packet_type == "chat":
-                await self._handle_chat(client, packet)
-            elif packet_type == "list_online":
-                await self._handle_list_online(client)
-            elif packet_type == "list_online_with_games":
-                await self._handle_list_online_with_games(client)
-            elif packet_type == "open_friends_hub":
-                await self._handle_open_friends_hub(client)
-            elif packet_type == "open_admin_menu":
-                await self._handle_open_admin_menu(client)
-            elif packet_type == "open_options":
-                await self._handle_open_options(client)
-            elif packet_type == "broadcast_cmd":
-                await self._handle_broadcast_cmd(client, packet)
-            elif packet_type == "set_preference":
-                await self._handle_set_preference(client, packet)
-            elif packet_type == "audio_input_devices":
-                await self._handle_audio_input_devices(client, packet)
-            elif packet_type == "voice_join":
-                await self._handle_voice_join(client, packet)
-            elif packet_type == "voice_presence":
-                await self._handle_voice_presence(client, packet)
-            elif packet_type == "voice_leave":
-                await self._handle_voice_leave(client, packet)
+            return
 
-            user = self._users.get(client.username)
-            if user:
-                self._maybe_run_deferred_navigation(user)
-                self._maybe_show_deferred_table_invite(user)
+        if not user.approved:
+            return
+
+        if packet_type == "menu":
+            await self._handle_menu(client, packet)
+        elif packet_type == "escape":
+            await self._handle_menu(
+                client,
+                {**packet, "type": "menu", "selection_id": "back"},
+            )
+        elif packet_type == "menu_description":
+            await self._handle_menu_description(client, packet)
+        elif packet_type == "keybind":
+            await self._handle_keybind(client, packet)
+        elif packet_type == "editbox":
+            await self._handle_editbox(client, packet)
+        elif packet_type == "read_documentation":
+            await self._handle_read_documentation(client, packet)
+        elif packet_type == "chat":
+            await self._handle_chat(client, packet)
+        elif packet_type == "list_online":
+            await self._handle_list_online(client)
+        elif packet_type == "list_online_with_games":
+            await self._handle_list_online_with_games(client)
+        elif packet_type == "open_friends_hub":
+            await self._handle_open_friends_hub(client)
+        elif packet_type == "open_admin_menu":
+            await self._handle_open_admin_menu(client)
+        elif packet_type == "open_options":
+            await self._handle_open_options(client)
+        elif packet_type == "broadcast_cmd":
+            await self._handle_broadcast_cmd(client, packet)
+        elif packet_type == "set_preference":
+            await self._handle_set_preference(client, packet)
+        elif packet_type == "audio_input_devices":
+            await self._handle_audio_input_devices(client, packet)
+        elif packet_type == "voice_join":
+            await self._handle_voice_join(client, packet)
+        elif packet_type == "voice_presence":
+            await self._handle_voice_presence(client, packet)
+        elif packet_type == "voice_leave":
+            await self._handle_voice_leave(client, packet)
+
+        current_user = self._users.get(user.username)
+        if current_user is user:
+            self._maybe_run_deferred_navigation(user)
+            self._maybe_show_deferred_table_invite(user)
 
     async def _handle_authorize(self, client: ClientConnection, packet: dict) -> None:
         """Handle authorization packet."""
-        username = packet.get("username", "")
+        if client.authenticated or client.username or getattr(client, "retired", False):
+            if not getattr(client, "retired", False):
+                await client.send(
+                    {
+                        "type": "disconnect",
+                        "reason": Localization.get(
+                            str(packet.get("locale") or "en"),
+                            "auth-kicked-logged-in-elsewhere",
+                        ),
+                        "reconnect": False,
+                    }
+                )
+            await client.close()
+            return
+
+        username = str(packet.get("username", "") or "").strip()
         password = packet.get("password", "")
         client_type = self._get_auth_client_type(packet)
         client_platform = self._get_auth_client_platform(packet)
+        release_platform = packet.get("release_platform", "")
+
+        if client_type not in {"python", "web", "mobile"}:
+            await client.send(
+                {
+                    "type": "login_failed",
+                    "reason": "version_mismatch",
+                    "reconnect": False,
+                }
+            )
+            await client.close()
+            return
 
         # Rate limit check (brute force protection)
         if not self._rate_limiter.is_login_allowed(client.ip_address):
@@ -896,74 +1765,166 @@ PlayAural Server
             await client.close()
             return
 
-        # Check version if provided
-        client_version = packet.get("version", "0.0.0")
+        client_version = str(packet.get("version", ""))
 
         # WEB CLIENT: Strict validation
         # If version mismatch, send 'login_failed' so it shows the error message.
         if client_type == "web" and client_version != VERSION:
-             print(f"Login failed for {username} (Web): Version mismatch (Server: {VERSION}, Client: {client_version})")
-             await client.send({
-                 "type": "login_failed",
-                 "reason": "version_mismatch",
-                 "text": f"Version mismatch. Server: {VERSION}, Client: {client_version}"
-             })
-             await client.close()
-             return
+            print(
+                f"Login failed for {username} (Web): Version mismatch "
+                f"(Server: {VERSION}, Client: {client_version})"
+            )
+            await client.send({
+                "type": "login_failed",
+                "reason": "version_mismatch",
+                "text": (
+                    f"Version mismatch. Server: {VERSION}, "
+                    f"Client: {client_version}"
+                ),
+            })
+            await client.close()
+            return
 
-        # PYTHON CLIENT:
-        # We proceed to authenticate and send 'authorize_success' so it receives 'update_info'.
-        # The logic at the end of this function will prevent sending the game list, triggering the update dialog.
+        # Resolve the canonical lock key before authenticating. Password
+        # verification and activation share this lock with password resets and
+        # account deletion, so a credential result can never become stale
+        # while it waits to install a session.
+        candidate_resolution = self._db.resolve_user(username)
+        candidate_record = candidate_resolution.user
+        canonical_username = (
+            candidate_record.username if candidate_record else username
+        )
+        old_client = None
+        old_disconnect_packet = None
+        auth_failure_reason = None
+        update_bootstrap_packet = None
+        async with self._session_lock_for(canonical_username):
+            resolution = self._db.resolve_user(username)
+            user_record = resolution.user
+            if resolution.ambiguous:
+                auth_failure_reason = "username_ambiguous"
+            elif not user_record:
+                auth_failure_reason = "user_not_found"
+            elif not self._auth.verify_password(password, user_record.password_hash):
+                auth_failure_reason = "wrong_password"
+            else:
+                canonical_username = user_record.username
+                if client_version != VERSION:
+                    # Native clients need the existing authorize-success
+                    # shape to launch their mandatory updater. This is an
+                    # update-only bootstrap: it never installs an online
+                    # user, owns an account session, or accepts gameplay.
+                    update_bootstrap_packet = {
+                        "type": "authorize_success",
+                        "username": canonical_username,
+                        "locale": user_record.locale or "en",
+                        **self._client_release_metadata(
+                            client_type=client_type,
+                            client_platform=client_platform,
+                            release_platform=release_platform,
+                        ),
+                        "preferences": {},
+                    }
+                else:
+                    old_client, old_disconnect_packet = (
+                        await self._activate_authenticated_session(
+                            client,
+                            canonical_username=canonical_username,
+                            client_type=client_type,
+                            client_platform=client_platform,
+                            release_platform=release_platform,
+                            user_record=user_record,
+                        )
+                    )
 
-        # Try to authenticate
-        if not self._auth.authenticate(username, password):
-            # Record failed login
+        if auth_failure_reason:
             self._rate_limiter.record_failed_login(client.ip_address)
-
-            # Determine specific failure reason
-            reason = "wrong_password"
-            if not self._auth.get_user(username):
-                reason = "user_not_found"
-            
             await client.send(
                 {
                     "type": "login_failed",
-                    "reason": reason,
+                    "reason": auth_failure_reason,
                     "reconnect": False,
                 }
             )
             return
 
-        # Success - clear failed logins for this IP
         self._rate_limiter.clear_failed_logins(client.ip_address)
 
-        # Normalize to the canonical username stored in the database.
-        # The users table is case-insensitive, but all in-memory presence maps
-        # use exact string keys, so we must not keep the raw login casing here.
-        user_record = self._auth.get_user(username)
-        canonical_username = user_record.username if user_record else username
+        if update_bootstrap_packet:
+            await client.send(update_bootstrap_packet)
+            # Keep the transport available long enough for the deployed native
+            # client to open its updater, but make every later send/input inert.
+            client.retired = True
+            return
 
-        # Update last login date
-        self._db.update_user_last_login(canonical_username)
+        # Close outside the account lock. Its disconnect callback takes the
+        # same lock and will observe that the replacement session owns it.
+        if old_client:
+            sender = getattr(old_client, "send_control", old_client.send)
+            if old_disconnect_packet:
+                await sender(old_disconnect_packet)
+            await old_client.close()
 
-        # Check if user is already connected
+    async def _activate_authenticated_session(
+        self,
+        client: ClientConnection,
+        *,
+        canonical_username: str,
+        client_type: str,
+        client_platform: str,
+        user_record: Any,
+        release_platform: object = "",
+    ) -> tuple[ClientConnection | None, dict | None]:
+        """Atomically retire any prior owner and activate a current client."""
+        # Persist the latest online observation. A displaced transport is not
+        # retired through the offline lifecycle because this replacement owns
+        # the account continuously.
+        self._db.update_user_last_seen(canonical_username)
+
+        old_user = self._users.get(canonical_username)
         old_client = self._ws_server.get_client_by_username(canonical_username)
+        if not old_client and old_user:
+            old_client = old_user.connection
+        session_handover = bool(old_client and old_client is not client)
+        handover_voice_presence = (
+            self._voice_intent_for_session_handover(canonical_username)
+            if session_handover
+            else {}
+        )
+        old_disconnect_packet = None
+
         if old_client and old_client != client:
             old_locale = user_record.locale if user_record else "en"
-            # Send strictly recognized disconnect message to prevent auto-reconnect loop
-            await old_client.send({
+            old_client.authenticated = False
+            if self._ws_server:
+                self._ws_server.unregister_client_username(
+                    canonical_username,
+                    old_client,
+                )
+            if old_user and old_user.connection is old_client:
+                old_user.deactivate()
+
+            # A pending grant belongs to the retired gameplay transport and
+            # must never be reusable by its replacement. Confirmed table voice
+            # intent is handled after the new device's table context has been
+            # restored, using a fresh listen-only authorization.
+            self._clear_voice_join_authorization(canonical_username)
+            self._audio_input_devices_by_user.pop(canonical_username, None)
+            old_disconnect_packet = {
                 "type": "disconnect",
-                "reason": Localization.get(old_locale, "auth-kicked-logged-in-elsewhere"),
-                "reconnect": False
-            })
-            # Close old connection
-            await old_client.close()
-            # Remove from users dict to ensure clean state for new connection
-            self._users.pop(canonical_username, None)
+                "reason": Localization.get(
+                    old_locale,
+                    "auth-kicked-logged-in-elsewhere",
+                ),
+                "reconnect": False,
+            }
+            old_client.retired = True
 
         # Authentication successful
         client.username = canonical_username
         client.authenticated = True
+        client.retired = False
+        client.session_ready = False
         self._ws_server.register_client_username(client.address, canonical_username)
 
         # Create network user with preferences and persistent UUID
@@ -986,7 +1947,10 @@ PlayAural Server
             client_platform=client_platform,
             uuid=user_uuid,
             preferences=preferences,
-            trust_level=trust_level, approved=is_approved
+            trust_level=trust_level,
+            approved=is_approved,
+            session_handover_pending=session_handover,
+            gender=user_record.gender if user_record else Gender.UNSPECIFIED,
         )
         self._users[canonical_username] = user
 
@@ -997,6 +1961,57 @@ PlayAural Server
             pending_task.cancel()
             # We skip broadcasting "online" because we cancelled the "offline"
             # Effectively silencing the flap.
+        state_cleanup = self._pending_session_state_cleanups.pop(
+            canonical_username,
+            None,
+        )
+        if state_cleanup:
+            state_cleanup.cancel()
+
+        active_ban = self._db.get_active_ban(canonical_username)
+        if active_ban:
+            self._show_banned_menu(user, active_ban)
+        elif not user.approved:
+            self._show_waiting_for_approval(user)
+        else:
+            active_motd = self._db.get_active_motd(user.locale)
+            motd_version = active_motd[0] if active_motd else 0
+            user_motd_version = (
+                user_record.motd_version if user_record else 0
+            )
+            if (
+                active_motd
+                and motd_version != user_motd_version
+            ):
+                self._show_motd_menu(
+                    user,
+                    active_motd[1],
+                    motd_version,
+                )
+            else:
+                # This is synchronous and happens before the first network
+                # await. A live device switch therefore transfers the
+                # game/user attachment immediately while the old socket is
+                # already barred from input. Timers and sequences continue,
+                # and any output produced during authentication queues for
+                # the new owner instead of disappearing into a stale user.
+                self._restore_user_state(
+                    user,
+                    canonical_username,
+                    session_handover=session_handover,
+                )
+                self._maybe_run_deferred_navigation(user)
+                self._maybe_show_deferred_table_invite(user)
+
+        # Queue the session cue after UI restoration. Restoring the main menu
+        # may first stop stale managed audio and start its music, so placing the
+        # cue here prevents a later teardown command from cancelling it. The
+        # queue remains gated until authorize_success has reached the client.
+        user.play_sound(
+            WELCOME_SOUND,
+            priority=100,
+            max_instances=1,
+        )
 
         # Send success response
         # MUST generate this packet first so client considers itself "logged in"
@@ -1004,86 +2019,191 @@ PlayAural Server
             {
                 "type": "authorize_success",
                 "username": canonical_username,
-                "version": VERSION,
                 "locale": user.locale,
-                "update_info": {
-                    "version": LATEST_CLIENT_VERSION,
-                    "url": UPDATE_URL,
-                    "hash": UPDATE_HASH,
-                },
-                "sounds_info": {
-                    "version": SOUNDS_VERSION,
-                    "url": SOUNDS_URL,
-                },
-                "voice": self._voice.capability_packet(),
+                **self._client_release_metadata(
+                    client_type=client_type,
+                    client_platform=client_platform,
+                    release_platform=release_platform,
+                ),
                 "preferences": self._preferences_for_client(user),
             }
         )
 
-        # Check if user is banned before broadcasting presence
-        active_ban = self._db.get_active_ban(canonical_username)
-
         if not active_ban:
-            # Broadcast online announcement to all users with appropriate sound
-            # We do this AFTER authorize_success so the client is ready to receive/play it.
-            # This fixes the "no self sound" issue.
-            if trust_level >= 3:
-                online_sound = "onlinedev.ogg"
-            elif trust_level >= 2:
-                online_sound = "onlineadmin.ogg"
-            else:
-                online_sound = "online.ogg"
+            # Broadcast only after authorize_success so every selected
+            # recipient, including the connecting account when opted in, can
+            # render and play the ordered event.
+            if not pending_task and not session_handover:
+                self._broadcast_presence(
+                    canonical_username,
+                    user_uuid,
+                    trust_level=trust_level,
+                    is_online=True,
+                )
+                self.on_user_presence_changed()
+            elif session_handover:
+                # The account stayed online, but observers may be displaying
+                # client type/platform metadata that changed with the device.
+                self.on_user_presence_changed()
 
-            # Only broadcast if we didn't cancel a pending disconnect (debounce)
-            if not pending_task:
-                 self._broadcast_presence_l("user-online", canonical_username, user_uuid, online_sound, trust_level)
-                 self.on_user_presence_changed()
-
-                 # If user is a developer or admin, announce that as well
-                 if trust_level >= 3:
-                      await self._broadcast_dev_announcement(canonical_username)
-                 elif trust_level >= 2:
-                      await self._broadcast_admin_announcement(canonical_username)
-
-        # Check client version (variable already set above for the web-client check)
-        if client_version != LATEST_CLIENT_VERSION:
-            # If version mismatch, do NOT send game list.
-            # The client will prompt for update.
-            return
-
-        # Send game list
         await self._send_game_list(client)
 
-        # Re-use the ban result already fetched above
-        if active_ban:
-            self._show_banned_menu(user, active_ban)
-            return
+        if handover_voice_presence:
+            await self._continue_voice_after_session_handover(
+                user,
+                handover_voice_presence,
+            )
 
-        # Check if user is approved
-        if not user.approved:
-            # User needs approval - show waiting screen
-            self._show_waiting_for_approval(user)
-            return
+        client.session_ready = True
+        return (
+            old_client if session_handover else None,
+            old_disconnect_packet,
+        )
 
-        # Check MOTD
-        active_motd = self._db.get_active_motd(user.locale)
-        motd_version = active_motd[0] if active_motd else 0
-        user_motd_version = user_record.motd_version if user_record else 0
+    def _normalize_restore_frame_for_client(
+        self,
+        user: NetworkUser,
+        frame: dict,
+    ) -> dict:
+        """Return a restorable frame compatible with the new client type."""
+        normalized = {
+            key: value
+            for key, value in frame.items()
+            if key not in {"_stack", "_parent_frame"}
+        }
+        if normalized.get("_transient"):
+            parent = frame.get("_parent_frame")
+            if isinstance(parent, dict) and parent:
+                return self._normalize_restore_frame_for_client(user, parent)
+            return {"menu": "main_menu"}
+        normalized.pop("_transient", None)
 
-        if motd_version != user_motd_version and active_motd:
-            # User has not acknowledged the active MOTD version. Show it to them.
-            self._show_motd_menu(user, active_motd[1], motd_version)
-            return
+        menu = str(normalized.get("menu") or "")
+        is_web = is_web_client_type(user.client_type)
+        is_mobile = is_mobile_client_type(user.client_type)
+        is_desktop = not is_web and not is_mobile
 
-        self._restore_user_state(user, canonical_username)
+        if menu == "audio_input_device_menu" and not is_desktop:
+            return {"menu": "options_audio_submenu"}
 
-    def _restore_user_state(self, user: NetworkUser, username: str) -> None:
+        web_only = {
+            "speech_settings_menu",
+            "voice_selection_menu",
+            "speech_rate_input",
+        }
+        mobile_only = {
+            "mobile_speech_settings_menu",
+            "mobile_tts_engine_menu",
+            "mobile_voice_selection_menu",
+            "mobile_tts_rate_input",
+        }
+        if menu in web_only and not is_web:
+            return {"menu": "options_accessibility_submenu"}
+        if menu in mobile_only and not is_mobile:
+            return {"menu": "options_accessibility_submenu"}
+
+        if menu == "speech_rate_selection_menu":
+            rate_type = normalized.get("speech_rate_type")
+            if (
+                (rate_type == "speech_rate" and not is_web)
+                or (rate_type == "mobile_tts_rate" and not is_mobile)
+                or rate_type not in SPEECH_RATE_SETTING_SPECS
+            ):
+                return {"menu": "options_accessibility_submenu"}
+
+        return normalized
+
+    def _normalize_restore_state_for_client(
+        self,
+        user: NetworkUser,
+        state: dict,
+    ) -> dict:
+        """Normalize safe resumable intent for the replacement client.
+
+        Confirmation and action-intent menus are valid only in the session
+        where the user explicitly opened them. Resuming one after a disconnect
+        can turn an old Enter/activate event into a destructive action, so
+        reconnect restoration unwinds to the nearest stable parent instead.
+        """
+        source = state if isinstance(state, dict) else {}
+        raw_stack_value = source.get("_stack", [])
+        raw_stack = (
+            [frame for frame in raw_stack_value if isinstance(frame, dict)]
+            if isinstance(raw_stack_value, list)
+            else []
+        )
+        abandoned_action = False
+        while source.get("menu") in NON_RESUMABLE_ACTION_MENUS:
+            abandoned_action = True
+            source = raw_stack.pop() if raw_stack else {"menu": "main_menu"}
+
+        normalized = self._normalize_restore_frame_for_client(user, source)
+        if abandoned_action:
+            for field in RESTORE_FOCUS_FIELDS:
+                normalized.pop(field, None)
+
+        stack = []
+        for raw_frame in raw_stack:
+            if raw_frame.get("menu") in NON_RESUMABLE_ACTION_MENUS:
+                if stack:
+                    stable_parent = dict(stack[-1])
+                    for field in RESTORE_FOCUS_FIELDS:
+                        stable_parent.pop(field, None)
+                    stack[-1] = stable_parent
+                continue
+            frame = self._normalize_restore_frame_for_client(user, raw_frame)
+            if not stack or stack[-1] != frame:
+                stack.append(frame)
+        if stack:
+            normalized["_stack"] = stack
+        return normalized
+
+    @staticmethod
+    def _restore_state_originates_in_game(state: dict, table_id: str) -> bool:
+        """Whether a global overlay was opened from this active table."""
+        frames = [state, *state.get("_stack", [])]
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            if frame.get("menu") not in {
+                "in_game",
+                "waiting_room",
+                "spectating",
+                "post_game",
+                "game_over",
+            }:
+                continue
+            frame_table_id = str(frame.get("table_id") or "")
+            if not frame_table_id or frame_table_id == table_id:
+                return True
+        return False
+
+    def _restore_user_state(
+        self,
+        user: NetworkUser,
+        username: str,
+        *,
+        session_handover: bool | None = None,
+    ) -> None:
         """Restore user state or show main menu after successful login."""
+        if session_handover is None:
+            session_handover = bool(
+                getattr(user, "session_handover_pending", False)
+            )
+
         # Enforce mandatory email requirement (also intercept if email is invalid format)
         user_record = self._db.get_user(username)
         if user_record and not is_valid_email(user_record.email):
             self._show_mandatory_email_menu(user)
             return
+        handover_completer = getattr(user, "complete_session_handover", None)
+        if handover_completer:
+            handover_completer()
+
+        saved_state = self._normalize_restore_state_for_client(
+            user,
+            self._user_states.get(username, {}),
+        )
 
         # Check if user is in a table
         table = self._tables.find_user_table(username)
@@ -1105,9 +2225,11 @@ PlayAural Server
                         is_spectator = member.is_spectator
                         break
 
-                if is_spectator:
+                if is_spectator and not session_handover:
                     # OPTIMIZATION: Spectators should NOT be automatically restored to the table.
-                    # If they reconnect, they should land in the main menu.
+                    # If they reconnect after actually going offline, they land
+                    # in the main menu. A live session handover remains attached
+                    # and rebuilds its spectator UI on the replacement device.
                     # We remove them from the table to clean up the stale session.
                     table.remove_member(username)
 
@@ -1124,7 +2246,14 @@ PlayAural Server
                             restored_game = True
 
                             if player.is_bot:
-                                self._reclaim_bot_replaced_slot(user, table, player)
+                                self._reclaim_bot_replaced_slot(
+                                    user,
+                                    table,
+                                    player,
+                                    presence_event=(
+                                        None if session_handover else "reconnect"
+                                    ),
+                                )
                             else:
                                 # Set user state before any menu rebuild so the initial
                                 # turn menu is accepted by the in-game routing guard.
@@ -1132,12 +2261,29 @@ PlayAural Server
 
                                 # Rejoin table - use same approach as _restore_saved_table
                                 table.attach_user(username, user)
-                                table.game.attach_user(player.id, user)
+                                table.game.attach_user(
+                                    player.id,
+                                    user,
+                                    session_handover=session_handover,
+                                )
+                                if not session_handover:
+                                    table.game.play_table_reconnect_sound(player)
 
-                                # Mark the turn menu for repaint; the per-tick
-                                # flush sends it within the same tick as today.
-                                if hasattr(table.game, "refresh_menus"):
-                                    table.game.refresh_menus(player)
+                                current_menu = saved_state.get("menu")
+                                restore_global_overlay = (
+                                    current_menu in self.GLOBAL_SYSTEM_MENUS
+                                    and self._restore_state_originates_in_game(
+                                        saved_state,
+                                        table.table_id,
+                                    )
+                                )
+                                if restore_global_overlay:
+                                    self._restore_menu_from_state(
+                                        user,
+                                        saved_state,
+                                    )
+                                else:
+                                    table.game.restore_session_ui(player)
                                     self._flush_game_menus_now(table.game)
                                 if table.is_power_restore_grace_active():
                                     user.speak_l(
@@ -1147,6 +2293,13 @@ PlayAural Server
                                     )
                         else:
                             table.attach_user(username, user)
+                            table.game.attach_user(
+                                player.id,
+                                user,
+                                session_handover=session_handover,
+                            )
+                            if not session_handover:
+                                table.game.play_table_reconnect_sound(player)
                     else:
                         # Player's uuid is not in the game (should not normally happen, but
                         # can occur if the game was saved in an inconsistent state).  Remove
@@ -1164,8 +2317,24 @@ PlayAural Server
             # IDs (main_menu, GLOBAL_SYSTEM_MENUS, admin menus, etc.) and also
             # re-injects the saved _stack so the user can navigate back
             # naturally.  No hardcoded elif chain needed here.
-            state = self._user_states.get(username, {})
-            self._restore_menu_from_state(user, state)
+            invite = self._pending_invites.get(username)
+            if (
+                session_handover
+                and saved_state.get("menu") == "table_invite_prompt"
+                and invite
+            ):
+                previous = saved_state.get("prev_state", {})
+                self._user_states[username] = (
+                    self._normalize_restore_state_for_client(user, previous)
+                    if isinstance(previous, dict)
+                    else {"menu": "main_menu"}
+                )
+                self._show_table_invite_prompt(user, invite)
+            else:
+                self._restore_menu_from_state(user, saved_state)
+
+        if table and self._tables.get_table(table.table_id) is table:
+            self._refresh_table_session_presence(table)
 
     def _show_mandatory_email_menu(self, user: NetworkUser) -> None:
         """Show the mandatory email setup menu."""
@@ -1226,8 +2395,8 @@ PlayAural Server
         """Show the forced-read MOTD menu."""
         user.speak_l("motd-announcement", buffer="system")
         items = []
-        for i, line in enumerate(message.split('\n')):
-            items.append(MenuItem(text=line, id=f"line_{i}"))
+        for line in message.split('\n'):
+            items.append(MenuItem(text=line, id=""))
         items.append(MenuItem(text=Localization.get(user.locale, "ok"), id="ok"))
 
         user.show_menu(
@@ -1401,22 +2570,23 @@ PlayAural Server
             self._auth.reset_password(user_record.username, new_password)
 
             # Invalidate active sessions to force re-login
-            self._auth.invalidate_user_sessions(user_record.username)
+            self._auth.invalidate_account_sessions(user_record.uuid)
 
             # Delete token
             self._auth.clear_reset_token(user_record.uuid)
 
             # Check if user is currently online and kick them
-            if self._ws_server:
-                online_client = self._ws_server.get_client_by_username(user_record.username)
-                if online_client:
-                     await online_client.send({
-                         "type": "disconnect",
-                         "reason": Localization.get(user_record.locale, "auth-kicked-logged-in-elsewhere"), # Close enough reason
-                         "reconnect": False
-                     })
-                     await online_client.close()
-                     self._users.pop(user_record.username, None)
+            await self._evict_account_session(
+                user_record.username,
+                {
+                    "type": "disconnect",
+                    "reason": Localization.get(
+                        user_record.locale,
+                        "auth-kicked-logged-in-elsewhere",
+                    ),
+                    "reconnect": False,
+                },
+            )
 
             await client.send({
                 "type": "submit_reset_code_response",
@@ -1468,7 +2638,7 @@ PlayAural Server
         # Strip surrounding whitespace, then NFC-normalize so that visually
         # identical Vietnamese strings (precomposed vs. decomposed) are always
         # stored in the same canonical form.
-        username = unicodedata.normalize('NFC', packet.get("username", "").strip())
+        username = normalize_username(packet.get("username", ""))
         password = packet.get("password", "")
         locale = packet.get("locale", "en") # Get locale from client, default to en
         email = packet.get("email", "")
@@ -1508,37 +2678,6 @@ PlayAural Server
             })
             return
 
-        # Length is checked after stripping so padding spaces don't inflate it
-        if len(username) < 3 or len(username) > 30:
-            await client.send({
-                "type": "register_response",
-                "status": "error",
-                "error": "username_length",
-                "text": Localization.get(locale, "auth-error-username-length")
-            })
-            return
-
-        # No runs of multiple spaces (e.g. "Nguyen  Van")
-        if '  ' in username:
-            await client.send({
-                "type": "register_response",
-                "status": "error",
-                "error": "username_invalid_chars",
-                "text": Localization.get(locale, "auth-error-username-invalid-chars")
-            })
-            return
-
-        # Positive allowlist: only Unicode letters, digits, and single spaces.
-        # This structurally blocks <, >, ", ', `, control characters, etc.
-        if not all(c.isalpha() or c.isdigit() or c == ' ' for c in username):
-            await client.send({
-                "type": "register_response",
-                "status": "error",
-                "error": "username_invalid_chars",
-                "text": Localization.get(locale, "auth-error-username-invalid-chars")
-            })
-            return
-
         # Silently cap bio length to prevent database bloat
         bio = bio[:500]
 
@@ -1554,18 +2693,6 @@ PlayAural Server
             })
             return
 
-        if self._active_bot_name_exists(username):
-            await client.send({
-                "type": "register_response",
-                "status": "error",
-                "error": "username_reserved_bot",
-                "text": Localization.get(locale, "auth-username-reserved-bot")
-            })
-            return
-
-        # Check if this will be a user that needs approval (not the first user)
-        needs_approval = self._db.get_user_count() > 0
-
         # Try to register the user
         reg_result = self._auth.register(username, password, locale=locale, email=email, bio=bio)
         if reg_result == "ok":
@@ -1576,10 +2703,6 @@ PlayAural Server
                 "text": Localization.get(locale, "auth-registration-success"), # Fallback text
                 "locale": locale
             })
-            # Notify admins of new account request (only if user needs approval)
-            if needs_approval:
-                self._notify_admins("account-request", "accountrequest.ogg")
-                self.admin_manager.refresh_account_approval_menus()
         elif reg_result == "username_taken":
             await client.send({
                 "type": "register_response",
@@ -1587,12 +2710,20 @@ PlayAural Server
                 "error": "username_taken",
                 "text": Localization.get(locale, "auth-username-taken")
             })
-        elif reg_result == "username_reserved_bot":
+        elif reg_result == "username_reserved":
             await client.send({
                 "type": "register_response",
                 "status": "error",
-                "error": "username_reserved_bot",
-                "text": Localization.get(locale, "auth-username-reserved-bot")
+                "error": "username_reserved",
+                "text": Localization.get(locale, "auth-username-reserved")
+            })
+        elif reg_result in {"username_length", "username_invalid_chars"}:
+            locale_key = f"auth-error-{reg_result.replace('_', '-')}"
+            await client.send({
+                "type": "register_response",
+                "status": "error",
+                "error": reg_result,
+                "text": Localization.get(locale, locale_key)
             })
         else:
             logging.getLogger("playaural").error(
@@ -1629,16 +2760,30 @@ PlayAural Server
     def _show_main_menu(self, user: NetworkUser) -> None:
         """Show the main menu to a user."""
         user.set_table_context("")
-        if user.username in self._voice_presence_by_user:
-            try:
-                asyncio.get_running_loop().create_task(
-                    self._disconnect_user_from_voice(
-                        user.username,
-                        message_key="voice-status-left-table",
-                    )
-                )
-            except RuntimeError:
-                self._clear_voice_join_authorization(user.username)
+        menu_music_is_continuing = user.has_managed_audio(
+            "music",
+            handle="music",
+            asset=MAIN_MENU_MUSIC,
+        )
+        if not menu_music_is_continuing:
+            # Tear down every table-owned source before starting menu music.
+            # Ambience outros use immediate no-fade splices so a long loop
+            # cannot survive into the main menu while waiting for its next
+            # boundary. Normal navigation back to this menu keeps ownership
+            # of the already-running music and therefore never restarts it.
+            user.stop_all_audio(
+                fade_ms=800,
+                play_outros=True,
+                outro_mode="immediate",
+            )
+        voice_presence = self._voice_presence_by_user.get(user.username)
+        if voice_presence:
+            self._schedule_voice_context_close(
+                user.username,
+                message_key="voice-status-left-table",
+                scope=str(voice_presence.get("scope") or "table"),
+                context_id=str(voice_presence.get("context_id") or ""),
+            )
         # Invariant guard: a user must never be in a table while seeing the
         # main menu — that desynchronises table membership from _user_states
         # and causes ghost duplicates.  Log loudly so regressions are caught.
@@ -1668,7 +2813,7 @@ PlayAural Server
             ),
         ]
         # Add administration menu for admins
-        if user.trust_level >= 2:
+        if user.trust_level >= ADMIN_TRUST_LEVEL:
             items.append(
                 MenuItem(text=Localization.get(user.locale, "administration"), id="administration")
             )
@@ -1679,8 +2824,8 @@ PlayAural Server
             multiletter=True,
             escape_behavior=EscapeBehavior.SELECT_LAST,
         )
-        user.play_music("mainmus.ogg")
-        user.stop_ambience()
+        if not menu_music_is_continuing:
+            user.play_music(MAIN_MENU_MUSIC)
         self._user_states[user.username] = {"menu": "main_menu"}
 
     def _get_game_category_filter(self, user: NetworkUser) -> str:
@@ -1743,6 +2888,7 @@ PlayAural Server
                 MenuItem(
                     text=Localization.get(user.locale, "no-games-in-category"),
                     id="no_games_msg",
+                    read_only=True,
                 )
             )
 
@@ -1869,29 +3015,183 @@ PlayAural Server
         )
         self._user_states[user.username] = {"menu": "active_tables_filter_menu"}
 
+    def _is_visible_active_table(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        *,
+        status_filter: str | None = None,
+        socially_blocked_ids: set[str] | None = None,
+    ) -> bool:
+        """Return whether a live table belongs in this user's lobby lists."""
+        if not table.game:
+            return False
+        status = table.effective_status()
+        if status not in {"waiting", "playing"}:
+            return False
+        if status_filter not in {None, "all"} and status != status_filter:
+            return False
+        if table.is_private and not self._has_private_table_access(user, table):
+            return False
+        if self._is_new_table_admission_blocked(
+            user,
+            table,
+            socially_blocked_ids=socially_blocked_ids,
+        ):
+            return False
+        return any(
+            not member.is_spectator and member.username in self._users
+            for member in table.members
+        )
+
+    @staticmethod
+    def _format_table_composition(locale: str, segments: list[str]) -> str:
+        """Join up to three localized role segments without ambiguous counts."""
+        if not segments:
+            return Localization.get(locale, "table-composition-empty")
+        if len(segments) == 1:
+            return segments[0]
+        if len(segments) == 2:
+            return Localization.get(
+                locale,
+                "table-composition-two",
+                first=segments[0],
+                second=segments[1],
+            )
+        return Localization.get(
+            locale,
+            "table-composition-three",
+            first=segments[0],
+            second=segments[1],
+            third=segments[2],
+        )
+
+    def _table_presence_categories(
+        self,
+        table: "Table",
+        rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, list[str]]:
+        """Classify every roster row into one mutually exclusive role."""
+        categories: dict[str, list[str]] = {
+            "human_players": [],
+            "bots": [],
+            "spectators": [],
+        }
+        for row in rows if rows is not None else self._table_member_rows(table):
+            if row.get("is_spectator"):
+                categories["spectators"].append(row["name"])
+            elif row.get("is_bot") or row.get("is_replaced_by_bot"):
+                categories["bots"].append(
+                    row.get("replacement_bot_name") or row["name"]
+                )
+            else:
+                categories["human_players"].append(row["name"])
+        return categories
+
+    @staticmethod
+    def _format_active_table_spectators(
+        locale: str,
+        table: "Table",
+        names: list[str],
+    ) -> str:
+        """Format a bounded spectator preview, keeping a spectator host visible."""
+        labels = list(names)
+        if table.host in labels:
+            labels.remove(table.host)
+            labels.insert(
+                0,
+                Localization.get(
+                    locale,
+                    "table-composition-spectator-host",
+                    host=table.host,
+                ),
+            )
+
+        visible_labels = labels[:ACTIVE_TABLE_SPECTATOR_PREVIEW_LIMIT]
+        remaining = len(labels) - len(visible_labels)
+        names_text = Localization.format_list_and(locale, visible_labels)
+        if remaining:
+            return Localization.get(
+                locale,
+                "table-composition-spectators-more",
+                names=names_text,
+                remaining=remaining,
+            )
+        return Localization.get(
+            locale,
+            "table-composition-spectators",
+            count=len(labels),
+            names=names_text,
+        )
+
+    def _format_active_table_listing(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        game_name: str,
+    ) -> str:
+        """Describe one table with role-correct counts and names."""
+        locale = user.locale
+        categories = self._table_presence_categories(table)
+        segments: list[str] = []
+        human_players = categories["human_players"]
+        if human_players:
+            segments.append(
+                Localization.get(
+                    locale,
+                    "table-composition-human-players",
+                    count=len(human_players),
+                    names=Localization.format_list_and(locale, human_players),
+                )
+            )
+        bots = categories["bots"]
+        if bots:
+            segments.append(
+                Localization.get(
+                    locale,
+                    "table-composition-bots",
+                    count=len(bots),
+                )
+            )
+        spectators = categories["spectators"]
+        if spectators:
+            segments.append(
+                self._format_active_table_spectators(
+                    locale,
+                    table,
+                    spectators,
+                )
+            )
+        status = table.effective_status()
+        status_key = (
+            f"table-status-{status}"
+            if status in {"waiting", "playing", "finished"}
+            else "table-status-waiting"
+        )
+        return Localization.get(
+            locale,
+            "table-listing-game-composition-status",
+            game=game_name,
+            status=Localization.get(locale, status_key),
+            host=table.host,
+            composition=self._format_table_composition(locale, segments),
+        )
+
     def _get_tables_menu_items(
         self, user: NetworkUser, game_type: str, page: int = 1
     ) -> tuple[list[MenuItem], PaginatedMenuPage[Any]]:
         """Generate the list of MenuItems for a specific game's tables menu."""
         all_tables = self._tables.get_tables_by_type(game_type)
-        tables = []
-        for t in all_tables:
-            if not t.game:
-                continue
-            if t.game.status not in ["waiting", "playing"]:
-                continue
-            # Hide private tables from non-members
-            if t.is_private and user.username not in {m.username for m in t.members}:
-                continue
-
-            has_active_human = False
-            for member in t.members:
-                if not member.is_spectator and member.username in self._users:
-                    has_active_human = True
-                    break
-
-            if has_active_human:
-                tables.append(t)
+        socially_blocked_ids = self._db.get_socially_blocked_ids(user.uuid)
+        tables = [
+            table
+            for table in all_tables
+            if self._is_visible_active_table(
+                user,
+                table,
+                socially_blocked_ids=socially_blocked_ids,
+            )
+        ]
 
         game_class = get_game_class(game_type)
         game_name = (
@@ -1913,42 +3213,12 @@ PlayAural Server
         )
 
         for table in page_data.items:
-            member_count = len(table.members)
-            member_names = [
-                member.username
-                for member in table.members
-                if member.username != table.host
-            ]
-            members_str = Localization.format_list_and(user.locale, member_names)
-            if table.game:
-                if table.game.status == "waiting":
-                    status_key = "table-status-waiting"
-                elif table.game.status == "playing":
-                    status_key = "table-status-playing"
-                elif table.game.status == "finished":
-                    status_key = "table-status-finished"
-                else:
-                    status_key = "table-status-waiting"
-            else:
-                status_key = "table-status-waiting"
-            status_text = Localization.get(user.locale, status_key)
-
-            if member_count == 1:
-                listing_key = "table-listing-game-one-status"
-            elif member_names:
-                listing_key = "table-listing-game-with-status"
-            else:
-                listing_key = "table-listing-game-status"
             items.append(
                 MenuItem(
-                    text=Localization.get(
-                        user.locale,
-                        listing_key,
-                        game=game_name,
-                        host=table.host,
-                        count=member_count,
-                        members=members_str,
-                        status=status_text,
+                    text=self._format_active_table_listing(
+                        user,
+                        table,
+                        game_name,
                     ),
                     id=f"table_{table.table_id}",
                 )
@@ -1967,6 +3237,7 @@ PlayAural Server
                         pages=page_data.total_pages,
                     ),
                     id="page_summary",
+                    read_only=True,
                 )
             )
         items.extend(pagination_menu_items(user.locale, page_data))
@@ -1979,30 +3250,18 @@ PlayAural Server
     ) -> tuple[list[MenuItem], PaginatedMenuPage[Any]]:
         """Generate the list of MenuItems for the global active tables menu."""
         all_tables = self._tables.get_all_tables()
-        tables = []
         filter_type = user.preferences.active_tables_filter
-
-        for t in all_tables:
-            if not t.game:
-                continue
-            if t.game.status not in ["waiting", "playing"]:
-                continue
-            # Hide private tables from everyone except members already in them
-            if t.is_private and user.username not in {m.username for m in t.members}:
-                continue
-
-            # Apply filter
-            if filter_type != "all" and t.game.status != filter_type:
-                continue
-
-            has_active_human = False
-            for member in t.members:
-                if not member.is_spectator and member.username in self._users:
-                    has_active_human = True
-                    break
-
-            if has_active_human:
-                tables.append(t)
+        socially_blocked_ids = self._db.get_socially_blocked_ids(user.uuid)
+        tables = [
+            table
+            for table in all_tables
+            if self._is_visible_active_table(
+                user,
+                table,
+                status_filter=filter_type,
+                socially_blocked_ids=socially_blocked_ids,
+            )
+        ]
 
         items: list[MenuItem] = []
 
@@ -2022,7 +3281,8 @@ PlayAural Server
             items.append(
                 MenuItem(
                     text=Localization.get(user.locale, empty_msg_key),
-                    id="no_tables_msg"
+                    id="no_tables_msg",
+                    read_only=True,
                 )
             )
 
@@ -2039,43 +3299,12 @@ PlayAural Server
                 if game_class
                 else table.game_type
             )
-            member_count = len(table.members)
-            member_names = [
-                member.username
-                for member in table.members
-                if member.username != table.host
-            ]
-            members_str = Localization.format_list_and(user.locale, member_names)
-
-            if table.game:
-                if table.game.status == "waiting":
-                    status_key = "table-status-waiting"
-                elif table.game.status == "playing":
-                    status_key = "table-status-playing"
-                elif table.game.status == "finished":
-                    status_key = "table-status-finished"
-                else:
-                    status_key = "table-status-waiting"
-            else:
-                status_key = "table-status-waiting"
-            status_text = Localization.get(user.locale, status_key)
-
-            if member_count == 1:
-                listing_key = "table-listing-game-one-status"
-            elif member_names:
-                listing_key = "table-listing-game-with-status"
-            else:
-                listing_key = "table-listing-game-status"
             items.append(
                 MenuItem(
-                    text=Localization.get(
-                        user.locale,
-                        listing_key,
-                        game=game_name,
-                        host=table.host,
-                        count=member_count,
-                        members=members_str,
-                        status=status_text,
+                    text=self._format_active_table_listing(
+                        user,
+                        table,
+                        game_name,
                     ),
                     id=f"table_{table.table_id}",
                 )
@@ -2093,6 +3322,7 @@ PlayAural Server
                         pages=page_data.total_pages,
                     ),
                     id="page_summary",
+                    read_only=True,
                 )
             )
         items.extend(pagination_menu_items(user.locale, page_data))
@@ -2101,34 +3331,65 @@ PlayAural Server
 
     def on_user_presence_changed(self) -> None:
         """Called when a user logs in or disconnects to refresh social menus."""
+        if getattr(self, "_pending_invites", None):
+            self._cancel_invalid_table_invites()
         for username, user in self._users.items():
             state = self._user_states.get(username, {})
             self._refresh_social_presence_menu(user, state)
             self._refresh_table_presence_menu(user, state)
 
-    def on_friend_requests_changed(self, target_uuid: str) -> None:
-        """Called when friend requests are sent, accepted, or declined to refresh UI."""
-        for username, user in self._users.items():
+    def _refresh_table_session_presence(self, table: "Table | None") -> None:
+        """Refresh one table's open menus when a live session appears or vanishes.
+
+        Table authority changes as soon as the gameplay transport disconnects,
+        while public/social presence deliberately observes a short debounce
+        window. Keep those lifecycles separate so table controls cannot remain
+        actionable during that grace period and friends lists do not flap.
+        """
+        if not table:
+            return
+        table_id = table.table_id
+        for username, current_user in tuple(self._users.items()):
             state = self._user_states.get(username, {})
-            if user.uuid == target_uuid:
-                current_menu = state.get("menu")
-                if current_menu == "friends_hub_menu":
-                    items = self._get_friends_hub_menu_items(user)
-                    user.update_menu("friends_hub_menu", items)
-                elif current_menu == "friend_requests_menu":
-                    self._nav_refresh(
-                        user,
-                        self._show_friend_requests_menu,
-                        state.get("friend_requests_page", 1),
-                    )
-                elif current_menu == "friends_list_menu":
-                    self._nav_refresh(
-                        user,
-                        self._show_friends_list_menu,
-                        state.get("friends_page", 1),
-                    )
-            self._refresh_social_presence_menu(user, state)
+            if state.get("table_id") == table_id:
+                self._refresh_table_presence_menu(current_user, state)
+
+    def on_social_relationships_changed(self, *target_uuids: str) -> None:
+        """Refresh authoritative social surfaces for the affected accounts."""
+        affected = {str(target_uuid) for target_uuid in target_uuids if target_uuid}
+        for username, user in self._users.items():
+            if user.uuid not in affected:
+                continue
+            state = self._user_states.get(username, {})
+            current_menu = state.get("menu")
+            if current_menu == "friends_hub_menu":
+                items = self._get_friends_hub_menu_items(user)
+                user.update_menu("friends_hub_menu", items)
+            elif current_menu == "friend_requests_menu":
+                self._nav_refresh(
+                    user,
+                    self._show_friend_requests_menu,
+                    state.get("friend_requests_page", 1),
+                )
+            elif current_menu == SENT_FRIEND_REQUESTS_MENU:
+                self._nav_refresh(
+                    user,
+                    self._show_sent_friend_requests_menu,
+                    state.get("sent_friend_requests_page", 1),
+                )
+            elif current_menu == "blocked_users_menu":
+                self._nav_refresh(
+                    user,
+                    self._show_blocked_users_menu,
+                    state.get("blocked_users_page", 1),
+                )
+            self._refresh_social_presence_menu(
+                user,
+                state,
+                preserve_friend_order=False,
+            )
             self._refresh_table_presence_menu(user, state)
+            self._refresh_table_browser_menu(user, state)
 
     def on_tables_changed(self) -> None:
         """Called by TableManager when a table is created, destroyed, or changes status.
@@ -2136,26 +3397,34 @@ PlayAural Server
         self.on_user_presence_changed()
         for username, user in self._users.items():
             state = self._user_states.get(username, {})
-            current_menu = state.get("menu")
+            self._refresh_table_browser_menu(user, state)
 
-            if current_menu == "active_tables_menu":
+    def _refresh_table_browser_menu(self, user: NetworkUser, state: dict) -> None:
+        """Refresh an open lobby table list after visibility or roster changes."""
+        current_menu = state.get("menu")
+        if current_menu == "active_tables_menu":
+            self._nav_refresh(
+                user,
+                self._show_active_tables_menu,
+                state.get("active_tables_page", 1),
+            )
+        elif current_menu == "tables_menu":
+            game_type = state.get("game_type")
+            if game_type:
                 self._nav_refresh(
                     user,
-                    self._show_active_tables_menu,
-                    state.get("active_tables_page", 1),
+                    self._show_tables_menu,
+                    game_type,
+                    state.get("tables_page", 1),
                 )
 
-            elif current_menu == "tables_menu":
-                game_type = state.get("game_type")
-                if game_type:
-                    self._nav_refresh(
-                        user,
-                        self._show_tables_menu,
-                        game_type,
-                        state.get("tables_page", 1),
-                    )
-
-    def _refresh_social_presence_menu(self, user: NetworkUser, state: dict) -> None:
+    def _refresh_social_presence_menu(
+        self,
+        user: NetworkUser,
+        state: dict,
+        *,
+        preserve_friend_order: bool = True,
+    ) -> None:
         """Refresh open social menus whose contents depend on presence or friendship."""
         current_menu = state.get("menu")
         if current_menu == "friends_list_menu":
@@ -2163,6 +3432,11 @@ PlayAural Server
                 user,
                 self._show_friends_list_menu,
                 state.get("friends_page", 1),
+                friend_order=(
+                    state.get("friends_order")
+                    if preserve_friend_order
+                    else None
+                ),
             )
         elif current_menu == "online_users":
             self._nav_refresh(
@@ -2170,14 +3444,49 @@ PlayAural Server
                 self._show_online_users_menu,
                 state.get("online_users_page", 1),
             )
-        elif current_menu == "online_user_actions_menu":
-            target_username = state.get("target_username", "")
-            if target_username:
-                self._nav_refresh(user, self._show_online_user_actions_menu, target_username)
         elif current_menu == "friend_actions_menu":
             target_username = state.get("target_username", "")
             if target_username:
-                self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=state.get("target_uuid", ""),
+                )
+        elif current_menu == "friend_request_actions_menu":
+            target_uuid = state.get("target_uuid", "")
+            if target_uuid:
+                self._nav_refresh(
+                    user,
+                    self._show_friend_request_actions_menu,
+                    target_uuid,
+                )
+        elif current_menu == SENT_FRIEND_REQUEST_ACTIONS_MENU:
+            target_uuid = state.get("target_uuid", "")
+            if target_uuid:
+                self._nav_refresh(
+                    user,
+                    self._show_sent_friend_request_actions_menu,
+                    target_uuid,
+                )
+        elif current_menu == "blocked_user_actions_menu":
+            target_username = state.get("target_username", "")
+            if target_username:
+                self._nav_refresh(
+                    user,
+                    self._show_blocked_user_actions_menu,
+                    target_username,
+                    expected_uuid=state.get("target_uuid", ""),
+                )
+        elif current_menu == "public_profile_menu":
+            target_username = state.get("target_username", "")
+            if target_username:
+                self._nav_refresh(
+                    user,
+                    self._show_public_profile,
+                    target_username,
+                    expected_uuid=state.get("target_uuid", ""),
+                )
 
     def _refresh_table_presence_menu(self, user: NetworkUser, state: dict) -> None:
         """Refresh open table-scoped menus after joins, leaves, host changes, or bot changes."""
@@ -2187,8 +3496,15 @@ PlayAural Server
             "host_pass_menu",
             "host_kick_menu",
             "host_kick_ban_menu",
+            HOST_GAME_SWITCH_MENU,
+            HOST_SUBSTITUTION_SEAT_MENU,
+            HOST_SUBSTITUTION_SPECTATOR_MENU,
             TABLE_MEMBERS_MENU,
             TABLE_MEMBER_ACTIONS_MENU,
+            HOST_VOICE_MANAGEMENT_MENU,
+            HOST_VOICE_TARGET_MENU,
+            PERSONAL_VOICE_SETTINGS_MENU,
+            PERSONAL_VOICE_VOLUME_MENU,
         }:
             return
 
@@ -2211,7 +3527,32 @@ PlayAural Server
         elif current_menu in ("host_kick_menu", "host_kick_ban_menu"):
             user.update_menu(
                 current_menu,
-                self._get_host_kick_menu_items(user, table),
+                self._get_host_kick_menu_items(
+                    user,
+                    table,
+                    ban=current_menu == "host_kick_ban_menu",
+                ),
+            )
+        elif current_menu == HOST_GAME_SWITCH_MENU:
+            self._nav_refresh(
+                user,
+                self._show_host_game_switch_menu,
+                table,
+                state.get("game_switch_page", 1),
+            )
+        elif current_menu == HOST_SUBSTITUTION_SEAT_MENU:
+            user.update_menu(
+                current_menu,
+                self._get_host_substitution_seat_items(user, table),
+            )
+        elif current_menu == HOST_SUBSTITUTION_SPECTATOR_MENU:
+            user.update_menu(
+                current_menu,
+                self._get_host_substitution_spectator_items(
+                    user,
+                    table,
+                    str(state.get("seat_id") or ""),
+                ),
             )
         elif current_menu == TABLE_MEMBERS_MENU:
             user.update_menu(
@@ -2226,6 +3567,63 @@ PlayAural Server
                 state.get("target_kind", ""),
                 state.get("target_id", ""),
             )
+        elif current_menu == HOST_VOICE_MANAGEMENT_MENU:
+            self._nav_refresh(user, self._show_host_voice_management_menu, table)
+        elif current_menu == HOST_VOICE_TARGET_MENU:
+            target_uuid = str(state.get("target_uuid") or "")
+            target_name = str(state.get("target_name") or "")
+            if not self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            ):
+                user.speak_l("voice-member-left", buffer="system")
+                self._nav_back(user)
+                return
+            self._nav_refresh(
+                user,
+                self._show_host_voice_target_menu,
+                table,
+                target_uuid,
+                target_name,
+            )
+        elif current_menu == PERSONAL_VOICE_SETTINGS_MENU:
+            target_uuid = str(state.get("target_uuid") or "")
+            target_name = str(state.get("target_name") or "")
+            if not self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            ):
+                user.speak_l("voice-member-left", buffer="system")
+                self._return_to_game(user, table)
+                return
+            self._nav_refresh(
+                user,
+                self._show_personal_voice_settings_menu,
+                table,
+                target_uuid,
+                target_name,
+            )
+        elif current_menu == PERSONAL_VOICE_VOLUME_MENU:
+            target_uuid = str(state.get("target_uuid") or "")
+            target_name = str(state.get("target_name") or "")
+            if not self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            ):
+                user.speak_l("voice-member-left", buffer="system")
+                self._return_to_game(user, table)
+                return
+            self._nav_refresh(
+                user,
+                self._show_personal_voice_volume_menu,
+                table,
+                target_uuid,
+                target_name,
+                focus_current=False,
+            )
 
     # Dice keeping style display names
     DICE_KEEPING_STYLES = {
@@ -2234,7 +3632,7 @@ PlayAural Server
     }
 
     def _show_options_menu(self, user: NetworkUser) -> None:
-        """Show options menu (top-level hub)."""
+        """Show the General Options hub."""
         languages = Localization.get_available_languages(user.locale, fallback=user.locale)
         current_lang = languages.get(user.locale, user.locale)
 
@@ -2242,22 +3640,39 @@ PlayAural Server
             MenuItem(
                 text=Localization.get(user.locale, "language-option", language=current_lang),
                 id="language",
-                description="general-desc-language",
+                description_key="general-desc-language",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "global-chat-channel-option",
+                    channel=self._get_global_chat_channel_name(
+                        user.locale,
+                        user.preferences.global_chat_channel,
+                    ),
+                ),
+                id="global_chat_channel",
+                description_key="general-desc-global-chat-channel",
+            ),
+            MenuItem(
+                text=Localization.get(user.locale, "game-options"),
+                id="game_options",
+                description_key="general-desc-game-options",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "options-category-audio"),
                 id="options_audio",
-                description="general-desc-audio",
+                description_key="general-desc-audio",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "options-category-accessibility"),
                 id="options_accessibility",
-                description="general-desc-accessibility",
+                description_key="general-desc-accessibility",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "options-category-notifications"),
                 id="options_notifications",
-                description="general-desc-notifications",
+                description_key="general-desc-notifications",
             ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back"),
         ]
@@ -2281,22 +3696,22 @@ PlayAural Server
             MenuItem(
                 text=Localization.get(user.locale, "music-volume-option", value=prefs.music_volume),
                 id="music_volume",
-                description="general-desc-music-volume",
+                description_key="general-desc-music-volume",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "sound-volume-option", value=prefs.sound_volume),
                 id="sound_volume",
-                description="general-desc-sound-volume",
+                description_key="general-desc-sound-volume",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "ambience-volume-option", value=prefs.ambience_volume),
                 id="ambience_volume",
-                description="general-desc-ambience-volume",
+                description_key="general-desc-ambience-volume",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "voice-volume-option", value=prefs.voice_volume),
                 id="voice_volume",
-                description="general-desc-voice-volume",
+                description_key="general-desc-voice-volume",
             ),
         ]
         if not is_web_client_type(user.client_type) and not is_mobile_client_type(user.client_type):
@@ -2304,10 +3719,10 @@ PlayAural Server
                 MenuItem(
                     text=Localization.get(user.locale, "audio-input-device-option", device=audio_input_device_name),
                     id="audio_input_device",
-                    description="general-desc-audio-input-device",
+                    description_key="general-desc-audio-input-device",
                 )
             )
-        if not uses_self_voicing_settings_type(user.client_type):
+        if not is_mobile_client_type(user.client_type):
             items.append(
                 MenuItem(
                     text=Localization.get(
@@ -2319,7 +3734,7 @@ PlayAural Server
                         ),
                     ),
                     id="play_typing_sounds",
-                    description="general-desc-play-typing-sounds",
+                    description_key="general-desc-play-typing-sounds",
                 )
             )
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
@@ -2444,6 +3859,15 @@ PlayAural Server
         rate_type: str,
     ) -> None:
         """Show valid speech speed levels for web or mobile TTS."""
+        if (
+            (rate_type == "speech_rate" and not is_web_client_type(user.client_type))
+            or (
+                rate_type == "mobile_tts_rate"
+                and not is_mobile_client_type(user.client_type)
+            )
+        ):
+            self._show_accessibility_submenu(user)
+            return
         spec = SPEECH_RATE_SETTING_SPECS.get(rate_type)
         if not spec:
             if is_mobile_client_type(user.client_type):
@@ -2482,26 +3906,38 @@ PlayAural Server
     def _show_accessibility_submenu(self, user: NetworkUser) -> None:
         """Accessibility submenu."""
         prefs = user.preferences
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "menu-hints-option",
+                    status=Localization.get(
+                        user.locale,
+                        "option-on" if prefs.show_menu_hints else "option-off",
+                    ),
+                ),
+                id="show_menu_hints",
+                description_key="general-desc-menu-hints",
+            )
+        ]
         if is_web_client_type(user.client_type):
-            items = [
+            items.append(
                 MenuItem(
                     text=Localization.get(user.locale, "speech-settings"),
                     id="web_speech_settings",
-                    description="general-desc-web-speech-settings",
-                ),
-                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
-            ]
+                    description_key="general-desc-web-speech-settings",
+                )
+            )
         elif is_mobile_client_type(user.client_type):
-            items = [
+            items.append(
                 MenuItem(
                     text=Localization.get(user.locale, "mobile-speech-settings"),
                     id="mobile_speech_settings",
-                    description="general-desc-mobile-speech-settings",
-                ),
-                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
-            ]
+                    description_key="general-desc-mobile-speech-settings",
+                )
+            )
         else:
-            items = [
+            items.append(
                 MenuItem(
                     text=Localization.get(
                         user.locale,
@@ -2512,10 +3948,10 @@ PlayAural Server
                         ),
                     ),
                     id="invert_multiline_enter",
-                    description="general-desc-invert-multiline-enter",
-                ),
-                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
-            ]
+                    description_key="general-desc-invert-multiline-enter",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
         user.show_menu(
             "options_accessibility_submenu",
             items,
@@ -2537,7 +3973,7 @@ PlayAural Server
                     ),
                 ),
                 id="mute_global_chat",
-                description="general-desc-mute-global-chat",
+                description_key="general-desc-mute-global-chat",
             ),
             MenuItem(
                 text=Localization.get(
@@ -2548,7 +3984,7 @@ PlayAural Server
                     ),
                 ),
                 id="mute_table_chat",
-                description="general-desc-mute-table-chat",
+                description_key="general-desc-mute-table-chat",
             ),
             MenuItem(
                 text=Localization.get(
@@ -2560,7 +3996,7 @@ PlayAural Server
                     ),
                 ),
                 id="notify_user_presence",
-                description="general-desc-notify-user-presence",
+                description_key="general-desc-notify-user-presence",
             ),
             MenuItem(
                 text=Localization.get(
@@ -2572,7 +4008,7 @@ PlayAural Server
                     ),
                 ),
                 id="notify_friend_presence",
-                description="general-desc-notify-friend-presence",
+                description_key="general-desc-notify-friend-presence",
             ),
             MenuItem(
                 text=Localization.get(
@@ -2584,7 +4020,7 @@ PlayAural Server
                     ),
                 ),
                 id="notify_table_created",
-                description="general-desc-notify-table-created",
+                description_key="general-desc-notify-table-created",
             ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back"),
         ]
@@ -2595,6 +4031,65 @@ PlayAural Server
             escape_behavior=EscapeBehavior.SELECT_LAST,
         )
         self._user_states[user.username] = {"menu": "options_notifications_submenu"}
+
+    @staticmethod
+    def _get_global_chat_channel_name(locale: str, channel_code: object) -> str:
+        """Return a localized channel name or the explicit unselected label."""
+        normalized = normalize_global_chat_channel(channel_code)
+        if normalized is None:
+            return Localization.get(locale, "global-chat-channel-none")
+        return Localization.get_language_display_name(normalized, locale)
+
+    def _show_global_chat_channel_menu(self, user: NetworkUser) -> None:
+        """Show the server-owned global-chat language channel selector."""
+        current = normalize_global_chat_channel(
+            user.preferences.global_chat_channel
+        )
+        recommended = recommended_global_chat_channel(user.locale)
+        items: list[MenuItem] = []
+        for channel in ordered_global_chat_channels(user.locale):
+            name = self._get_global_chat_channel_name(user.locale, channel.code)
+            if channel.code == current and channel.code == recommended:
+                label_key = "global-chat-channel-current-recommended"
+            elif channel.code == current:
+                label_key = "global-chat-channel-current"
+            elif channel.code == recommended:
+                label_key = "global-chat-channel-recommended"
+            else:
+                label_key = "global-chat-channel-name"
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, label_key, language=name),
+                    id=f"global_chat_channel_{channel.code}",
+                )
+            )
+        items.append(
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    (
+                        "global-chat-channel-none-current"
+                        if current is None
+                        else "global-chat-channel-none"
+                    ),
+                ),
+                id="global_chat_channel_none",
+            )
+        )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        focus_id = (
+            f"global_chat_channel_{current or recommended}"
+            if current or recommended
+            else "global_chat_channel_none"
+        )
+        user.show_menu(
+            "global_chat_channel_menu",
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            selection_id=focus_id,
+        )
+        self._user_states[user.username] = {"menu": "global_chat_channel_menu"}
 
     # ==================================================================
     # Game Options (declarative preferences with per-game overrides)
@@ -2656,6 +4151,7 @@ PlayAural Server
                 MenuItem(
                     text=self._get_pref_label(user.locale, prefs, name, meta),
                     id=f"pref_{name}",
+                    description_key=meta.description or None,
                 )
             )
         cat_name = ""
@@ -2698,6 +4194,7 @@ PlayAural Server
                     ),
                 ),
                 id="detail_global",
+                description_key=meta.description or None,
             )
         ]
         for game_type in GameRegistry.get_games_for_preference(field_name):
@@ -2719,6 +4216,7 @@ PlayAural Server
                         value=value_text,
                     ),
                     id=f"detail_game_{game_type}",
+                    description_key=meta.description or None,
                 )
             )
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
@@ -2798,6 +4296,11 @@ PlayAural Server
 
     def _show_audio_input_device_menu(self, user: NetworkUser) -> None:
         """Show the desktop audio input device selection menu."""
+        if is_web_client_type(user.client_type) or is_mobile_client_type(
+            user.client_type
+        ):
+            self._show_audio_submenu(user)
+            return
         devices = self._get_audio_input_devices_for_user(user.username)
         current_device_id = str(user.preferences.desktop_audio_input_device_id or "").strip()
         selected_position = 1
@@ -2913,7 +4416,7 @@ PlayAural Server
                 status=Localization.get(user.locale, mode_key)
             ),
             id="speech_mode",
-            description="general-desc-speech-mode",
+            description_key="general-desc-speech-mode",
         ))
 
         # Speech Rate
@@ -2924,7 +4427,7 @@ PlayAural Server
                 value=prefs.speech_rate
             ),
             id="speech_rate",
-            description="general-desc-speech-rate",
+            description_key="general-desc-speech-rate",
         ))
 
         # Speech Voice
@@ -2938,7 +4441,7 @@ PlayAural Server
                 voice=voice_name
             ),
             id="speech_voice",
-            description="general-desc-speech-voice",
+            description_key="general-desc-speech-voice",
         ))
 
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
@@ -2974,18 +4477,25 @@ PlayAural Server
             self._nav_push(user, self._show_speech_rate_selection_menu, "speech_rate")
         
         elif selection_id == "speech_voice":
-            # Send an empty menu with a specific ID.
-            # The Web Client will intercept this ID and populate it with available voices.
-            # When selected, it will send the voice URI as selection_id to _handle_voice_selection.
-            def _show_voice_selection_menu(u: NetworkUser) -> None:
-                u.show_menu(
-                    "voice_selection_menu",
-                    [MenuItem(text=Localization.get(u.locale, "select-voice"), id="placeholder")],
-                    multiletter=True,
-                    escape_behavior=EscapeBehavior.SELECT_LAST,
+            self._nav_push(user, self._show_web_voice_selection_menu)
+
+    def _show_web_voice_selection_menu(self, user: NetworkUser) -> None:
+        """Show the browser-populated Web Speech voice menu."""
+        if not is_web_client_type(user.client_type):
+            self._show_accessibility_submenu(user)
+            return
+        user.show_menu(
+            "voice_selection_menu",
+            [
+                MenuItem(
+                    text=Localization.get(user.locale, "select-voice"),
+                    id="placeholder",
                 )
-                self._user_states[u.username] = {"menu": "voice_selection_menu"}
-            self._nav_push(user, _show_voice_selection_menu)
+            ],
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {"menu": "voice_selection_menu"}
 
     async def _handle_voice_selection(
         self,
@@ -3007,8 +4517,7 @@ PlayAural Server
             if not voice_value:
                 return
         else:
-            # Legacy web clients sent the browser voice URI directly.
-            voice_value = self._coerce_client_voice_identifier(selection_id)
+            return
 
         user.preferences.speech_voice = voice_value
         self._save_user_preferences(user)
@@ -3017,6 +4526,9 @@ PlayAural Server
 
     def _show_mobile_speech_settings_menu(self, user: NetworkUser) -> None:
         """Show mobile speech settings menu."""
+        if not is_mobile_client_type(user.client_type):
+            self._show_accessibility_submenu(user)
+            return
         prefs = user.preferences
         engine_name = Localization.get(user.locale, "mobile-tts-engine-system")
         voice_name = (
@@ -3032,7 +4544,7 @@ PlayAural Server
                     engine=engine_name,
                 ),
                 id="mobile_tts_engine",
-                description="general-desc-mobile-tts-engine",
+                description_key="general-desc-mobile-tts-engine",
             ),
             MenuItem(
                 text=Localization.get(
@@ -3041,7 +4553,7 @@ PlayAural Server
                     voice=voice_name,
                 ),
                 id="mobile_tts_voice",
-                description="general-desc-mobile-tts-voice",
+                description_key="general-desc-mobile-tts-voice",
             ),
             MenuItem(
                 text=Localization.get(
@@ -3050,7 +4562,7 @@ PlayAural Server
                     value=prefs.mobile_tts_rate,
                 ),
                 id="mobile_tts_rate",
-                description="general-desc-mobile-tts-rate",
+                description_key="general-desc-mobile-tts-rate",
             ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back"),
         ]
@@ -3087,6 +4599,9 @@ PlayAural Server
 
     def _show_mobile_tts_engine_menu(self, user: NetworkUser) -> None:
         """Show mobile TTS engine selection menu."""
+        if not is_mobile_client_type(user.client_type):
+            self._show_accessibility_submenu(user)
+            return
         items = [
             MenuItem(
                 text=Localization.get(user.locale, "mobile-tts-engine-system-selected"),
@@ -3095,6 +4610,7 @@ PlayAural Server
             MenuItem(
                 text=Localization.get(user.locale, "mobile-tts-engine-api-note"),
                 id="engine_note",
+                read_only=True,
             ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back"),
         ]
@@ -3121,6 +4637,9 @@ PlayAural Server
 
     def _show_mobile_voice_selection_menu(self, user: NetworkUser) -> None:
         """Show mobile voice selection menu populated by the mobile client."""
+        if not is_mobile_client_type(user.client_type):
+            self._show_accessibility_submenu(user)
+            return
         user.show_menu(
             "mobile_voice_selection_menu",
             [MenuItem(text=Localization.get(user.locale, "select-voice"), id="placeholder")],
@@ -3147,8 +4666,7 @@ PlayAural Server
             if not voice_value:
                 return
         else:
-            # Legacy mobile clients sent the Expo voice identifier directly.
-            voice_value = self._coerce_client_voice_identifier(selection_id)
+            return
 
         user.preferences.mobile_tts_voice = voice_value
         self._save_user_preferences(user)
@@ -3224,8 +4742,7 @@ PlayAural Server
     ) -> bool:
         """Handle input from options menu editbox."""
         menu_id = state.get("menu")
-        input_id = packet.get("input_id")
-        value = packet.get("text", packet.get("value"))
+        value = packet.get("text")
         prefs = user.preferences
 
         numeric_inputs = {
@@ -3369,7 +4886,7 @@ PlayAural Server
         self._sync_desktop_audio_input_device_fallback(user)
 
     def _resolve_table_voice_context(self, user: NetworkUser, packet: dict) -> VoiceContext:
-        table_id = str(packet.get("context_id") or packet.get("table_id") or "").strip()
+        table_id = str(packet.get("context_id") or "").strip()
         table = self._tables.get_table(table_id) if table_id else self._tables.find_user_table(user.username)
         if not table:
             raise VoiceAuthorizationError("voice-not-in-context" if table_id else "voice-not-at-table")
@@ -3407,72 +4924,257 @@ PlayAural Server
             return "voice-muted-minutes", {"minutes": str(int(remaining // 60) + 1)}
         return "voice-muted-permanent", {}
 
-    def _record_voice_join_authorization(self, username: str, *, scope: str, context_id: str) -> None:
-        self._voice_join_authorizations_by_user[username] = {
-            "scope": scope,
-            "context_id": context_id,
-            "expires_at": asyncio.get_running_loop().time() + VOICE_JOIN_AUTHORIZATION_WINDOW_SECONDS,
+    @staticmethod
+    def _voice_settings_snapshot(
+        table: "Table",
+        listener_id: str,
+    ) -> dict[str, Any]:
+        """Build one complete, context-bound client mix/moderation snapshot."""
+        snapshot = {
+            "type": "voice_settings",
+            "version": VOICE_SETTINGS_PROTOCOL_VERSION,
+            "context_id": table.table_id,
+            "host_muted": table.is_voice_host_muted(listener_id),
+            "participants": table.personal_voice_settings_snapshot(listener_id),
         }
+        validated = validate_voice_settings_snapshot(snapshot)
+        if validated is None:
+            raise ValueError("table voice settings produced an invalid snapshot")
+        return validated
 
-    def _clear_voice_join_authorization(self, username: str) -> None:
-        self._voice_join_authorizations_by_user.pop(username, None)
+    async def _send_voice_settings(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> None:
+        """Replace a client's table-scoped voice settings atomically."""
+        if self._tables.get_table(table.table_id) is not table:
+            return
+        packet = self._voice_settings_snapshot(table, user.uuid)
+        queue_packet = getattr(user, "queue_protocol_packet", None)
+        if callable(queue_packet):
+            queue_packet(packet)
+            return
+        await user.connection.send(packet)
 
-    def _consume_voice_join_authorization(self, username: str, *, scope: str, context_id: str) -> bool:
-        authorization = self._voice_join_authorizations_by_user.get(username)
-        if not authorization:
-            return False
-        expires_at = authorization.get("expires_at")
-        if not isinstance(expires_at, float) or asyncio.get_running_loop().time() > expires_at:
-            self._clear_voice_join_authorization(username)
-            return False
-        if authorization.get("scope") != scope or authorization.get("context_id") != context_id:
-            return False
-        self._clear_voice_join_authorization(username)
-        return True
-
-    async def _disconnect_user_from_voice(
+    def _record_voice_join_authorization(
         self,
         username: str,
         *,
-        message_key: str,
-        send_context_closed: bool = True,
-    ) -> bool:
-        presence = self._voice_presence_by_user.get(username)
-        self._clear_voice_join_authorization(username)
-        if not presence:
-            return False
-        user = self._users.get(username)
-        scope = str(presence.get("scope") or "table")
-        context_id = str(presence.get("context_id") or "")
-        table = self._tables.get_table(context_id) if scope == "table" else None
-        if send_context_closed and user:
-            await self._send_voice_context_closed(
-                user,
+        scope: str,
+        context_id: str,
+        announce_presence: bool = True,
+        continuation: bool = False,
+        can_publish: bool = True,
+    ) -> None:
+        expires_at = (
+            asyncio.get_running_loop().time()
+            + VOICE_JOIN_AUTHORIZATION_WINDOW_SECONDS
+        )
+        self._voice_join_authorizations_by_user[username] = {
+            "scope": scope,
+            "context_id": context_id,
+            "expires_at": expires_at,
+            "announce_presence": announce_presence,
+            "continuation": continuation,
+            "can_publish": can_publish,
+        }
+        next_expiry = getattr(
+            self,
+            "_next_voice_join_authorization_expiry",
+            None,
+        )
+        if next_expiry is None or expires_at < next_expiry:
+            self._next_voice_join_authorization_expiry = expires_at
+
+    def _recalculate_next_voice_join_authorization_expiry(self) -> None:
+        expirations = [
+            expires_at
+            for authorization in self._voice_join_authorizations_by_user.values()
+            if isinstance((expires_at := authorization.get("expires_at")), float)
+        ]
+        self._next_voice_join_authorization_expiry = (
+            min(expirations) if expirations else None
+        )
+
+    def _expire_voice_join_authorizations(self) -> None:
+        """Retire stale grants and any unconfirmed handoff presence.
+
+        Manual grants have no authoritative presence until the client confirms
+        its LiveKit connection. A handoff grant deliberately keeps the prior
+        presence continuous, so expiration must close that preserved presence
+        and announce the real connection loss exactly once.
+        """
+        if not self._voice_join_authorizations_by_user:
+            self._next_voice_join_authorization_expiry = None
+            return
+        now = asyncio.get_running_loop().time()
+        next_expiry = getattr(
+            self,
+            "_next_voice_join_authorization_expiry",
+            None,
+        )
+        if next_expiry is None:
+            self._recalculate_next_voice_join_authorization_expiry()
+            next_expiry = self._next_voice_join_authorization_expiry
+        if next_expiry is not None and now <= next_expiry:
+            return
+
+        expired: list[tuple[str, dict[str, str | float | bool]]] = []
+        for username, authorization in list(
+            self._voice_join_authorizations_by_user.items()
+        ):
+            expires_at = authorization.get("expires_at")
+            if not isinstance(expires_at, float) or now > expires_at:
+                if (
+                    self._voice_join_authorizations_by_user.get(username)
+                    is authorization
+                ):
+                    self._voice_join_authorizations_by_user.pop(username, None)
+                    expired.append((username, authorization))
+        self._recalculate_next_voice_join_authorization_expiry()
+
+        for username, authorization in expired:
+            if authorization.get("continuation") is not True:
+                continue
+            scope = str(authorization.get("scope") or "")
+            context_id = str(authorization.get("context_id") or "")
+            if not self._voice_presence_matches(
+                username,
+                scope=scope,
+                context_id=context_id,
+            ):
+                continue
+            self._cancel_scheduled_voice_context_close(
+                username,
                 scope=scope,
                 context_id=context_id,
             )
-        await self._clear_voice_presence(
-            username,
-            message_key,
-            table=table,
-        )
+            self._voice_presence_by_user.pop(username, None)
+            table = (
+                self._tables.get_table(context_id)
+                if scope == "table"
+                else None
+            )
+            self._broadcast_voice_presence_event_now(
+                table,
+                username,
+                "voice-status-connection-lost",
+            )
+            user = self._users.get(username)
+            queue_packet = getattr(user, "queue_protocol_packet", None)
+            if callable(queue_packet):
+                queue_packet(
+                    {
+                        "type": "voice_context_closed",
+                        "scope": scope,
+                        "context_id": context_id,
+                    }
+                )
+
+    def _voice_intent_for_session_handover(
+        self,
+        username: str,
+    ) -> dict[str, str]:
+        """Return confirmed or in-flight continuation intent for one account."""
+        self._expire_voice_join_authorizations()
+        presence = self._voice_presence_by_user.get(username)
+        if presence:
+            return {
+                "scope": str(presence.get("scope") or ""),
+                "context_id": str(presence.get("context_id") or ""),
+            }
+
+        authorization = self._voice_join_authorizations_by_user.get(username)
+        if not authorization or authorization.get("continuation") is not True:
+            return {}
+        expires_at = authorization.get("expires_at")
+        if (
+            not isinstance(expires_at, float)
+            or asyncio.get_running_loop().time() > expires_at
+        ):
+            return {}
+        return {
+            "scope": str(authorization.get("scope") or ""),
+            "context_id": str(authorization.get("context_id") or ""),
+        }
+
+    def _clear_voice_join_authorization(
+        self,
+        username: str,
+        *,
+        scope: str = "",
+        context_id: str = "",
+    ) -> bool:
+        """Clear a pending grant, optionally only for one exact context."""
+        authorization = self._voice_join_authorizations_by_user.get(username)
+        if not authorization:
+            return False
+        if scope and authorization.get("scope") != scope:
+            return False
+        if context_id and authorization.get("context_id") != context_id:
+            return False
+        self._voice_join_authorizations_by_user.pop(username, None)
+        self._recalculate_next_voice_join_authorization_expiry()
         return True
 
-    async def _handle_voice_join(self, client: ClientConnection, packet: dict) -> None:
-        user = self._users.get(client.username)
-        if not user:
-            return
+    def _consume_voice_join_authorization(
+        self,
+        username: str,
+        *,
+        scope: str,
+        context_id: str,
+    ) -> dict[str, str | float | bool] | None:
+        authorization = self._voice_join_authorizations_by_user.get(username)
+        if not authorization:
+            return None
+        expires_at = authorization.get("expires_at")
+        if not isinstance(expires_at, float) or asyncio.get_running_loop().time() > expires_at:
+            self._clear_voice_join_authorization(username)
+            return None
+        if (
+            authorization.get("scope") != scope
+            or authorization.get("context_id") != context_id
+        ):
+            return None
+        consumed = self._voice_join_authorizations_by_user.pop(username)
+        self._recalculate_next_voice_join_authorization_expiry()
+        return consumed
+
+    async def _authorize_voice_join(
+        self,
+        user: NetworkUser,
+        *,
+        scope: str,
+        context_id: str,
+        enforce_rate_limit: bool,
+        server_requested: bool = False,
+        announce_presence: bool = True,
+        continuation: bool = False,
+    ) -> dict[str, Any] | None:
+        """Build one context-bound grant for a manual or server request."""
         self._clear_voice_join_authorization(user.username)
-        if not self._voice_rate_limiter.try_consume(user.username):
-            await self._send_voice_error(user, "voice-rate-limited")
-            return
+        if enforce_rate_limit and not self._voice_rate_limiter.try_consume(
+            user.username
+        ):
+            await self._send_voice_error(
+                user,
+                "voice-rate-limited",
+                scope=scope,
+                context_id=context_id,
+            )
+            return None
         mute_error = self._get_voice_mute_error(user.username)
         if mute_error:
             message_key, params = mute_error
-            await self._send_voice_error(user, message_key, **params)
-            return
-        scope = str(packet.get("scope") or "table").strip().lower()
-        context_id = str(packet.get("context_id") or packet.get("table_id") or "").strip()
+            await self._send_voice_error(
+                user,
+                message_key,
+                scope=scope,
+                context_id=context_id,
+                **params,
+            )
+            return None
         resolver = self._voice_context_resolvers.get(scope)
         if not resolver:
             await self._send_voice_error(
@@ -3481,15 +5183,33 @@ PlayAural Server
                 scope=scope,
                 context_id=context_id,
             )
-            return
+            return None
+        request = {
+            "scope": scope,
+            "context_id": context_id,
+        }
         try:
-            context = resolver(user, packet)
+            context = resolver(user, request)
+            table = (
+                self._tables.get_table(context.context_id)
+                if context.scope == "table"
+                else None
+            )
+            host_muted = bool(
+                table and table.is_voice_host_muted(user.uuid)
+            )
             response = self._voice.create_join_packet(
                 context=context,
                 identity=user.uuid,
                 display_name=user.username,
+                can_publish=not host_muted,
                 metadata={"username": user.username},
             )
+            if table:
+                response["settings"] = self._voice_settings_snapshot(
+                    table,
+                    user.uuid,
+                )
         except VoiceAuthorizationError as error:
             await self._send_voice_error(
                 user,
@@ -3497,17 +5217,189 @@ PlayAural Server
                 scope=scope,
                 context_id=context_id,
             )
-            return
+            return None
         self._record_voice_join_authorization(
             user.username,
             scope=context.scope,
             context_id=context.context_id,
+            announce_presence=announce_presence,
+            continuation=continuation,
+            can_publish=not host_muted,
         )
-        await client.send(response)
+        self._cancel_scheduled_voice_context_close(
+            user.username,
+            scope=context.scope,
+            context_id=context.context_id,
+        )
+        if server_requested:
+            # First-party clients treat this as a server-owned, listen-only
+            # connection request. Microphone publishing remains a separate,
+            # explicit client action.
+            response["server_requested"] = True
+        return response
+
+    async def _continue_voice_after_session_handover(
+        self,
+        user: NetworkUser,
+        previous_presence: dict[str, str],
+    ) -> bool:
+        """Move confirmed listening intent to a replacement client session.
+
+        LiveKit transports and microphone capture are device-local, so the old
+        media connection itself cannot move. The replacement receives a fresh
+        table-bound, listen-only grant after its restored ``table_context``
+        packet. Presence is re-confirmed without broadcasting a synthetic
+        leave/join pair to the rest of the table.
+        """
+        scope = str(previous_presence.get("scope") or "").strip().lower()
+        context_id = str(previous_presence.get("context_id") or "").strip()
+        table = self._tables.get_table(context_id) if scope == "table" else None
+        if (
+            scope != "table"
+            or not context_id
+            or table is None
+            or table.get_user(user.username) is not user
+        ):
+            await self.force_voice_context_leave(
+                user.username,
+                message_key="voice-status-connection-lost",
+                scope=scope,
+                context_id=context_id,
+                table=table,
+            )
+            return False
+
+        # Keep the confirmed presence continuous while the replacement device
+        # uses its short-lived grant. Confirmation consumes the grant silently;
+        # rejection or expiry clears this preserved presence exactly once.
+        response = await self._authorize_voice_join(
+            user,
+            scope=scope,
+            context_id=context_id,
+            enforce_rate_limit=False,
+            server_requested=True,
+            announce_presence=False,
+            continuation=True,
+        )
+        if response is None:
+            await self.force_voice_context_leave(
+                user.username,
+                message_key="voice-status-connection-lost",
+                scope=scope,
+                context_id=context_id,
+                table=table,
+            )
+            return False
+        user.queue_protocol_packet(response)
+        return True
+
+    def discard_voice_context_state(
+        self,
+        username: str,
+        *,
+        scope: str,
+        context_id: str,
+    ) -> None:
+        """Discard voice bookkeeping for an already-absent table member.
+
+        This synchronous path is reserved for table reconciliation where no
+        live user remains to notify. Interactive exits use
+        ``force_voice_context_leave`` so clients and listeners are informed.
+        """
+        normalized_scope = str(scope or "table").strip().lower()
+        normalized_context_id = str(context_id or "").strip()
+        self._clear_voice_join_authorization(
+            username,
+            scope=normalized_scope,
+            context_id=normalized_context_id,
+        )
+        self._cancel_scheduled_voice_context_close(
+            username,
+            scope=normalized_scope,
+            context_id=normalized_context_id,
+        )
+        if self._voice_presence_matches(
+            username,
+            scope=normalized_scope,
+            context_id=normalized_context_id,
+        ):
+            self._voice_presence_by_user.pop(username, None)
+
+    async def force_voice_context_join(
+        self,
+        username: str,
+        *,
+        scope: str = "table",
+        context_id: str = "",
+    ) -> bool:
+        """Ask an active client to enter an authorized context automatically.
+
+        The media client still confirms presence only after LiveKit connects,
+        preserving the existing authorization and stale-session safeguards.
+        """
+        user = self._users.get(username)
+        if not user or not user.approved or not getattr(user, "active", True):
+            return False
+        normalized_scope = str(scope or "table").strip().lower()
+        normalized_context_id = str(context_id or "").strip()
+        response = await self._authorize_voice_join(
+            user,
+            scope=normalized_scope,
+            context_id=normalized_context_id,
+            enforce_rate_limit=False,
+            server_requested=True,
+        )
+        if response is None:
+            return False
+
+        resolved_scope = str(response.get("scope") or normalized_scope)
+        resolved_context_id = str(response.get("context_id") or "")
+        if self._voice_presence_matches(
+            username,
+            scope=resolved_scope,
+            context_id=resolved_context_id,
+        ):
+            self._clear_voice_join_authorization(
+                username,
+                scope=resolved_scope,
+                context_id=resolved_context_id,
+            )
+            return True
+
+        existing = self._voice_presence_by_user.get(username)
+        if existing:
+            await self.force_voice_context_leave(
+                username,
+                message_key="voice-status-disconnected",
+                scope=str(existing.get("scope") or "table"),
+                context_id=str(existing.get("context_id") or ""),
+            )
+        await user.connection.send(response)
+        return True
+
+    async def _handle_voice_join(self, client: ClientConnection, packet: dict) -> None:
+        user = self._users.get(client.username)
+        if not user:
+            return
+        scope = str(packet.get("scope") or "table").strip().lower()
+        context_id = str(packet.get("context_id") or "").strip()
+        response = await self._authorize_voice_join(
+            user,
+            scope=scope,
+            context_id=context_id,
+            enforce_rate_limit=True,
+        )
+        if response is not None:
+            await client.send(response)
 
     def _set_in_game_state(self, user: NetworkUser, table_id: str) -> None:
         self._user_states[user.username] = {"menu": "in_game", "table_id": table_id}
         user.set_table_context(table_id)
+
+    @staticmethod
+    def _prepare_user_for_table_audio(user: NetworkUser) -> None:
+        """Relinquish menu/lobby music before any table audio can be replayed."""
+        user.stop_music(fade_ms=0)
 
     def _set_game_over_state(self, user: NetworkUser, table_id: str) -> None:
         self._user_states[user.username] = {
@@ -3515,6 +5407,26 @@ PlayAural Server
             "table_id": table_id,
         }
         user.set_table_context(table_id)
+
+    def _can_present_game_over(self, user: NetworkUser, table_id: str) -> bool:
+        """Return whether this user's active UI currently belongs to the table.
+
+        A finished game retains one pending result screen per participant, but
+        it must not replace a server-owned global menu or editbox. Those
+        surfaces have their own navigation stack and submission state; changing
+        ``_user_states`` behind the still-visible client input makes its next
+        event stale and can strand the user. The pending result is painted when
+        normal Back navigation returns the user to this exact table.
+        """
+        table = self._tables.find_user_table(user.username)
+        if not table or table.table_id != table_id:
+            return False
+        state = self._user_states.get(user.username, {})
+        return (
+            state.get("menu") in {"in_game", "game_over"}
+            and state.get("table_id") == table_id
+            and not state.get("_transient")
+        )
 
     def _clear_game_over_state(self, user: NetworkUser, table_id: str) -> None:
         state = self._user_states.get(user.username, {})
@@ -3625,30 +5537,214 @@ PlayAural Server
         state = str(packet.get("state") or "").strip().lower()
         if state == "connected":
             await self._register_voice_presence(user, packet)
-        elif state == "connection_lost" and self._voice_presence_matches(
-            user.username,
-            scope=str(packet.get("scope") or "table").strip().lower(),
-            context_id=str(packet.get("context_id") or "").strip(),
-        ):
-            await self._disconnect_user_from_voice(
+        elif state == "connection_lost":
+            scope = str(packet.get("scope") or "table").strip().lower()
+            context_id = str(packet.get("context_id") or "").strip()
+            if context_id and self._voice_presence_matches(
                 user.username,
-                message_key="voice-status-connection-lost",
-                send_context_closed=False,
-            )
+                scope=scope,
+                context_id=context_id,
+            ):
+                await self.force_voice_context_leave(
+                    user.username,
+                    message_key="voice-status-connection-lost",
+                    scope=scope,
+                    context_id=context_id,
+                    send_context_closed=False,
+                )
 
     async def _handle_voice_leave(self, client: ClientConnection, packet: dict) -> None:
-        self._clear_voice_join_authorization(client.username)
-        if self._voice_presence_matches(
-            client.username,
-            scope=str(packet.get("scope") or "table").strip().lower(),
-            context_id=str(packet.get("context_id") or "").strip(),
-        ):
-            await self._disconnect_user_from_voice(
+        scope = str(packet.get("scope") or "table").strip().lower()
+        context_id = str(packet.get("context_id") or "").strip()
+        if context_id:
+            self._clear_voice_join_authorization(
                 client.username,
-                message_key="voice-status-disconnected",
-                send_context_closed=False,
+                scope=scope,
+                context_id=context_id,
             )
+            if self._voice_presence_matches(
+                client.username,
+                scope=scope,
+                context_id=context_id,
+            ):
+                await self.force_voice_context_leave(
+                    client.username,
+                    message_key="voice-status-disconnected",
+                    scope=scope,
+                    context_id=context_id,
+                    send_context_closed=False,
+                )
         await client.send({"type": "voice_leave_ack"})
+
+    async def force_voice_context_leave(
+        self,
+        username: str,
+        *,
+        message_key: str = "voice-status-disconnected",
+        scope: str = "",
+        context_id: str = "",
+        send_context_closed: bool = True,
+        broadcast: bool = True,
+        play_sound: bool = True,
+        table=None,
+    ) -> bool:
+        """Cancel a pending grant and close a matching active voice context."""
+        presence = self._voice_presence_by_user.get(username)
+        authorization = self._voice_join_authorizations_by_user.get(username)
+        requested_scope = str(scope or "").strip().lower()
+        requested_context_id = str(context_id or "").strip()
+        matching_presence = presence if (
+            not requested_scope
+            or (presence or {}).get("scope") == requested_scope
+        ) else None
+        matching_authorization = authorization if (
+            not requested_scope
+            or (authorization or {}).get("scope") == requested_scope
+        ) else None
+        resolved_scope = str(
+            requested_scope
+            or (matching_presence or {}).get("scope")
+            or (matching_authorization or {}).get("scope")
+            or "table"
+        )
+        resolved_context_id = str(
+            requested_context_id
+            or (matching_presence or {}).get("context_id")
+            or (matching_authorization or {}).get("context_id")
+            or ""
+        )
+
+        authorization_cleared = self._clear_voice_join_authorization(
+            username,
+            scope=requested_scope,
+            context_id=requested_context_id,
+        )
+        if table is None and resolved_scope == "table":
+            table = self._tables.get_table(resolved_context_id)
+        presence_cleared = await self._clear_voice_presence(
+            username,
+            message_key,
+            table=table,
+            broadcast=broadcast,
+            play_sound=play_sound,
+            expected_scope=resolved_scope if resolved_context_id else "",
+            expected_context_id=resolved_context_id,
+        )
+        # Update authoritative state before awaiting transport I/O. Lifecycle
+        # callbacks created in one server turn must form one audio batch even
+        # when individual WebSocket writes complete at different speeds.
+        user = self._users.get(username)
+        context_closed = False
+        if send_context_closed and user and resolved_context_id:
+            context_closed = await self._send_voice_context_closed(
+                user,
+                scope=resolved_scope,
+                context_id=resolved_context_id,
+            )
+        return authorization_cleared or context_closed or presence_cleared
+
+    def _schedule_voice_context_close(
+        self,
+        username: str,
+        *,
+        message_key: str,
+        scope: str,
+        context_id: str,
+        broadcast: bool = True,
+        table=None,
+    ) -> bool:
+        """Schedule one idempotent close for a synchronous lifecycle callback."""
+        normalized_scope = str(scope or "table").strip().lower()
+        normalized_context_id = str(context_id or "").strip()
+        key = (username, normalized_scope, normalized_context_id)
+        pending = getattr(self, "_pending_voice_context_closures", None)
+        if pending is None:
+            pending = {}
+            self._pending_voice_context_closures = pending
+        existing = pending.get(key)
+        if existing and not existing.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._clear_voice_join_authorization(
+                username,
+                scope=normalized_scope,
+                context_id=normalized_context_id,
+            )
+            if self._voice_presence_matches(
+                username,
+                scope=normalized_scope,
+                context_id=normalized_context_id,
+            ):
+                self._voice_presence_by_user.pop(username, None)
+            return False
+
+        if (
+            broadcast
+            and message_key
+            and self._voice_presence_matches(
+                username,
+                scope=normalized_scope,
+                context_id=normalized_context_id,
+            )
+        ):
+            if table is None and normalized_scope == "table":
+                table = self._tables.get_table(normalized_context_id)
+            self._queue_voice_presence_audio(table, message_key)
+
+        task = loop.create_task(
+            self.force_voice_context_leave(
+                username,
+                message_key=message_key,
+                scope=normalized_scope,
+                context_id=normalized_context_id,
+                broadcast=broadcast,
+                play_sound=False,
+                table=table,
+            )
+        )
+        pending[key] = task
+
+        def release(completed: asyncio.Task) -> None:
+            if pending.get(key) is completed:
+                pending.pop(key, None)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error is not None:
+                logging.getLogger("playaural").error(
+                    "Voice context close failed for %s in %s:%s",
+                    username,
+                    normalized_scope,
+                    normalized_context_id,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+        task.add_done_callback(release)
+        return True
+
+    def _cancel_scheduled_voice_context_close(
+        self,
+        username: str,
+        *,
+        scope: str,
+        context_id: str,
+    ) -> bool:
+        """Cancel stale teardown when the same context is reauthorized."""
+        key = (
+            username,
+            str(scope or "table").strip().lower(),
+            str(context_id or "").strip(),
+        )
+        task = getattr(self, "_pending_voice_context_closures", {}).pop(
+            key,
+            None,
+        )
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
 
     async def _send_voice_error(
         self,
@@ -3697,12 +5793,50 @@ PlayAural Server
                 context_id=context.context_id,
             )
             return
-        if not self._consume_voice_join_authorization(
+        authorization = self._consume_voice_join_authorization(
             user.username,
             scope=context.scope,
             context_id=context.context_id,
-        ):
+        )
+        if authorization is None:
+            if self._voice_presence_matches(
+                user.username,
+                scope=context.scope,
+                context_id=context.context_id,
+            ):
+                return
+            await self._send_voice_context_closed(
+                user,
+                scope=context.scope,
+                context_id=context.context_id,
+            )
             return
+
+        table = (
+            self._tables.get_table(context.context_id)
+            if context.scope == "table"
+            else None
+        )
+        if table and bool(authorization.get("can_publish", True)) != (
+            not table.is_voice_host_muted(user.uuid)
+        ):
+            try:
+                await self._voice.set_participant_can_publish(
+                    context=context,
+                    identity=user.uuid,
+                    can_publish=not table.is_voice_host_muted(user.uuid),
+                )
+            except VoiceAuthorizationError:
+                await self._send_voice_context_closed(
+                    user,
+                    scope=context.scope,
+                    context_id=context.context_id,
+                )
+                user.speak_l(
+                    "voice-moderation-provider-failed",
+                    buffer="system",
+                )
+                return
 
         existing = self._voice_presence_by_user.get(user.username)
         if (
@@ -3718,12 +5852,12 @@ PlayAural Server
             "scope": context.scope,
             "context_id": context.context_id,
         }
-        table = self._tables.get_table(context.context_id) if context.scope == "table" else None
-        await self._broadcast_voice_presence_event(
-            table,
-            user.username,
-            "voice-status-connected",
-        )
+        if authorization.get("announce_presence", True) is not False:
+            await self._broadcast_voice_presence_event(
+                table,
+                user.username,
+                "voice-status-connected",
+            )
 
     async def _clear_voice_presence(
         self,
@@ -3732,11 +5866,31 @@ PlayAural Server
         *,
         table=None,
         broadcast: bool = True,
+        play_sound: bool = True,
+        expected_scope: str = "",
+        expected_context_id: str = "",
     ) -> bool:
-        self._clear_voice_join_authorization(username)
-        presence = self._voice_presence_by_user.pop(username, None)
+        presence = self._voice_presence_by_user.get(username)
         if not presence:
+            self._clear_voice_join_authorization(
+                username,
+                scope=expected_scope,
+                context_id=expected_context_id,
+            )
             return False
+        if expected_scope and presence.get("scope") != expected_scope:
+            return False
+        if (
+            expected_context_id
+            and presence.get("context_id") != expected_context_id
+        ):
+            return False
+        self._clear_voice_join_authorization(
+            username,
+            scope=str(presence.get("scope") or ""),
+            context_id=str(presence.get("context_id") or ""),
+        )
+        self._voice_presence_by_user.pop(username, None)
         if table is None and presence.get("scope") == "table":
             table = self._tables.get_table(presence.get("context_id", ""))
         if broadcast and message_key:
@@ -3744,7 +5898,10 @@ PlayAural Server
                 table,
                 username,
                 message_key,
+                play_sound=play_sound,
             )
+        elif table:
+            self._refresh_voice_presence_views(table)
         return True
 
     def _voice_presence_matches(
@@ -3757,33 +5914,116 @@ PlayAural Server
         presence = self._voice_presence_by_user.get(username)
         if not presence:
             return False
-        if not context_id:
-            return True
-        return (
-            presence.get("scope") == scope
-            and presence.get("context_id") == context_id
+        if scope and presence.get("scope") != scope:
+            return False
+        if context_id and presence.get("context_id") != context_id:
+            return False
+        return True
+
+    def queue_presence_audio(
+        self,
+        users: list[Any],
+        *,
+        event: str,
+        sound_name: str,
+        source: str,
+    ) -> None:
+        """Queue one exact-turn presence cue for each intended listener.
+
+        Table membership changes outrank voice membership changes for the same
+        listener and direction. Events separated by an event-loop yield form
+        separate batches and therefore always remain independently audible.
+        """
+        priority = PRESENCE_AUDIO_PRIORITIES.get(source)
+        if priority is None:
+            raise ValueError(f"Unknown presence audio source: {source!r}")
+        if event not in {"join", "leave"}:
+            raise ValueError(f"Unknown presence audio event: {event!r}")
+        if not sound_name:
+            return
+
+        batcher = getattr(self, "_presence_audio_batcher", None)
+        if batcher is None:
+            batcher = SameTurnAudioBatcher()
+            self._presence_audio_batcher = batcher
+        for user in users:
+            batcher.queue(
+                (id(user), source, event),
+                lambda user=user, sound_name=sound_name: user.play_sound(
+                    sound_name
+                ),
+                group=(id(user), event),
+                priority=priority,
+            )
+
+    def _queue_voice_presence_audio(
+        self,
+        table,
+        message_key: str,
+    ) -> None:
+        """Queue the voice cue without coupling it to async TTS delivery."""
+        if not table:
+            return
+        is_join = message_key == "voice-status-connected"
+        sound_name = VOICE_CHAT_JOIN_SOUND if is_join else VOICE_CHAT_LEAVE_SOUND
+        users = [
+            user
+            for member in table.members
+            if (user := self._users.get(member.username)) and user.approved
+        ]
+        self.queue_presence_audio(
+            users,
+            event="join" if is_join else "leave",
+            sound_name=sound_name,
+            source="voice",
         )
+
+    def _broadcast_voice_presence_event_now(
+        self,
+        table,
+        actor_username: str,
+        message_key: str,
+        *,
+        play_sound: bool = True,
+    ) -> None:
+        if not table:
+            return
+        if play_sound:
+            self._queue_voice_presence_audio(table, message_key)
+        for member in table.members:
+            user = self._users.get(member.username)
+            if not user or not user.approved:
+                continue
+            user.speak_l(message_key, buffer="system", player=actor_username)
+        self._refresh_voice_presence_views(table)
+
+    def _refresh_voice_presence_views(self, table) -> None:
+        """Repaint only open table panels whose rows expose voice presence."""
+        if not table:
+            return
+        for member in table.members:
+            user = self._users.get(member.username)
+            if not user or table.get_user(member.username) is not user:
+                continue
+            self._refresh_table_presence_menu(
+                user,
+                self._user_states.get(member.username, {}),
+            )
 
     async def _broadcast_voice_presence_event(
         self,
         table,
         actor_username: str,
         message_key: str,
+        *,
+        play_sound: bool = True,
     ) -> None:
-        if not table:
-            return
-        sound_name = (
-            VOICE_CHAT_JOIN_SOUND
-            if message_key == "voice-status-connected"
-            else VOICE_CHAT_LEAVE_SOUND
+        self._broadcast_voice_presence_event_now(
+            table,
+            actor_username,
+            message_key,
+            play_sound=play_sound,
         )
-        for member in table.members:
-            user = self._users.get(member.username)
-            if not user or not user.approved:
-                continue
-            user.speak_l(message_key, buffer="system", player=actor_username)
-            if sound_name:
-                user.play_sound(sound_name)
 
     async def _send_voice_context_closed(
         self,
@@ -3791,14 +6031,18 @@ PlayAural Server
         *,
         scope: str,
         context_id: str,
-    ) -> None:
-        await user.connection.send(
+    ) -> bool:
+        connection = getattr(user, "connection", None)
+        if connection is None:
+            return False
+        await connection.send(
             {
                 "type": "voice_context_closed",
                 "scope": scope,
                 "context_id": context_id,
             }
         )
+        return True
 
     def on_table_member_removed(
         self,
@@ -3807,39 +6051,26 @@ PlayAural Server
         *,
         voice_reason: str = "voice-status-left-table",
     ) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        removed_user = self._users.get(username)
-        if removed_user:
-            loop.create_task(
-                self._send_voice_context_closed(
-                    removed_user,
-                    scope="table",
-                    context_id=table.table_id,
-                )
-            )
-        self._clear_voice_join_authorization(username)
-        if username not in self._voice_presence_by_user:
-            return
-        loop.create_task(
-            self._clear_voice_presence(
-                username,
-                voice_reason,
-                table=table,
-            )
+        self._cancel_player_substitution_requests_for_table_user(
+            table.table_id,
+            username,
+        )
+        self._schedule_voice_context_close(
+            username,
+            message_key=voice_reason,
+            scope="table",
+            context_id=table.table_id,
+            table=table,
         )
 
     def _show_banned_menu(self, user: NetworkUser, active_ban) -> None:
         """Show banned screen with reason and expiration."""
-        user.speak_l("banned-menu-title", buffer="system")
+        user.speak_l("banned-menu-title", buffer="system", history=False)
 
         # Format reason
-        if active_ban.reason_key.startswith("CUSTOM_"):
-            loc_reason = active_ban.reason_key[7:]
-        else:
-            loc_reason = Localization.get(user.locale, active_ban.reason_key)
+        loc_reason = localized_penalty_reason_for_locale(
+            user.locale, active_ban.reason_key
+        )
 
         # Format expiration
         if not active_ban.expires_at:
@@ -3854,8 +6085,8 @@ PlayAural Server
                 expires_text = Localization.get(user.locale, "banned-expires", expires=active_ban.expires_at)
 
         items = [
-            MenuItem(text=Localization.get(user.locale, "banned-reason", reason=loc_reason), id="info_reason"),
-            MenuItem(text=expires_text, id="info_expires"),
+            MenuItem(text=Localization.get(user.locale, "banned-reason", reason=loc_reason), id=""),
+            MenuItem(text=expires_text, id=""),
             MenuItem(text=Localization.get(user.locale, "disconnect"), id="disconnect"),
         ]
 
@@ -3918,6 +6149,7 @@ PlayAural Server
                             pages=saved.total_pages,
                         ),
                         id="page_summary",
+                        read_only=True,
                     )
                 )
         items.extend(pagination_menu_items(user.locale, saved))
@@ -3985,6 +6217,14 @@ PlayAural Server
             packet,
         )
         state = self._user_states.get(username, {})
+
+        if self._selection_targets_server_inert_item(
+            user,
+            current_menu,
+            selection_id,
+            packet,
+        ):
+            return
 
         if state.get("_transient") and selection_id == "back":
             self._cancel_input_state(user, state)
@@ -4086,8 +6326,6 @@ PlayAural Server
             await self._handle_active_tables_selection(user, selection_id, state)
         elif current_menu == "active_tables_filter_menu":
             await self._handle_active_tables_filter_selection(user, selection_id)
-        elif current_menu == "join_menu":
-            await self._handle_join_selection(user, selection_id, state)
         elif current_menu == "options_menu":
             await self._handle_options_selection(user, selection_id)
         elif current_menu == "options_audio_submenu":
@@ -4098,6 +6336,8 @@ PlayAural Server
             await self._handle_accessibility_submenu_selection(user, selection_id)
         elif current_menu == "options_notifications_submenu":
             await self._handle_notifications_submenu_selection(user, selection_id)
+        elif current_menu == "global_chat_channel_menu":
+            await self._handle_global_chat_channel_selection(user, selection_id)
         elif current_menu == "game_options_menu":
             await self._handle_game_options_selection(user, selection_id)
         elif current_menu == "pref_category_menu":
@@ -4154,22 +6394,64 @@ PlayAural Server
             await self._handle_friend_remove_confirm_selection(
                 user, selection_id, state
             )
+        elif current_menu == USER_BLOCK_CONFIRM_MENU:
+            await self._handle_user_block_confirm_selection(
+                user, selection_id, state
+            )
+        elif current_menu == USER_REPORT_REASON_MENU:
+            await self._handle_user_report_reason_selection(
+                user, selection_id, state
+            )
+        elif current_menu == USER_REPORT_CONFIRM_MENU:
+            await self._handle_user_report_confirm_selection(
+                user, selection_id, state
+            )
         elif current_menu == "friend_requests_menu":
             await self._handle_friend_requests_selection(user, selection_id, state)
         elif current_menu == "friend_request_actions_menu":
             await self._handle_friend_request_actions_selection(user, selection_id, state)
+        elif current_menu == SENT_FRIEND_REQUESTS_MENU:
+            await self._handle_sent_friend_requests_selection(
+                user,
+                selection_id,
+                state,
+            )
+        elif current_menu == SENT_FRIEND_REQUEST_ACTIONS_MENU:
+            await self._handle_sent_friend_request_actions_selection(
+                user,
+                selection_id,
+                state,
+            )
+        elif current_menu == FRIEND_REQUEST_CANCEL_CONFIRM_MENU:
+            await self._handle_friend_request_cancel_confirm_selection(
+                user,
+                selection_id,
+                state,
+            )
+        elif current_menu == "blocked_users_menu":
+            await self._handle_blocked_users_selection(user, selection_id, state)
+        elif current_menu == "blocked_user_actions_menu":
+            await self._handle_blocked_user_actions_selection(user, selection_id, state)
         elif current_menu == "public_profile_menu":
             await self._handle_public_profile_selection(user, selection_id, state)
         elif current_menu == "online_users":
             await self._handle_online_users_selection(user, selection_id, state)
-        elif current_menu == "online_user_actions_menu":
-            await self._handle_online_user_actions_selection(user, selection_id, state)
         elif current_menu in ADMIN_MENU_IDS:
-            if user.trust_level < 2:
+            if user.trust_level < ADMIN_TRUST_LEVEL:
+                user.speak_l("not-admin-anymore", buffer="system")
+                self._show_main_menu(user)
                 return
             await self.admin_manager.handle_menu_selection(user, selection_id, current_menu, state)
         elif current_menu == "host_management_menu":
             await self._handle_host_management_selection(user, selection_id, state)
+        elif current_menu == HOST_VOICE_MANAGEMENT_MENU:
+            await self._handle_host_voice_management_selection(
+                user, selection_id, state
+            )
+        elif current_menu == HOST_VOICE_TARGET_MENU:
+            await self._handle_host_voice_target_selection(
+                user, selection_id, state
+            )
         elif current_menu == "host_invite_menu":
             await self._handle_host_invite_selection(user, selection_id, state)
         elif current_menu == "host_pass_menu":
@@ -4178,10 +6460,42 @@ PlayAural Server
             await self._handle_host_kick_selection(user, selection_id, state)
         elif current_menu == HOST_RESTART_CONFIRM_MENU:
             await self._handle_host_restart_confirm_selection(user, selection_id, state)
+        elif current_menu == HOST_GAME_SWITCH_MENU:
+            await self._handle_host_game_switch_selection(
+                user,
+                selection_id,
+                state,
+            )
+        elif current_menu == HOST_GAME_SWITCH_CONFIRM_MENU:
+            await self._handle_host_game_switch_confirm_selection(
+                user,
+                selection_id,
+                state,
+            )
+        elif current_menu == HOST_SUBSTITUTION_SEAT_MENU:
+            await self._handle_host_substitution_seat_selection(
+                user, selection_id, state
+            )
+        elif current_menu == HOST_SUBSTITUTION_SPECTATOR_MENU:
+            await self._handle_host_substitution_spectator_selection(
+                user, selection_id, state
+            )
+        elif current_menu == PLAYER_SUBSTITUTION_PROMPT_MENU:
+            await self._handle_player_substitution_prompt_selection(
+                user, selection_id, state
+            )
         elif current_menu == TABLE_MEMBERS_MENU:
             await self._handle_table_members_selection(user, selection_id, state)
         elif current_menu == TABLE_MEMBER_ACTIONS_MENU:
             await self._handle_table_member_actions_selection(user, selection_id, state)
+        elif current_menu == PERSONAL_VOICE_SETTINGS_MENU:
+            await self._handle_personal_voice_settings_selection(
+                user, selection_id, state
+            )
+        elif current_menu == PERSONAL_VOICE_VOLUME_MENU:
+            await self._handle_personal_voice_volume_selection(
+                user, selection_id, state
+            )
         elif current_menu == "table_invite_prompt":
             await self._handle_table_invite_selection(user, selection_id, state)
         elif current_menu == "logout_confirm_menu":
@@ -4236,7 +6550,7 @@ PlayAural Server
         elif selection_id == "documentation":
             self._nav_push(user, self._show_documentation_menu)
         elif selection_id == "administration":
-            if user.trust_level >= 2:
+            if user.trust_level >= ADMIN_TRUST_LEVEL:
                 self._nav_push(user, self.admin_manager._show_admin_menu)
         elif selection_id == "logout":
             self._nav_push(user, self._show_logout_confirm_menu)
@@ -4247,27 +6561,22 @@ PlayAural Server
             MenuItem(
                 text=Localization.get(user.locale, "profile"),
                 id="profile",
-                description="general-desc-profile",
+                description_key="general-desc-profile",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "friends"),
                 id="friends",
-                description="general-desc-friends",
+                description_key="general-desc-friends",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "my-stats"),
                 id="my_stats",
-                description="general-desc-my-stats",
+                description_key="general-desc-my-stats",
             ),
             MenuItem(
                 text=Localization.get(user.locale, "general-options"),
                 id="options",
-                description="general-desc-general-options",
-            ),
-            MenuItem(
-                text=Localization.get(user.locale, "game-options"),
-                id="game_options",
-                description="general-desc-game-options",
+                description_key="general-desc-general-options",
             ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back")
         ]
@@ -4289,21 +6598,45 @@ PlayAural Server
             self._nav_push(user, self._show_my_stats_menu)
         elif selection_id == "options":
             self._nav_push(user, self._show_options_menu)
-        elif selection_id == "game_options":
-            self._nav_push(user, self._show_game_options_menu)
         elif selection_id == "back":
             self._nav_back(user)
 
     def _get_friends_hub_menu_items(self, user: NetworkUser) -> list[MenuItem]:
         """Build menu items for the friends hub menu."""
         pending_count = self._db.count_pending_incoming_requests(user.uuid)
+        sent_count = self._db.count_pending_outgoing_requests(user.uuid)
+        blocked_count = self._db.count_blocked_users(user.uuid)
 
         req_text = Localization.get(user.locale, "friends-pending-requests", count=pending_count) if pending_count > 0 else Localization.get(user.locale, "friends-no-pending-requests")
 
         return [
             MenuItem(text=Localization.get(user.locale, "friends-my-friends"), id="my_friends"),
             MenuItem(text=req_text, id="pending_requests"),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "friends-sent-requests",
+                    count=sent_count,
+                ),
+                id="sent_requests",
+            ),
             MenuItem(text=Localization.get(user.locale, "friends-send-request"), id="send_request"),
+            MenuItem(
+                text=Localization.get(user.locale, "friends-block-user"),
+                id="block_user",
+            ),
+            MenuItem(
+                text=Localization.get(user.locale, "report-user"),
+                id="report_user",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "friends-blocked-users",
+                    count=blocked_count,
+                ),
+                id="blocked_users",
+            ),
             MenuItem(text=Localization.get(user.locale, "back"), id="back")
         ]
 
@@ -4324,37 +6657,340 @@ PlayAural Server
             self._nav_push(user, self._show_friends_list_menu)
         elif selection_id == "pending_requests":
             self._nav_push(user, self._show_friend_requests_menu)
+        elif selection_id == "sent_requests":
+            self._nav_push(user, self._show_sent_friend_requests_menu)
         elif selection_id == "send_request":
             user.show_editbox(
                 "send_friend_request_input",
                 Localization.get(user.locale, "enter-friend-username"),
             )
             self._enter_input_state(user, "send_friend_request_input")
+        elif selection_id == "block_user":
+            user.show_editbox(
+                "block_user_input",
+                Localization.get(user.locale, "enter-block-username"),
+            )
+            self._enter_input_state(user, "block_user_input")
+        elif selection_id == "report_user":
+            user.show_editbox(
+                "report_user_input",
+                Localization.get(user.locale, "enter-report-username"),
+            )
+            self._enter_input_state(user, "report_user_input")
+        elif selection_id == "blocked_users":
+            self._nav_push(user, self._show_blocked_users_menu)
         elif selection_id == "back":
             self._nav_back(user)
 
-    def _build_friends_list_menu_items(
-        self, user: NetworkUser, page: int = 1
-    ) -> tuple[list[MenuItem], PaginatedMenuPage[Any]]:
-        """Build a paginated friends list menu."""
-        friend_uuids = self._db.get_friends(user.uuid)
-        items = []
-        friends_data = []
+    def _blocked_users_page(
+        self, user: NetworkUser, page: int
+    ) -> PaginatedMenuPage[str]:
+        """Return one stable page of accounts directionally blocked by a user."""
+        total = self._db.count_blocked_users(user.uuid)
+        safe_page = clamp_page(page, total, DEFAULT_MENU_PAGE_SIZE)
+        offset = (safe_page - 1) * DEFAULT_MENU_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self._db.get_blocked_users(
+                user.uuid,
+                limit=DEFAULT_MENU_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=DEFAULT_MENU_PAGE_SIZE,
+        )
 
-        if not friend_uuids:
+    def _get_blocked_users_menu_items(
+        self, user: NetworkUser, page: int = 1
+    ) -> tuple[list[MenuItem], PaginatedMenuPage[str]]:
+        """Build the paginated blocked-users management list."""
+        blocked = self._blocked_users_page(user, page)
+        items: list[MenuItem] = []
+        for blocked_uuid in blocked.items:
+            blocked_name = self._db.get_user_name_by_uuid(blocked_uuid)
+            if blocked_name:
+                items.append(
+                    MenuItem(text=blocked_name, id=f"blocked_{blocked_name}")
+                )
+        if not items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "friends-blocked-empty"),
+                    id="",
+                )
+            )
+        if blocked.total_pages > 1:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "menu-page-summary",
+                        start=blocked.start_index,
+                        end=blocked.end_index,
+                        total=blocked.total,
+                        page=blocked.page,
+                        pages=blocked.total_pages,
+                    ),
+                    id="page_summary",
+                    read_only=True,
+                )
+            )
+        items.extend(pagination_menu_items(user.locale, blocked))
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        return items, blocked
+
+    def _show_blocked_users_menu(
+        self,
+        user: NetworkUser,
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show the user's persistent block-management list."""
+        items, blocked = self._get_blocked_users_menu_items(user, page)
+        user.show_menu(
+            "blocked_users_menu",
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=(
+                self._first_menu_item_position(
+                    items,
+                    lambda item_id: item_id.startswith("blocked_"),
+                )
+                if focus_page_start
+                else None
+            ),
+        )
+        self._user_states[user.username] = {
+            "menu": "blocked_users_menu",
+            "blocked_users_page": blocked.page,
+            "blocked_users_page_count": blocked.total_pages,
+        }
+
+    async def _handle_blocked_users_selection(
+        self, user: NetworkUser, selection_id: str, state: dict
+    ) -> None:
+        """Handle pagination and account selection in the blocked-users list."""
+        if selection_id == "back":
+            self._nav_back(user)
+        elif selection_id in MENU_PAGE_IDS:
+            current_page = int(state.get("blocked_users_page", 1) or 1)
+            page_count = max(
+                1, int(state.get("blocked_users_page_count", 1) or 1)
+            )
+            next_page = page_for_selection(selection_id, current_page, page_count)
+            if next_page is None:
+                return
+            if is_page_refresh(selection_id):
+                announce_page_refresh(user)
+            self._nav_refresh(
+                user,
+                self._show_blocked_users_menu,
+                next_page,
+                focus_page_start=is_page_navigation(selection_id),
+            )
+        elif selection_id.startswith("blocked_"):
+            target_username = selection_id[len("blocked_"):]
+            target_record = self._db.get_user(target_username)
+            if not target_record or not self._db.has_blocked(
+                user.uuid, target_record.uuid
+            ):
+                user.speak_l("block-no-longer-active", buffer="system")
+                self._nav_refresh(
+                    user,
+                    self._show_blocked_users_menu,
+                    state.get("blocked_users_page", 1),
+                )
+                return
+            self._nav_push(
+                user,
+                self._show_blocked_user_actions_menu,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+
+    def _show_blocked_user_actions_menu(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> None:
+        """Show profile and unblock controls for one blocked account."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            self._show_unavailable_user_menu(
+                user,
+                "blocked_user_actions_menu",
+                target_username,
+                target_uuid=expected_uuid,
+            )
+            return
+        items = []
+        if self._db.has_blocked(user.uuid, target_record.uuid):
+            items.extend(
+                [
+                    MenuItem(
+                        text=Localization.get(user.locale, "view-profile"),
+                        id="view_profile",
+                    ),
+                    MenuItem(
+                        text=Localization.get(user.locale, "unblock-user"),
+                        id="unblock",
+                    ),
+                ]
+            )
+            report_item = self._get_report_action_item(
+                user, target_record.username
+            )
+            if report_item:
+                items.append(report_item)
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "block-no-longer-active"),
+                    id="",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            "blocked_user_actions_menu",
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": "blocked_user_actions_menu",
+            "target_uuid": target_record.uuid,
+            "target_username": target_record.username,
+        }
+
+    async def _handle_blocked_user_actions_selection(
+        self, user: NetworkUser, selection_id: str, state: dict
+    ) -> None:
+        """Handle one blocked-account management action."""
+        target_username = state.get("target_username", "")
+        target_uuid = str(state.get("target_uuid") or "")
+        if selection_id == "back":
+            self._nav_back(user)
+        elif selection_id == "view_profile":
+            self._nav_push(
+                user,
+                self._show_public_profile,
+                target_username,
+                expected_uuid=target_uuid,
+            )
+        elif selection_id == "unblock":
+            if self._perform_unblock_user(
+                user,
+                target_username,
+                expected_uuid=target_uuid,
+            ):
+                self._nav_back(user)
+            else:
+                self._nav_refresh(
+                    user,
+                    self._show_blocked_user_actions_menu,
+                    target_username,
+                    expected_uuid=target_uuid,
+                )
+        elif selection_id == "report":
+            self._open_user_report(
+                user,
+                target_username,
+                expected_uuid=target_uuid,
+            )
+
+    @staticmethod
+    def _friend_presence_sort_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+        """Sort online friends first, then known offline recency, then unknowns."""
+        is_online = bool(entry["is_online"])
+        last_seen = entry["last_seen"]
+        record = entry["record"]
+        group = 0 if is_online else 1 if last_seen else 2
+        recency = (
+            (
+                -last_seen.toordinal(),
+                -last_seen.hour,
+                -last_seen.minute,
+                -last_seen.second,
+                -last_seen.microsecond,
+            )
+            if not is_online and last_seen
+            else (0, 0, 0, 0, 0)
+        )
+        return (
+            group,
+            *recency,
+            username_key(record.username),
+            record.username,
+        )
+
+    def _build_friends_list_menu_items(
+        self,
+        user: NetworkUser,
+        page: int = 1,
+        *,
+        friend_order: list[str] | tuple[str, ...] | None = None,
+    ) -> tuple[list[MenuItem], PaginatedMenuPage[Any], list[str]]:
+        """Build a paginated friends list menu."""
+        friend_records = self._db.get_friend_records(user.uuid)
+        items: list[MenuItem] = []
+        friends_data: list[dict[str, Any]] = []
+        now = datetime.now(timezone.utc)
+
+        if not friend_records:
             items.append(MenuItem(text=Localization.get(user.locale, "friends-list-empty"), id=""))
         else:
-            # Gather friends and determine their status
-            for f_uuid in friend_uuids:
-                f_name = self._db.get_user_name_by_uuid(f_uuid)
-                if f_name:
-                    online_user = self._users.get(f_name)
-                    state = self._user_states.get(f_name, {})
-                    is_online = online_user is not None and online_user.approved and state.get("menu") != "banned_menu"
-                    friends_data.append({"name": f_name, "is_online": is_online})
+            for friend_record in friend_records:
+                online_user = self._users.get(friend_record.username)
+                state = self._user_states.get(friend_record.username, {})
+                is_online = bool(
+                    online_user is not None
+                    and online_user.approved
+                    and state.get("menu") != "banned_menu"
+                )
+                last_seen = normalized_past_datetime(
+                    friend_record.last_login_date,
+                    now=now,
+                )
+                friends_data.append(
+                    {
+                        "record": friend_record,
+                        "is_online": is_online,
+                        "last_seen": last_seen,
+                    }
+                )
 
-            # Sort: Online first, then alphabetically
-            friends_data.sort(key=lambda x: (not x["is_online"], x["name"].lower()))
+            # Online friends stay alphabetic. Offline friends are ordered by
+            # the most recent trustworthy observation, with unknown times last.
+            friends_data.sort(key=self._friend_presence_sort_key)
+            if friend_order:
+                # Keep the visible snapshot stable while presence changes.
+                # Reordering an item across a page boundary can remove the
+                # focused row from a client that is actively browsing it.
+                # New relationships append in current sorted order; explicit
+                # Refresh and reopening the list create a fresh snapshot.
+                order_rank = {
+                    friend_uuid: index
+                    for index, friend_uuid in enumerate(friend_order)
+                    if isinstance(friend_uuid, str) and friend_uuid
+                }
+                friends_data.sort(
+                    key=lambda entry: (
+                        0,
+                        order_rank[entry["record"].uuid],
+                    )
+                    if entry["record"].uuid in order_rank
+                    else (
+                        1,
+                        *self._friend_presence_sort_key(entry),
+                    )
+                )
+            resolved_order = [entry["record"].uuid for entry in friends_data]
 
             page_data = paginate_sequence(
                 friends_data,
@@ -4363,11 +6999,25 @@ PlayAural Server
             )
 
             for f_data in page_data.items:
-                f_name = f_data["name"]
+                friend_record = f_data["record"]
+                f_name = friend_record.username
                 is_online = f_data["is_online"]
 
                 if not is_online:
-                    status = Localization.get(user.locale, "friend-status-offline")
+                    relative_time = format_relative_time(
+                        user.locale,
+                        f_data["last_seen"],
+                        now=now,
+                    )
+                    status = (
+                        Localization.get(
+                            user.locale,
+                            "friend-status-offline-last-online",
+                            relative_time=relative_time,
+                        )
+                        if relative_time
+                        else Localization.get(user.locale, "friend-status-offline")
+                    )
                 else:
                     status = self._format_presence_status(user.locale, f_name)
 
@@ -4387,11 +7037,22 @@ PlayAural Server
                             pages=page_data.total_pages,
                         ),
                         id="page_summary",
+                        read_only=True,
                     )
                 )
-            items.extend(pagination_menu_items(user.locale, page_data))
+            # Presence changes repaint this menu automatically. Relative-time
+            # labels intentionally do not run a background countdown, so an
+            # explicit refresh keeps long-open lists current without periodic
+            # focus or screen-reader churn.
+            items.extend(
+                pagination_menu_items(
+                    user.locale,
+                    page_data,
+                    include_refresh=True,
+                )
+            )
             items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
-            return items, page_data
+            return items, page_data, resolved_order
 
         page_data = paginate_sequence(
             friends_data,
@@ -4400,13 +7061,13 @@ PlayAural Server
         )
         items.extend(pagination_menu_items(user.locale, page_data))
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
-        return items, page_data
+        return items, page_data, []
 
     def _get_friends_list_menu_items(
         self, user: NetworkUser, page: int = 1
     ) -> list[MenuItem]:
         """Build menu items for the friends list menu."""
-        items, _ = self._build_friends_list_menu_items(user, page)
+        items, _, _ = self._build_friends_list_menu_items(user, page)
         return items
 
     def _show_friends_list_menu(
@@ -4415,9 +7076,14 @@ PlayAural Server
         page: int = 1,
         *,
         focus_page_start: bool = False,
+        friend_order: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Show the list of accepted friends and their status."""
-        items, page_data = self._build_friends_list_menu_items(user, page)
+        items, page_data, resolved_order = self._build_friends_list_menu_items(
+            user,
+            page,
+            friend_order=friend_order,
+        )
         user.show_menu(
             "friends_list_menu",
             items,
@@ -4436,6 +7102,7 @@ PlayAural Server
             "menu": "friends_list_menu",
             "friends_page": page_data.page,
             "friends_page_count": page_data.total_pages,
+            "friends_order": resolved_order,
         }
 
     async def _handle_friends_list_selection(
@@ -4450,23 +7117,34 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_friends_list_menu,
                 next_page,
                 focus_page_start=is_page_navigation(selection_id),
+                friend_order=(
+                    None
+                    if is_page_refresh(selection_id)
+                    else state.get("friends_order")
+                ),
             )
         elif selection_id.startswith("friend_"):
             target_username = selection_id[7:]
-            if not self._get_current_friend_record(user, target_username):
+            target_record = self._get_current_friend_record(user, target_username)
+            if not target_record:
                 self._nav_refresh(
                     user,
                     self._show_friends_list_menu,
                     state.get("friends_page", 1),
                 )
                 return
-            self._nav_push(user, self._show_friend_actions_menu, target_username)
+            self._nav_push(
+                user,
+                self._show_friend_actions_menu,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
 
     def _get_friend_actions_menu_items(
         self, user: NetworkUser, target_username: str
@@ -4481,15 +7159,54 @@ PlayAural Server
             items.append(MenuItem(text=Localization.get(user.locale, "send-private-message"), id="send_pm"))
             table = self._tables.find_user_table(target_username)
             if table:
-                # Only show "Join Table" if the table is public OR the user is already a member
-                user_is_member = any(m.username == user.username for m in table.members)
-                if not table.is_private or user_is_member:
+                if (
+                    (
+                        not table.is_private
+                        or self._has_private_table_access(user, table)
+                    )
+                    and not self._is_new_table_admission_blocked(user, table)
+                ):
                     items.append(MenuItem(text=Localization.get(user.locale, "join-table"), id="join_table"))
 
         if self._find_current_friend_record(user, target_username):
             items.append(MenuItem(text=Localization.get(user.locale, "remove-friend"), id="remove_friend"))
+        report_item = self._get_report_action_item(user, target_username)
+        if report_item:
+            items.append(report_item)
+        block_item = self._get_block_action_item(user, target_username)
+        if block_item:
+            items.append(block_item)
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
         return items
+
+    def _get_block_action_item(
+        self, user: NetworkUser, target_username: str
+    ) -> MenuItem | None:
+        """Return the directional block/unblock action for another account."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or target_record.uuid == user.uuid:
+            return None
+        if self._db.has_blocked(user.uuid, target_record.uuid):
+            return MenuItem(
+                text=Localization.get(user.locale, "unblock-user"),
+                id="unblock",
+            )
+        return MenuItem(
+            text=Localization.get(user.locale, "block-user"),
+            id="block",
+        )
+
+    def _get_report_action_item(
+        self, user: NetworkUser, target_username: str
+    ) -> MenuItem | None:
+        """Return a report action for an existing account other than self."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or target_record.uuid == user.uuid:
+            return None
+        return MenuItem(
+            text=Localization.get(user.locale, "report-user"),
+            id="report",
+        )
 
     def _get_non_friend_user_actions_menu_items(
         self, user: NetworkUser, target_username: str
@@ -4499,23 +7216,93 @@ PlayAural Server
             MenuItem(text=Localization.get(user.locale, "view-profile"), id="view_profile"),
         ]
         target_record = self._db.get_user(target_username)
-        is_self = target_username.lower() == user.username.lower()
-        if target_record and not is_self and not self._find_current_friend_record(user, target_username):
+        is_self = bool(target_record and target_record.uuid == user.uuid)
+        is_blocked_pair = bool(
+            target_record
+            and self._db.has_block_between(user.uuid, target_record.uuid)
+        )
+        if (
+            target_record
+            and not is_self
+            and not is_blocked_pair
+            and not self._find_current_friend_record(user, target_username)
+        ):
+            if self._db.has_pending_friend_request(
+                user.uuid,
+                target_record.uuid,
+            ):
+                request_key = "friend-request-manage-sent"
+                request_id = "manage_sent_friend_request"
+            elif self._db.has_pending_friend_request(
+                target_record.uuid,
+                user.uuid,
+            ):
+                request_key = "friend-request-accept-action"
+                request_id = "accept_friend_request"
+            else:
+                request_key = "friends-send-request"
+                request_id = "send_friend_request"
             items.append(
                 MenuItem(
-                    text=Localization.get(user.locale, "friends-send-request"),
-                    id="send_friend_request",
+                    text=Localization.get(user.locale, request_key),
+                    id=request_id,
                 )
             )
+        report_item = self._get_report_action_item(user, target_username)
+        if report_item:
+            items.append(report_item)
+        block_item = self._get_block_action_item(user, target_username)
+        if block_item:
+            items.append(block_item)
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
         return items
 
-    def _show_friend_actions_menu(self, user: NetworkUser, target_username: str) -> None:
-        """Show actions for a specific friend."""
+    def _show_unavailable_user_menu(
+        self,
+        user: NetworkUser,
+        menu_id: str,
+        target_username: str,
+        *,
+        target_uuid: str = "",
+    ) -> None:
+        """Retire deleted-account controls without navigating during a passive refresh."""
+        user.show_menu(
+            menu_id,
+            [
+                MenuItem(
+                    text=Localization.get(user.locale, "user-account-unavailable"),
+                    id="account_unavailable",
+                    read_only=True,
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ],
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": menu_id,
+            "target_uuid": target_uuid,
+            "target_username": target_username,
+        }
+
+    def _show_friend_actions_menu(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> None:
+        """Keep one account-action surface stable across presence and friendship changes."""
         target_record = self._db.get_user(target_username)
-        if not target_record:
-            user.speak_l("unknown-player", buffer="system")
-            self._nav_back(user)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            self._show_unavailable_user_menu(
+                user,
+                "friend_actions_menu",
+                target_username,
+                target_uuid=expected_uuid,
+            )
             return
         if self._find_current_friend_record(user, target_record.username):
             items = self._get_friend_actions_menu_items(user, target_record.username)
@@ -4533,11 +7320,13 @@ PlayAural Server
         )
         self._user_states[user.username] = {
             "menu": "friend_actions_menu",
+            "target_uuid": target_record.uuid,
             "target_username": target_record.username,
         }
 
     async def _handle_friend_actions_selection(self, user: NetworkUser, selection_id: str, state: dict) -> None:
         target_username = state.get("target_username")
+        target_uuid = str(state.get("target_uuid") or "")
         if not target_username:
             self._nav_back(user)
             return
@@ -4546,27 +7335,81 @@ PlayAural Server
             self._nav_back(user)
             return
 
-        if selection_id == "view_profile":
-            self._nav_push(user, self._show_public_profile, target_username)
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            target_uuid and target_record.uuid != target_uuid
+        ):
+            user.speak_l("user-account-unavailable", buffer="system")
+            self._nav_refresh(
+                user,
+                self._show_friend_actions_menu,
+                target_username,
+                expected_uuid=target_uuid,
+            )
+            return
 
-        elif selection_id == "send_friend_request":
-            target_record = self._db.get_user(target_username)
-            if not target_record:
-                user.speak_l("unknown-player", buffer="system")
-            else:
-                self._send_friend_request_to_record(user, target_record)
-            self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+        if selection_id == "view_profile":
+            self._nav_push(
+                user,
+                self._show_public_profile,
+                target_username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id in {
+            "send_friend_request",
+            "accept_friend_request",
+        }:
+            status = self._send_friend_request_to_record(user, target_record)
+            if status not in {"sent", "accepted"}:
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=target_record.uuid,
+                )
+
+        elif selection_id == "manage_sent_friend_request":
+            if not self._db.has_pending_friend_request(
+                user.uuid,
+                target_record.uuid,
+            ):
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=target_record.uuid,
+                )
+                return
+            self._nav_push(
+                user,
+                self._show_sent_friend_request_actions_menu,
+                target_record.uuid,
+            )
 
         elif selection_id == "send_pm":
             user.show_editbox(
                 "send_pm_input",
                 Localization.get(user.locale, "enter-pm-message", username=target_username),
                 multiline=True,
-                max_length=500
+                max_length=MAX_CHAT_MESSAGE_LENGTH,
             )
-            self._enter_input_state(user, "send_pm_input", target_username=target_username)
+            self._enter_input_state(
+                user,
+                "send_pm_input",
+                target_username=target_username,
+                target_uuid=target_record.uuid,
+            )
 
         elif selection_id == "join_table":
+            if not self._get_current_friend_record(user, target_username):
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=target_record.uuid,
+                )
+                return
             table = self._tables.find_user_table(target_username)
             if table:
                 # Check if we are already in a table
@@ -4574,47 +7417,109 @@ PlayAural Server
                 if current_table:
                     if current_table == table:
                          user.speak_l("already-in-table", buffer="system")
-                         self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+                         self._nav_refresh(
+                             user,
+                             self._show_friend_actions_menu,
+                             target_username,
+                             expected_uuid=target_record.uuid,
+                         )
                          return
 
-                # Block direct joins to private tables (must receive an explicit host invite)
-                user_is_member = any(m.username == user.username for m in table.members)
-                if table.is_private and not user_is_member:
+                if table.is_private and not self._has_private_table_access(user, table):
                     user.speak_l("table-private-invite-only", buffer="system")
-                    self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+                    self._nav_refresh(
+                        user,
+                        self._show_friend_actions_menu,
+                        target_username,
+                        expected_uuid=target_record.uuid,
+                    )
                     return
 
                 # Proceed to join
                 self._auto_join_table(user, table, table.game_type)
             else:
                 user.speak_l("table-not-exists", buffer="system")
-                self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=target_record.uuid,
+                )
 
         elif selection_id == "remove_friend":
             target_record = self._get_current_friend_record(user, target_username)
             if not target_record:
-                self._nav_refresh(user, self._show_friend_actions_menu, target_username)
+                self._nav_refresh(
+                    user,
+                    self._show_friend_actions_menu,
+                    target_username,
+                    expected_uuid=target_uuid,
+                )
                 return
             target_username = target_record.username
-            self._nav_push(user, self._show_friend_remove_confirm_menu, target_username)
+            self._nav_push(
+                user,
+                self._show_friend_remove_confirm_menu,
+                target_username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id == "block":
+            self._nav_push(
+                user,
+                self._show_user_block_confirm_menu,
+                target_username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id == "report":
+            self._open_user_report(
+                user,
+                target_username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id == "unblock":
+            self._perform_unblock_user(
+                user,
+                target_username,
+                expected_uuid=target_record.uuid,
+            )
 
     def _find_current_friend_record(
-        self, user: NetworkUser, target_username: str
-    ):
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> UserRecord | None:
         target_record = self._db.get_user(target_username)
-        if target_record and target_record.uuid in self._db.get_friends(user.uuid):
+        if (
+            target_record
+            and (not expected_uuid or target_record.uuid == expected_uuid)
+            and self._db.are_friends(user.uuid, target_record.uuid)
+        ):
             return target_record
         return None
 
     def _get_current_friend_record(
-        self, user: NetworkUser, target_username: str
-    ):
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> UserRecord | None:
         """Return the accepted friend record for this target, or notify and return None."""
         target_record = self._db.get_user(target_username)
-        if not target_record:
-            user.speak_l("unknown-player", buffer="system")
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            user.speak_l(
+                "user-account-unavailable" if expected_uuid else "unknown-user",
+                buffer="system",
+            )
             return None
-        if not self._find_current_friend_record(user, target_username):
+        if not self._db.are_friends(user.uuid, target_record.uuid):
             user.speak_l(
                 "friend-remove-not-friends",
                 buffer="system",
@@ -4625,16 +7530,35 @@ PlayAural Server
 
     def _send_friend_request_to_record(self, user: NetworkUser, target_record) -> str:
         """Send or accept a friend request and notify both users consistently."""
-        if target_record.username.lower() == user.username.lower():
+        if target_record.uuid == user.uuid:
             user.speak_l("friend-error-self", buffer="system")
             return "self"
 
         status = self._db.send_friend_request(user.uuid, target_record.uuid)
 
-        if status == "already_friends":
+        if status == "self":
+            user.speak_l("friend-error-self", buffer="system")
+        elif status == "unknown":
+            user.speak_l("unknown-user", buffer="system")
+        elif status == "already_friends":
             user.speak_l("friend-error-already-friends", buffer="system")
         elif status == "duplicate":
             user.speak_l("friend-error-duplicate", buffer="system")
+        elif status == "blocked_by_you":
+            user.speak_l(
+                "friend-error-blocked-by-you",
+                buffer="system",
+                username=target_record.username,
+                **self._account_gender_localization_kwargs(
+                    target_record.username, "username"
+                ),
+            )
+        elif status == "blocked":
+            user.speak_l(
+                "friend-error-blocked",
+                buffer="system",
+                username=target_record.username,
+            )
         elif status == "accepted":
             user.speak_l(
                 "friend-accepted-success",
@@ -4656,8 +7580,10 @@ PlayAural Server
                     user.username,
                     "friend_accepted",
                 )
-            self.on_friend_requests_changed(target_record.uuid)
-            self.on_friend_requests_changed(user.uuid)
+            self.on_social_relationships_changed(
+                user.uuid,
+                target_record.uuid,
+            )
         elif status == "sent":
             user.speak_l(
                 "friend-request-sent",
@@ -4679,37 +7605,40 @@ PlayAural Server
                     user.username,
                     "friend_request_received",
                 )
-            self.on_friend_requests_changed(target_record.uuid)
-            self.on_friend_requests_changed(user.uuid)
+            self.on_social_relationships_changed(
+                user.uuid,
+                target_record.uuid,
+            )
 
         return status
 
     def _show_friend_remove_confirm_menu(
-        self, user: NetworkUser, target_username: str
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
     ) -> None:
         """Show a confirmation prompt before removing a friend."""
-        target_record = self._get_current_friend_record(user, target_username)
+        target_record = self._get_current_friend_record(
+            user,
+            target_username,
+            expected_uuid=expected_uuid,
+        )
         if not target_record:
             self._nav_back(user)
             return
 
-        user.speak_l(
-            "friend-remove-confirm",
-            buffer="system",
-            username=target_record.username,
-        )
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             FRIEND_REMOVE_CONFIRM_MENU,
-            items,
-            multiletter=False,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="friend-remove-confirm",
+            prompt_kwargs={"username": target_record.username},
+            buffer="system",
         )
         self._user_states[user.username] = {
             "menu": FRIEND_REMOVE_CONFIRM_MENU,
+            "target_uuid": target_record.uuid,
             "target_username": target_record.username,
         }
 
@@ -4718,17 +7647,34 @@ PlayAural Server
     ) -> None:
         """Handle confirmation before removing a friend."""
         target_username = state.get("target_username", "")
+        target_uuid = str(state.get("target_uuid") or "")
         if selection_id == "yes" and target_username:
-            self._perform_remove_friend(user, target_username)
-            self._return_after_friend_remove_confirm(user)
+            self._perform_remove_friend(
+                user,
+                target_username,
+                expected_uuid=target_uuid,
+            )
+            self._return_after_removed_social_item(
+                user,
+                stale_menu="friend_actions_menu",
+                fallback=self._show_friends_list_menu,
+            )
         else:
             self._nav_back(user)
 
     def _perform_remove_friend(
-        self, user: NetworkUser, target_username: str
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
     ) -> bool:
         """Remove a friendship and notify both sides when applicable."""
-        target_record = self._get_current_friend_record(user, target_username)
+        target_record = self._get_current_friend_record(
+            user,
+            target_username,
+            expected_uuid=expected_uuid,
+        )
         if not target_record:
             return False
 
@@ -4753,6 +7699,7 @@ PlayAural Server
                 "friend-removed-notify",
                 buffer="system",
                 username=user.username,
+                **self._account_gender_localization_kwargs(user.username, "username"),
             )
             target_user.play_sound("friend_removed.ogg")
         else:
@@ -4762,20 +7709,573 @@ PlayAural Server
                 "friend_removed",
             )
 
-        self.on_friend_requests_changed(target_record.uuid)
+        self.on_social_relationships_changed(
+            user.uuid,
+            target_record.uuid,
+        )
+        self._cancel_social_invites_between(
+            user.username,
+            target_record.username,
+        )
         return True
 
-    def _return_after_friend_remove_confirm(self, user: NetworkUser) -> None:
-        """Return to the friends list, skipping the stale friend-actions frame."""
+    def _return_after_removed_social_item(
+        self,
+        user: NetworkUser,
+        *,
+        stale_menu: str,
+        fallback: Callable[[NetworkUser], None],
+    ) -> None:
+        """Return to a list while dropping the removed item's action frame."""
         state = self._user_states.setdefault(user.username, {})
         stack = list(state.get("_stack", []))
-        if stack and stack[-1].get("menu") == "friend_actions_menu":
+        if stack and stack[-1].get("menu") == stale_menu:
             stack.pop()
         state["_stack"] = stack
         if stack:
             self._nav_back(user)
         else:
-            self._show_friends_list_menu(user)
+            fallback(user)
+
+    def _show_user_block_confirm_menu(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> None:
+        """Explain the full block effect before applying the persistent change."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            user.speak_l(
+                "user-account-unavailable" if expected_uuid else "unknown-user",
+                buffer="system",
+            )
+            self._nav_back(user)
+            return
+        if target_record.uuid == user.uuid:
+            user.speak_l("block-error-self", buffer="system")
+            self._nav_back(user)
+            return
+        if self._db.has_blocked(user.uuid, target_record.uuid):
+            user.speak_l(
+                "block-already-active",
+                buffer="system",
+                username=target_record.username,
+            )
+            self._nav_back(user)
+            return
+
+        show_confirmation_menu(
+            user,
+            USER_BLOCK_CONFIRM_MENU,
+            prompt_key="block-confirm",
+            prompt_kwargs={"username": target_record.username},
+            buffer="system",
+        )
+        self._user_states[user.username] = {
+            "menu": USER_BLOCK_CONFIRM_MENU,
+            "target_uuid": target_record.uuid,
+            "target_username": target_record.username,
+        }
+
+    async def _handle_user_block_confirm_selection(
+        self, user: NetworkUser, selection_id: str, state: dict
+    ) -> None:
+        """Apply a confirmed block or return without changing social state."""
+        target_username = state.get("target_username", "")
+        target_uuid = str(state.get("target_uuid") or "")
+        if selection_id == "yes" and target_username:
+            if self._perform_block_user(
+                user,
+                target_username,
+                expected_uuid=target_uuid,
+            ):
+                stack = list(
+                    self._user_states.get(user.username, {}).get("_stack", [])
+                )
+                stack = [
+                    frame
+                    for frame in stack
+                    if frame.get("menu")
+                    not in {
+                        "friend_request_actions_menu",
+                        SENT_FRIEND_REQUEST_ACTIONS_MENU,
+                    }
+                ]
+                self._user_states[user.username]["_stack"] = stack
+        self._nav_back(user)
+
+    def _resolve_report_target(self, target_uuid: str):
+        """Resolve a report target by immutable account ID."""
+        return self._db.get_user_by_uuid(str(target_uuid or ""))
+
+    def _open_user_report(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> bool:
+        """Validate an account and open the shared report-reason flow."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            user.speak_l("user-account-unavailable", buffer="system")
+            return False
+        if target_record.uuid == user.uuid:
+            user.speak_l("report-error-self", buffer="system")
+            return False
+        self._nav_push(
+            user,
+            self._show_user_report_reason_menu,
+            target_record.uuid,
+        )
+        return True
+
+    def _show_user_report_reason_menu(
+        self,
+        user: NetworkUser,
+        target_uuid: str,
+    ) -> None:
+        """Show the finite, localized reason list for a user report."""
+        target_record = self._resolve_report_target(target_uuid)
+        if not target_record or target_record.uuid == user.uuid:
+            items = [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "user-account-unavailable"
+                    ),
+                    id="account_unavailable",
+                    read_only=True,
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ]
+        else:
+            items = [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "report-select-reason",
+                        username=target_record.username,
+                    ),
+                    id="report_prompt",
+                    read_only=True,
+                ),
+            ]
+            items.extend(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        report_reason_localization_key(reason_code),
+                    ),
+                    id=f"report_reason_{reason_code}",
+                )
+                for reason_code in REPORT_REASON_CODES
+            )
+            items.append(
+                MenuItem(text=Localization.get(user.locale, "back"), id="back")
+            )
+        user.show_menu(
+            USER_REPORT_REASON_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": USER_REPORT_REASON_MENU,
+            "target_uuid": target_uuid,
+        }
+
+    async def _handle_user_report_reason_selection(
+        self, user: NetworkUser, selection_id: str, state: dict
+    ) -> None:
+        """Validate one report reason and advance to explicit confirmation."""
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        prefix = "report_reason_"
+        if not selection_id.startswith(prefix):
+            return
+        reason_code = selection_id[len(prefix):]
+        if reason_code not in REPORT_REASON_CODE_SET:
+            return
+        target_uuid = str(state.get("target_uuid", ""))
+        target_record = self._resolve_report_target(target_uuid)
+        if not target_record or target_record.uuid == user.uuid:
+            user.speak_l("user-account-unavailable", buffer="system")
+            self._nav_back(user)
+            return
+        self._nav_refresh(
+            user,
+            self._show_user_report_confirm_menu,
+            target_record.uuid,
+            reason_code,
+        )
+
+    def _show_user_report_confirm_menu(
+        self,
+        user: NetworkUser,
+        target_uuid: str,
+        reason_code: str,
+    ) -> None:
+        """Show the immutable account and channel snapshot before submission."""
+        target_record = self._resolve_report_target(target_uuid)
+        if (
+            not target_record
+            or target_record.uuid == user.uuid
+            or reason_code not in REPORT_REASON_CODE_SET
+        ):
+            items = [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale, "user-account-unavailable"
+                    ),
+                    id="account_unavailable",
+                    read_only=True,
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ]
+            report_channel = None
+            user.show_menu(
+                USER_REPORT_CONFIRM_MENU,
+                items,
+                multiletter=True,
+                escape_behavior=EscapeBehavior.SELECT_LAST,
+            )
+        else:
+            report_channel = normalize_global_chat_channel(
+                user.preferences.global_chat_channel
+            )
+            channel_name = (
+                self._get_global_chat_channel_name(user.locale, report_channel)
+                if report_channel
+                else Localization.get(user.locale, "report-channel-unspecified")
+            )
+            reason_name = Localization.get(
+                user.locale,
+                report_reason_localization_key(reason_code),
+            )
+            show_confirmation_menu(
+                user,
+                USER_REPORT_CONFIRM_MENU,
+                prompt_key="report-confirm-summary",
+                prompt_kwargs={
+                    "username": target_record.username,
+                    "reason": reason_name,
+                    "channel": channel_name,
+                },
+                confirm_choice=ConfirmationChoice("submit", "report-submit"),
+                alternative_choices=(
+                    ConfirmationChoice("change_reason", "report-change-reason"),
+                ),
+                cancel_choice=ConfirmationChoice("back", "back"),
+                buffer="system",
+            )
+        self._user_states[user.username] = {
+            "menu": USER_REPORT_CONFIRM_MENU,
+            "target_uuid": target_uuid,
+            "report_reason": reason_code,
+            "report_channel": report_channel,
+        }
+
+    async def _handle_user_report_confirm_selection(
+        self, user: NetworkUser, selection_id: str, state: dict
+    ) -> None:
+        """Persist a confirmed report without notifying or punishing its target."""
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+
+        target_uuid = str(state.get("target_uuid", ""))
+        target_record = self._resolve_report_target(target_uuid)
+        reason_code = str(state.get("report_reason", ""))
+        if not target_record or target_record.uuid == user.uuid:
+            user.speak_l("user-account-unavailable", buffer="system")
+            self._nav_back(user)
+            return
+        if reason_code not in REPORT_REASON_CODE_SET:
+            self._nav_refresh(
+                user,
+                self._show_user_report_reason_menu,
+                target_record.uuid,
+            )
+            return
+        if selection_id == "change_reason":
+            self._nav_refresh(
+                user,
+                self._show_user_report_reason_menu,
+                target_record.uuid,
+            )
+            return
+        if selection_id != "submit":
+            return
+
+        report_channel = state.get("report_channel")
+        if report_channel is not None:
+            report_channel = normalize_global_chat_channel(report_channel)
+            if report_channel is None:
+                self._nav_refresh(
+                    user,
+                    self._show_user_report_confirm_menu,
+                    target_record.uuid,
+                    reason_code,
+                )
+                return
+        try:
+            result = self._db.submit_moderation_report(
+                reporter_uuid=user.uuid,
+                reporter_username=user.username,
+                reported_uuid=target_record.uuid,
+                reported_username=target_record.username,
+                reason_code=reason_code,
+                channel_code=report_channel,
+            )
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Failed to persist moderation report from %s about %s",
+                user.username,
+                target_record.username,
+            )
+            user.speak_l("report-failed", buffer="system")
+            return
+
+        if result.outcome == "created":
+            user.speak_l(
+                "report-submitted",
+                buffer="system",
+                username=target_record.username,
+                **self._account_gender_localization_kwargs(
+                    target_record.username, "username"
+                ),
+            )
+            if result.report_id is not None:
+                self._notify_new_moderation_report(
+                    result.report_id,
+                    target_record.username,
+                    reporter_username=user.username,
+                )
+        elif result.outcome == "target_cooldown":
+            user.speak_l(
+                "report-target-cooldown",
+                buffer="system",
+                username=target_record.username,
+                duration=ServerPowerManager.format_duration(
+                    user.locale, result.retry_after_seconds
+                ),
+                **self._account_gender_localization_kwargs(
+                    target_record.username, "username"
+                ),
+            )
+        elif result.outcome == "reporter_limit":
+            user.speak_l(
+                "report-rate-limited",
+                buffer="system",
+                duration=ServerPowerManager.format_duration(
+                    user.locale, result.retry_after_seconds
+                ),
+            )
+        else:
+            logging.getLogger("playaural").error(
+                "Unexpected moderation report outcome %r",
+                result.outcome,
+            )
+            user.speak_l("report-failed", buffer="system")
+            return
+        self._nav_back(user)
+
+    def _perform_block_user(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> bool:
+        """Apply one directional block and reconcile runtime social surfaces."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            user.speak_l("user-account-unavailable", buffer="system")
+            return False
+
+        status = self._db.block_user(user.uuid, target_record.uuid)
+        if status == "self":
+            user.speak_l("block-error-self", buffer="system")
+            return False
+        if status == "unknown":
+            user.speak_l("unknown-user", buffer="system")
+            return False
+        if status == "already_blocked":
+            user.speak_l(
+                "block-already-active",
+                buffer="system",
+                username=target_record.username,
+            )
+            return False
+
+        self._cancel_social_invites_between(user.username, target_record.username)
+        self._social_block_revision = getattr(self, "_social_block_revision", 0) + 1
+        user.speak_l(
+            "block-success",
+            buffer="system",
+            username=target_record.username,
+            **self._account_gender_localization_kwargs(
+                target_record.username, "username"
+            ),
+        )
+        self.on_social_relationships_changed(user.uuid, target_record.uuid)
+        return True
+
+    def _perform_unblock_user(
+        self,
+        user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> bool:
+        """Remove one directional block without restoring old relationships."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            user.speak_l(
+                "user-account-unavailable" if expected_uuid else "unknown-user",
+                buffer="system",
+            )
+            return False
+        if not self._db.unblock_user(user.uuid, target_record.uuid):
+            user.speak_l("block-no-longer-active", buffer="system")
+            return False
+        user.speak_l(
+            "unblock-success",
+            buffer="system",
+            username=target_record.username,
+        )
+        self._social_block_revision = getattr(self, "_social_block_revision", 0) + 1
+        self.on_social_relationships_changed(user.uuid, target_record.uuid)
+        return True
+
+    def _cancel_social_invites_between(
+        self, username1: str, username2: str
+    ) -> None:
+        """Cancel runtime table invites invalidated by a new block."""
+        pair = {username1, username2}
+        self._cancel_matching_social_invites(
+            lambda invitee_name, invite: {
+                invitee_name,
+                str(invite.get("host_username", "")),
+            }
+            == pair,
+            message_key="table-invite-no-longer-available",
+        )
+        self._cancel_player_substitution_requests_matching(
+            lambda incoming_name, request: pair.issubset(
+                {
+                    incoming_name,
+                    str(request.get("host_username", "")),
+                    str(request.get("outgoing_username", "")),
+                }
+            ),
+            message_key="player-substitution-no-longer-available",
+        )
+
+    def _cancel_social_invites_for_user(self, username: str) -> None:
+        """Cancel runtime table invites that cannot outlive an account."""
+        self._cancel_matching_social_invites(
+            lambda invitee_name, invite: username
+            in {invitee_name, str(invite.get("host_username", ""))},
+            message_key="table-invite-no-longer-available",
+        )
+        self._cancel_player_substitution_requests_for_user(username)
+
+    def _cancel_player_substitution_requests_for_user(self, username: str) -> None:
+        """Cancel substitutions involving one runtime account."""
+        self._cancel_player_substitution_requests_matching(
+            lambda incoming_name, request: username
+            in {
+                incoming_name,
+                str(request.get("host_username", "")),
+                str(request.get("outgoing_username", "")),
+                str(request.get("replaced_human_name", "")),
+            },
+            message_key="player-substitution-no-longer-available",
+        )
+
+    def _cancel_player_substitution_requests_for_table_user(
+        self,
+        table_id: str,
+        username: str,
+    ) -> None:
+        """Cancel one table's substitutions involving a removed member."""
+        self._cancel_player_substitution_requests_matching(
+            lambda incoming_name, request: (
+                request.get("table_id") == table_id
+                and username
+                in {
+                    incoming_name,
+                    str(request.get("host_username", "")),
+                    str(request.get("outgoing_username", "")),
+                    str(request.get("replaced_human_name", "")),
+                }
+            ),
+            message_key="player-substitution-no-longer-available",
+        )
+
+    def _cancel_invalid_table_invites(self) -> None:
+        """Retire pending invites whose current consent conditions no longer hold."""
+        self._cancel_matching_social_invites(
+            lambda invitee_name, invite: (
+                (invitee_user := self._users.get(invitee_name)) is None
+                or self._resolve_valid_pending_table_invite(
+                    invitee_user,
+                    invite,
+                )
+                is None
+            ),
+            message_key="table-invite-no-longer-available",
+        )
+
+    def _cancel_matching_social_invites(
+        self,
+        predicate: Callable[[str, dict], bool],
+        *,
+        message_key: str | None = None,
+    ) -> None:
+        """Cancel matching invites and restore any displaced prompt."""
+        pending_invites = getattr(self, "_pending_invites", {})
+        for invitee_name, invite in list(pending_invites.items()):
+            if not predicate(invitee_name, invite):
+                continue
+            table_id = str(invite.get("table_id", ""))
+            invite_id = invite.get("invite_id")
+            invitee_user = self._users.get(invitee_name)
+            state = self._user_states.get(invitee_name, {})
+            self._cancel_invite(
+                invitee_name,
+                table_id=table_id,
+                invite_id=invite_id,
+            )
+            if invitee_user and message_key:
+                invitee_user.speak_l(message_key, buffer="system")
+            if (
+                invitee_user
+                and state.get("menu") == "table_invite_prompt"
+                and state.get("table_id") == table_id
+                and state.get("invite_id") == invite_id
+            ):
+                invitee_user.remove_menu(
+                    "table_invite_prompt",
+                    send_packet=False,
+                )
+                previous = state.get("prev_state", {})
+                self._restore_menu_from_state(
+                    invitee_user,
+                    previous if isinstance(previous, dict) else {},
+                )
 
     def _friend_requests_page(
         self, user: NetworkUser, page: int
@@ -4807,7 +8307,12 @@ PlayAural Server
             for r_uuid in pending.items:
                 r_name = self._db.get_user_name_by_uuid(r_uuid)
                 if r_name:
-                    items.append(MenuItem(text=r_name, id=f"req_{r_name}"))
+                    items.append(
+                        MenuItem(
+                            text=r_name,
+                            id=f"{INCOMING_FRIEND_REQUEST_ITEM_PREFIX}{r_uuid}",
+                        )
+                    )
             if pending.total_pages > 1:
                 items.append(
                     MenuItem(
@@ -4821,6 +8326,7 @@ PlayAural Server
                             pages=pending.total_pages,
                         ),
                         id="page_summary",
+                        read_only=True,
                     )
                 )
 
@@ -4845,7 +8351,9 @@ PlayAural Server
             position=(
                 self._first_menu_item_position(
                     items,
-                    lambda item_id: item_id.startswith("req_"),
+                    lambda item_id: item_id.startswith(
+                        INCOMING_FRIEND_REQUEST_ITEM_PREFIX
+                    ),
                 )
                 if focus_page_start
                 else None
@@ -4869,24 +8377,77 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_friend_requests_menu,
                 next_page,
                 focus_page_start=is_page_navigation(selection_id),
             )
-        elif selection_id.startswith("req_"):
-            target_username = selection_id[4:]
-            self._nav_push(user, self._show_friend_request_actions_menu, target_username)
+        elif selection_id.startswith(INCOMING_FRIEND_REQUEST_ITEM_PREFIX):
+            target_uuid = selection_id[len(INCOMING_FRIEND_REQUEST_ITEM_PREFIX):]
+            if not self._db.has_pending_friend_request(target_uuid, user.uuid):
+                user.speak_l("request-not-found", buffer="system")
+                self._nav_refresh(
+                    user,
+                    self._show_friend_requests_menu,
+                    state.get("friend_requests_page", 1),
+                )
+                return
+            self._nav_push(
+                user,
+                self._show_friend_request_actions_menu,
+                target_uuid,
+            )
 
-    def _show_friend_request_actions_menu(self, user: NetworkUser, target_username: str) -> None:
+    def _show_friend_request_actions_menu(
+        self,
+        user: NetworkUser,
+        target_uuid: str,
+    ) -> None:
         """Show accept/decline for a specific request."""
-        items = [
-            MenuItem(text=Localization.get(user.locale, "accept"), id="accept"),
-            MenuItem(text=Localization.get(user.locale, "decline"), id="decline"),
-            MenuItem(text=Localization.get(user.locale, "back"), id="back")
-        ]
+        target_record = self._db.get_user_by_uuid(target_uuid)
+        is_pending = bool(
+            target_record
+            and self._db.has_pending_friend_request(
+                target_uuid,
+                user.uuid,
+            )
+        )
+        items: list[MenuItem] = []
+        if is_pending and target_record:
+            items.extend(
+                [
+                    MenuItem(
+                        text=Localization.get(user.locale, "view-profile"),
+                        id="view_profile",
+                    ),
+                    MenuItem(
+                        text=Localization.get(user.locale, "accept"),
+                        id="accept",
+                    ),
+                    MenuItem(
+                        text=Localization.get(user.locale, "decline"),
+                        id="decline",
+                    ),
+                ]
+            )
+            block_item = self._get_block_action_item(user, target_record.username)
+            if block_item:
+                items.append(block_item)
+            report_item = self._get_report_action_item(
+                user, target_record.username
+            )
+            if report_item:
+                items.append(report_item)
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "request-not-found"),
+                    id="",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
         user.show_menu(
             "friend_request_actions_menu",
             items,
@@ -4895,71 +8456,462 @@ PlayAural Server
         )
         self._user_states[user.username] = {
             "menu": "friend_request_actions_menu",
-            "target_username": target_username,
+            "target_uuid": target_uuid,
+            "target_username": target_record.username if target_record else "",
         }
 
     async def _handle_friend_request_actions_selection(self, user: NetworkUser, selection_id: str, state: dict) -> None:
-        target_username = state.get("target_username")
-        if not target_username:
+        target_uuid = str(state.get("target_uuid") or "")
+        if not target_uuid:
             self._nav_back(user)
             return
 
-        target_record = self._db.get_user(target_username)
+        target_record = self._db.get_user_by_uuid(target_uuid)
         if not target_record:
-            user.speak_l("unknown-player", buffer="system")
+            user.speak_l("request-not-found", buffer="system")
             self._nav_back(user)
             return
 
         if selection_id == "back":
             self._nav_back(user)
 
+        elif selection_id == "view_profile":
+            self._nav_push(
+                user,
+                self._show_public_profile,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id == "block":
+            self._nav_push(
+                user,
+                self._show_user_block_confirm_menu,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+
+        elif selection_id == "report":
+            self._open_user_report(
+                user,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+
         elif selection_id == "accept":
             # Attempt to accept
             success = self._db.accept_friend_request(target_record.uuid, user.uuid)
             if success:
-                user.speak_l("friend-accepted-success", buffer="system", username=target_username)
+                user.speak_l("friend-accepted-success", buffer="system", username=target_record.username)
                 user.play_sound("friend_accepted.ogg")
 
                 # Notify target
-                target_user = self._users.get(target_username)
+                target_user = self._users.get(target_record.username)
                 if target_user:
                     target_user.speak_l("friend-accepted-notify", buffer="system", username=user.username)
                     target_user.play_sound("friend_accepted.ogg")
                 else:
                     self._db.add_notification(target_record.uuid, user.username, "friend_accepted")
-                self.on_friend_requests_changed(target_record.uuid)
+                self.on_social_relationships_changed(
+                    user.uuid,
+                    target_record.uuid,
+                )
             else:
                 user.speak_l("request-not-found", buffer="system")
             self._nav_back(user)
 
         elif selection_id == "decline":
-            # Delete it
-            self._db.remove_friendship(user.uuid, target_record.uuid)
+            success = self._db.decline_friend_request(
+                target_record.uuid,
+                user.uuid,
+            )
+            if not success:
+                user.speak_l("request-not-found", buffer="system")
+                self._nav_back(user)
+                return
             user.speak_l("friend-declined-success", buffer="system")
 
-            # Notify target
-            target_user = self._users.get(target_username)
+            target_user = self._users.get(target_record.username)
             if target_user:
-                target_user.speak_l("friend-declined-notify", buffer="system", username=user.username)
+                target_user.speak_l(
+                    "friend-declined-notify",
+                    buffer="system",
+                    username=user.username,
+                )
                 target_user.play_sound("friend_declined.ogg")
             else:
-                self._db.add_notification(target_record.uuid, user.username, "friend_declined")
+                self._db.add_notification(
+                    target_record.uuid,
+                    user.username,
+                    "friend_declined",
+                )
 
-            self.on_friend_requests_changed(target_record.uuid)
+            self.on_social_relationships_changed(
+                user.uuid,
+                target_record.uuid,
+            )
             self._nav_back(user)
 
-    def _show_public_profile(self, requesting_user: NetworkUser, target_username: str) -> None:
-        """Show a read-only profile view of another player."""
-        target_record = self._db.get_user(target_username)
-        if not target_record:
-            requesting_user.speak_l("unknown-player", buffer="system")
-            self._nav_back(requesting_user)
+    def _sent_friend_requests_page(
+        self,
+        user: NetworkUser,
+        page: int,
+    ) -> PaginatedMenuPage[UserRecord]:
+        """Return one stable page of the user's pending sent requests."""
+        total = self._db.count_pending_outgoing_requests(user.uuid)
+        safe_page = clamp_page(page, total, DEFAULT_MENU_PAGE_SIZE)
+        offset = (safe_page - 1) * DEFAULT_MENU_PAGE_SIZE
+        return PaginatedMenuPage(
+            items=self._db.get_pending_outgoing_request_records(
+                user.uuid,
+                limit=DEFAULT_MENU_PAGE_SIZE,
+                offset=offset,
+            ),
+            total=total,
+            page=safe_page,
+            page_size=DEFAULT_MENU_PAGE_SIZE,
+        )
+
+    def _get_sent_friend_requests_menu_items(
+        self,
+        user: NetworkUser,
+        page: int = 1,
+    ) -> tuple[list[MenuItem], PaginatedMenuPage[UserRecord]]:
+        """Build the paginated pending sent-request menu."""
+        pending = self._sent_friend_requests_page(user, page)
+        items: list[MenuItem] = []
+        for target_record in pending.items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "friend-request-to",
+                        username=target_record.username,
+                    ),
+                    id=(
+                        f"{SENT_FRIEND_REQUEST_ITEM_PREFIX}"
+                        f"{target_record.uuid}"
+                    ),
+                )
+            )
+        if not items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "no-sent-requests"),
+                    id="",
+                )
+            )
+        if pending.total_pages > 1:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "menu-page-summary",
+                        start=pending.start_index,
+                        end=pending.end_index,
+                        total=pending.total,
+                        page=pending.page,
+                        pages=pending.total_pages,
+                    ),
+                    id="page_summary",
+                    read_only=True,
+                )
+            )
+        items.extend(pagination_menu_items(user.locale, pending))
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        return items, pending
+
+    def _show_sent_friend_requests_menu(
+        self,
+        user: NetworkUser,
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show pending requests sent by this account."""
+        items, pending = self._get_sent_friend_requests_menu_items(user, page)
+        user.show_menu(
+            SENT_FRIEND_REQUESTS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=(
+                self._first_menu_item_position(
+                    items,
+                    lambda item_id: item_id.startswith(
+                        SENT_FRIEND_REQUEST_ITEM_PREFIX
+                    ),
+                )
+                if focus_page_start
+                else None
+            ),
+        )
+        self._user_states[user.username] = {
+            "menu": SENT_FRIEND_REQUESTS_MENU,
+            "sent_friend_requests_page": pending.page,
+            "sent_friend_requests_page_count": pending.total_pages,
+        }
+
+    async def _handle_sent_friend_requests_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Handle pagination and exact-account sent-request selection."""
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        if selection_id in MENU_PAGE_IDS:
+            current_page = int(state.get("sent_friend_requests_page", 1) or 1)
+            page_count = max(
+                1,
+                int(state.get("sent_friend_requests_page_count", 1) or 1),
+            )
+            next_page = page_for_selection(selection_id, current_page, page_count)
+            if next_page is None:
+                return
+            if is_page_refresh(selection_id):
+                announce_page_refresh(user)
+            self._nav_refresh(
+                user,
+                self._show_sent_friend_requests_menu,
+                next_page,
+                focus_page_start=is_page_navigation(selection_id),
+            )
+            return
+        if not selection_id.startswith(SENT_FRIEND_REQUEST_ITEM_PREFIX):
+            return
+        target_uuid = selection_id[len(SENT_FRIEND_REQUEST_ITEM_PREFIX):]
+        if not self._db.has_pending_friend_request(user.uuid, target_uuid):
+            user.speak_l("request-not-found", buffer="system")
+            self._nav_refresh(
+                user,
+                self._show_sent_friend_requests_menu,
+                state.get("sent_friend_requests_page", 1),
+            )
+            return
+        self._nav_push(
+            user,
+            self._show_sent_friend_request_actions_menu,
+            target_uuid,
+        )
+
+    def _show_sent_friend_request_actions_menu(
+        self,
+        user: NetworkUser,
+        target_uuid: str,
+    ) -> None:
+        """Show actions for one exact pending sent request."""
+        target_record = self._db.get_user_by_uuid(target_uuid)
+        is_pending = bool(
+            target_record
+            and self._db.has_pending_friend_request(user.uuid, target_uuid)
+        )
+        items: list[MenuItem] = []
+        if is_pending and target_record:
+            items.extend(
+                [
+                    MenuItem(
+                        text=Localization.get(user.locale, "view-profile"),
+                        id="view_profile",
+                    ),
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "friend-request-cancel-action",
+                        ),
+                        id="cancel_request",
+                    ),
+                ]
+            )
+            block_item = self._get_block_action_item(user, target_record.username)
+            if block_item:
+                items.append(block_item)
+            report_item = self._get_report_action_item(
+                user,
+                target_record.username,
+            )
+            if report_item:
+                items.append(report_item)
+        else:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "request-not-found"),
+                    id="",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            SENT_FRIEND_REQUEST_ACTIONS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": SENT_FRIEND_REQUEST_ACTIONS_MENU,
+            "target_uuid": target_uuid,
+            "target_username": target_record.username if target_record else "",
+        }
+
+    async def _handle_sent_friend_request_actions_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Handle one pending sent-request action."""
+        target_uuid = str(state.get("target_uuid") or "")
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        target_record = self._db.get_user_by_uuid(target_uuid)
+        if not target_record or not self._db.has_pending_friend_request(
+            user.uuid,
+            target_uuid,
+        ):
+            user.speak_l("request-not-found", buffer="system")
+            self._nav_back(user)
+            return
+        if selection_id == "view_profile":
+            self._nav_push(
+                user,
+                self._show_public_profile,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+        elif selection_id == "cancel_request":
+            self._nav_push(
+                user,
+                self._show_friend_request_cancel_confirm_menu,
+                target_uuid,
+            )
+        elif selection_id == "block":
+            self._nav_push(
+                user,
+                self._show_user_block_confirm_menu,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+        elif selection_id == "report":
+            self._open_user_report(
+                user,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+
+    def _show_friend_request_cancel_confirm_menu(
+        self,
+        user: NetworkUser,
+        target_uuid: str,
+    ) -> None:
+        """Confirm cancellation of one still-pending sent request."""
+        target_record = self._db.get_user_by_uuid(target_uuid)
+        if not target_record or not self._db.has_pending_friend_request(
+            user.uuid,
+            target_uuid,
+        ):
+            user.speak_l("request-not-found", buffer="system")
+            self._nav_back(user)
+            return
+        show_confirmation_menu(
+            user,
+            FRIEND_REQUEST_CANCEL_CONFIRM_MENU,
+            prompt_key="friend-request-cancel-confirm",
+            prompt_kwargs={"username": target_record.username},
+            buffer="system",
+        )
+        self._user_states[user.username] = {
+            "menu": FRIEND_REQUEST_CANCEL_CONFIRM_MENU,
+            "target_uuid": target_uuid,
+            "target_username": target_record.username,
+        }
+
+    async def _handle_friend_request_cancel_confirm_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Cancel an outgoing request only if it is still pending."""
+        target_uuid = str(state.get("target_uuid") or "")
+        if selection_id != "yes":
+            self._nav_back(user)
             return
 
-        date_str = target_record.registration_date[:10] if target_record.registration_date else "Unknown"
+        target_record = self._db.get_user_by_uuid(target_uuid)
+        cancelled = bool(
+            target_uuid
+            and self._db.cancel_outgoing_friend_request(
+                user.uuid,
+                target_uuid,
+            )
+        )
+        if cancelled:
+            user.speak_l(
+                "friend-request-cancelled",
+                buffer="system",
+                username=(
+                    target_record.username
+                    if target_record
+                    else str(state.get("target_username") or "")
+                ),
+            )
+            self.on_social_relationships_changed(user.uuid, target_uuid)
+        else:
+            user.speak_l("friend-request-cancel-unavailable", buffer="system")
+            self.on_social_relationships_changed(user.uuid)
+        self._return_after_removed_social_item(
+            user,
+            stale_menu=SENT_FRIEND_REQUEST_ACTIONS_MENU,
+            fallback=self._show_sent_friend_requests_menu,
+        )
+
+    def _account_gender_localization_kwargs(
+        self,
+        username: str,
+        variable: str = "player",
+    ) -> dict[str, str]:
+        """Resolve one account identity for direct server-owned messages."""
+        online_user = self._users.get(username)
+        if online_user is not None:
+            gender = online_user.gender
+        else:
+            record = self._db.get_user(username)
+            gender = record.gender if record else Gender.UNSPECIFIED
+        return gender_localization_kwargs(gender, variable)
+
+    def _show_public_profile(
+        self,
+        requesting_user: NetworkUser,
+        target_username: str,
+        *,
+        expected_uuid: str = "",
+    ) -> None:
+        """Show a read-only profile view of another user."""
+        target_record = self._db.get_user(target_username)
+        if not target_record or (
+            expected_uuid and target_record.uuid != expected_uuid
+        ):
+            self._show_unavailable_user_menu(
+                requesting_user,
+                "public_profile_menu",
+                target_username,
+                target_uuid=expected_uuid,
+            )
+            return
+
+        date_str = (
+            target_record.registration_date[:10]
+            if target_record.registration_date
+            else Localization.get(requesting_user.locale, "profile-date-unknown")
+        )
         bio_str = target_record.bio if target_record.bio else Localization.get(requesting_user.locale, "profile-bio-empty")
-        gender_loc_key = f"gender-{target_record.gender.lower().replace(' ', '-')}"
-        gender_str = Localization.get(requesting_user.locale, gender_loc_key)
+        gender = normalize_gender(target_record.gender)
+        gender_str = Localization.get(
+            requesting_user.locale,
+            gender.localization_key,
+        )
 
         items = [
             MenuItem(text=Localization.get(requesting_user.locale, "profile-registration-date", date=date_str), id=""),
@@ -4969,10 +8921,22 @@ PlayAural Server
         ]
 
         # Admins and Devs can see the email
-        if requesting_user.trust_level >= 2:
+        if requesting_user.trust_level >= ADMIN_TRUST_LEVEL:
              email_str = target_record.email if target_record.email else Localization.get(requesting_user.locale, "profile-email-empty")
              items.append(MenuItem(text=Localization.get(requesting_user.locale, "admin-view-email", email=email_str), id=""))
 
+        block_item = self._get_block_action_item(
+            requesting_user,
+            target_record.username,
+        )
+        report_item = self._get_report_action_item(
+            requesting_user,
+            target_record.username,
+        )
+        if report_item:
+            items.append(report_item)
+        if block_item:
+            items.append(block_item)
         items.append(MenuItem(text=Localization.get(requesting_user.locale, "back"), id="back"))
 
         requesting_user.show_menu(
@@ -4983,13 +8947,34 @@ PlayAural Server
         )
         self._user_states[requesting_user.username] = {
             "menu": "public_profile_menu",
-            "target_username": target_username,
+            "target_uuid": target_record.uuid,
+            "target_username": target_record.username,
         }
 
     async def _handle_public_profile_selection(self, user: NetworkUser, selection_id: str, state: dict) -> None:
         """Handle selection in public profile."""
         if selection_id == "back":
             self._nav_back(user)
+        elif selection_id == "block":
+            self._nav_push(
+                user,
+                self._show_user_block_confirm_menu,
+                state.get("target_username", ""),
+                expected_uuid=state.get("target_uuid", ""),
+            )
+        elif selection_id == "report":
+            self._open_user_report(
+                user,
+                state.get("target_username", ""),
+                expected_uuid=state.get("target_uuid", ""),
+            )
+        elif selection_id == "unblock":
+            target_username = state.get("target_username", "")
+            self._perform_unblock_user(
+                user,
+                target_username,
+                expected_uuid=state.get("target_uuid", ""),
+            )
 
     def _show_profile_menu(self, user: NetworkUser) -> None:
         """Show the user's profile menu."""
@@ -4998,11 +8983,15 @@ PlayAural Server
             self._nav_back(user)
             return
 
-        date_str = user_record.registration_date[:10] if user_record.registration_date else "Unknown"
+        date_str = (
+            user_record.registration_date[:10]
+            if user_record.registration_date
+            else Localization.get(user.locale, "profile-date-unknown")
+        )
         email_str = user_record.email if user_record.email else Localization.get(user.locale, "profile-email-empty")
         bio_str = user_record.bio if user_record.bio else Localization.get(user.locale, "profile-bio-empty")
-        gender_loc_key = f"gender-{user_record.gender.lower().replace(' ', '-')}"
-        gender_str = Localization.get(user.locale, gender_loc_key)
+        gender = normalize_gender(user_record.gender)
+        gender_str = Localization.get(user.locale, gender.localization_key)
 
         items = [
             MenuItem(text=Localization.get(user.locale, "profile-registration-date", date=date_str), id=""),
@@ -5040,16 +9029,24 @@ PlayAural Server
 
     def _show_gender_menu(self, user: NetworkUser) -> None:
         """Show the gender selection menu."""
-        genders = ["Male", "Female", "Non-binary", "Not set"]
         user_record = self._db.get_user(user.username)
-        current_gender = user_record.gender if user_record else "Not set"
+        current_gender = normalize_gender(
+            user_record.gender if user_record else user.gender
+        )
 
         items = []
-        for g in genders:
-            prefix = "* " if g == current_gender else ""
-            loc_key = f"gender-{g.lower().replace(' ', '-')}"
-            localized_gender = Localization.get(user.locale, loc_key)
-            items.append(MenuItem(text=f"{prefix}{localized_gender}", id=f"gender_{g}"))
+        for gender in GENDER_OPTIONS:
+            prefix = "* " if gender is current_gender else ""
+            localized_gender = Localization.get(
+                user.locale,
+                gender.localization_key,
+            )
+            items.append(
+                MenuItem(
+                    text=f"{prefix}{localized_gender}",
+                    id=gender.menu_item_id,
+                )
+            )
 
         items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
 
@@ -5058,18 +9055,32 @@ PlayAural Server
             items,
             multiletter=True,
             escape_behavior=EscapeBehavior.SELECT_LAST,
+            selection_id=current_gender.menu_item_id,
         )
         self._user_states[user.username] = {"menu": "gender_menu"}
 
     async def _handle_gender_selection(self, user: NetworkUser, selection_id: str) -> None:
         """Handle gender selection."""
-        if selection_id.startswith("gender_"):
-            new_gender = selection_id[7:]
+        selected_gender = next(
+            (
+                gender
+                for gender in GENDER_OPTIONS
+                if gender.menu_item_id == selection_id
+            ),
+            None,
+        )
+        if selected_gender is not None:
             user_record = self._db.get_user(user.username)
-            if user_record and user_record.gender == new_gender:
+            if user_record is None:
+                user.speak_l("user-account-unavailable", buffer="system")
+                self._nav_back(user)
+                return
+            current_gender = normalize_gender(user_record.gender)
+            if current_gender is selected_gender:
                 user.speak_l("no-changes-made", buffer="system")
             else:
-                self._db.update_user_gender(user.username, new_gender)
+                self._db.update_user_gender(user.username, selected_gender.value)
+                user.set_gender(selected_gender)
                 user.speak_l("gender-updated", buffer="system")
             self._nav_back(user)
         elif selection_id == "back":
@@ -5115,15 +9126,12 @@ PlayAural Server
 
     def _show_email_confirm_menu(self, user: NetworkUser, new_email: str) -> None:
         """Show email change confirmation menu."""
-        user.speak_l("confirm-email-change", buffer="system", email=new_email)
-        items = [
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "email_confirm_menu",
-            items,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="confirm-email-change",
+            prompt_kwargs={"email": new_email},
+            buffer="system",
         )
         self._user_states[user.username] = {
             "menu": "email_confirm_menu",
@@ -5142,15 +9150,13 @@ PlayAural Server
 
     def _show_logout_confirm_menu(self, user: NetworkUser) -> None:
         """Show logout confirmation menu."""
-        user.speak_l("logout-confirm-title", buffer="system")
-        items = [
-            MenuItem(text=Localization.get(user.locale, "logout-confirm-yes"), id="yes"),
-            MenuItem(text=Localization.get(user.locale, "logout-confirm-no"), id="no"),
-        ]
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             "logout_confirm_menu",
-            items,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="logout-confirm-title",
+            confirm_choice=ConfirmationChoice("yes", "logout-confirm-yes"),
+            cancel_choice=ConfirmationChoice("no", "logout-confirm-no"),
+            buffer="system",
         )
         self._user_states[user.username] = {"menu": "logout_confirm_menu"}
 
@@ -5159,15 +9165,72 @@ PlayAural Server
     ) -> None:
         """Handle logout confirmation selection."""
         if selection_id == "yes":
-            # Send force_exit command
-            # The client will speak "Goodbye" and sys.exit(0), checking self.quitting to avoid reconnects
-            await user.connection.send({"type": "force_exit"})
-            
-            # We don't close the connection immediately. We let the client close it.
-            # But we can schedule a failsafe close in case client is stuck
-            asyncio.create_task(self._failsafe_close(user))
+            await self._complete_logout(
+                user,
+                leave_activities=not self.power_manager.is_finalizing,
+            )
         elif selection_id == "no":
             self._nav_back(user)
+
+    async def _leave_table_for_session_exit(self, user: NetworkUser) -> None:
+        """Leave the user's table through the shared authoritative lifecycle."""
+        table = self._tables.find_user_table(user.username)
+        if not table:
+            return
+
+        await self._clear_voice_presence(
+            user.username,
+            "voice-status-left-table",
+            table=table,
+        )
+
+        game = table.game
+        player = game.get_player_by_id(user.uuid) if game else None
+        if player is not None:
+            game._perform_leave_game(player)
+
+        if (
+            not table._destroyed
+            and any(member.username == user.username for member in table.members)
+        ):
+            table.remove_member(user.username)
+
+        user.set_table_context("")
+
+    async def _leave_session_activities(self, user: NetworkUser) -> None:
+        """Run every registered activity teardown before an intentional logout."""
+        for handler in self._session_exit_handlers:
+            await handler(user)
+
+    async def _complete_logout(
+        self,
+        user: NetworkUser,
+        *,
+        leave_activities: bool = True,
+    ) -> bool:
+        """Gracefully leave runtime activities, retire the session, and exit."""
+        if self._users.get(user.username) is not user:
+            return False
+
+        if leave_activities:
+            await self._leave_session_activities(user)
+
+        retired_user, client = await self._retire_account_session_locked(
+            user.username
+        )
+        if retired_user is not user:
+            return False
+
+        await self._close_retired_session(client, {"type": "force_exit"})
+        if not self.power_manager.is_finalizing:
+            self._broadcast_presence(
+                user.username,
+                user.uuid,
+                trust_level=user.trust_level,
+                is_online=False,
+            )
+            self.on_user_presence_changed()
+        return True
 
     async def _failsafe_close(self, user):
         """Close connection after delay if client hasn't already."""
@@ -5285,6 +9348,10 @@ PlayAural Server
         """Handle options menu (hub) selection."""
         if selection_id == "language":
             self._nav_push(user, self._show_language_menu)
+        elif selection_id == "global_chat_channel":
+            self._nav_push(user, self._show_global_chat_channel_menu)
+        elif selection_id == "game_options":
+            self._nav_push(user, self._show_game_options_menu)
         elif selection_id == "options_audio":
             self._nav_push(user, self._show_audio_submenu)
         elif selection_id == "options_accessibility":
@@ -5381,6 +9448,20 @@ PlayAural Server
             self._nav_push(user, self._show_speech_settings_menu)
         elif selection_id == "mobile_speech_settings":
             self._nav_push(user, self._show_mobile_speech_settings_menu)
+        elif selection_id == "show_menu_hints":
+            prefs = user.preferences
+            prefs.show_menu_hints = not prefs.show_menu_hints
+            self._save_user_preferences(user)
+            status = Localization.get(
+                user.locale,
+                "option-on" if prefs.show_menu_hints else "option-off",
+            )
+            user.speak_l(
+                "menu-hints-changed",
+                buffer="system",
+                status=status,
+            )
+            self._nav_refresh(user, self._show_accessibility_submenu)
         elif selection_id == "invert_multiline_enter":
             prefs = user.preferences
             prefs.invert_multiline_enter_behavior = not prefs.invert_multiline_enter_behavior
@@ -5421,6 +9502,40 @@ PlayAural Server
             self._sync_pref_to_client(user, "notifications/notify_table_created", prefs.notify_table_created)
             self._nav_refresh(user, self._show_notifications_submenu)
 
+    async def _handle_global_chat_channel_selection(
+        self, user: NetworkUser, selection_id: str
+    ) -> None:
+        """Persist a validated global-chat channel selected by server menu ID."""
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+
+        prefix = "global_chat_channel_"
+        if not selection_id.startswith(prefix):
+            self._nav_refresh(user, self._show_global_chat_channel_menu)
+            return
+        raw_channel = selection_id.removeprefix(prefix)
+        channel = (
+            None
+            if raw_channel == "none"
+            else normalize_global_chat_channel(raw_channel)
+        )
+        if raw_channel != "none" and channel is None:
+            self._nav_refresh(user, self._show_global_chat_channel_menu)
+            return
+
+        user.preferences.global_chat_channel = channel
+        self._save_user_preferences(user)
+        if channel is None:
+            user.speak_l("global-chat-channel-cleared", buffer="system")
+        else:
+            user.speak_l(
+                "global-chat-channel-selected",
+                buffer="system",
+                language=self._get_global_chat_channel_name(user.locale, channel),
+            )
+        self._nav_back(user)
+
     def _apply_pref_global(self, user: NetworkUser, field_name: str, meta, value) -> None:
         """Set a global declarative pref value, persist, and sync to the client."""
         setattr(user.preferences, field_name, value)
@@ -5437,62 +9552,13 @@ PlayAural Server
                 raw = value.value if hasattr(value, "value") else value
                 self._sync_pref_to_client(user, meta.sync_key, raw)
 
-    def _pref_field_for_description_row(
+    def _menu_item_description(
         self,
         user: NetworkUser,
         current_menu: str | None,
         menu_item_id: str,
     ) -> str | None:
-        """Return the preference field explicitly bound to a describable row."""
-        if not current_menu or not menu_item_id:
-            return None
-        menu_state = self._current_menu_state(user, current_menu)
-        if not menu_state or menu_item_id not in self._menu_item_ids(menu_state):
-            return None
-
-        state = self._user_states.get(user.username, {})
-        if current_menu == "pref_category_menu":
-            if (
-                not menu_item_id.startswith("pref_")
-                or menu_item_id.startswith("pref_reset")
-            ):
-                return None
-            return menu_item_id[5:]
-        if current_menu == "pref_detail_menu":
-            if menu_item_id == "detail_global" or menu_item_id.startswith(
-                "detail_game_"
-            ):
-                field_name = state.get("pref_field")
-                return field_name if isinstance(field_name, str) else None
-        return None
-
-    def _speak_pref_description(
-        self,
-        user: NetworkUser,
-        current_menu: str | None,
-        menu_item_id: str,
-    ) -> bool:
-        """Speak a preference description only for rows explicitly bound to it."""
-        field_name = self._pref_field_for_description_row(
-            user,
-            current_menu,
-            menu_item_id,
-        )
-        if not field_name:
-            return False
-        meta = UserPreferences.get_pref_meta(field_name)
-        if not meta or not meta.description:
-            return False
-        user.speak_l(meta.description, buffer="system")
-        return True
-
-    def _menu_item_description_key(
-        self,
-        user: NetworkUser,
-        current_menu: str | None,
-        menu_item_id: str,
-    ) -> str | None:
-        """Return the active menu row's description key, if that exact row has one."""
+        """Return localized help attached to the exact active menu row."""
         if not current_menu or not menu_item_id:
             return None
         menu_state = self._current_menu_state(user, current_menu)
@@ -5504,7 +9570,7 @@ PlayAural Server
                 description = item.get("description")
             elif isinstance(item, MenuItem):
                 item_id = item.id
-                description = item.description
+                description = item.resolved_description(user.locale)
             else:
                 continue
             if item_id == menu_item_id and isinstance(description, str):
@@ -5518,10 +9584,14 @@ PlayAural Server
         menu_item_id: str,
     ) -> bool:
         """Speak help attached to the exact active menu row."""
-        description = self._menu_item_description_key(user, current_menu, menu_item_id)
+        description = self._menu_item_description(
+            user,
+            current_menu,
+            menu_item_id,
+        )
         if not description:
             return False
-        user.speak_l(description, buffer="system")
+        user.speak(description, buffer="system")
         return True
 
     async def _handle_game_options_selection(self, user: NetworkUser, selection_id: str) -> None:
@@ -5688,30 +9758,58 @@ PlayAural Server
     ) -> None:
         """Handle language selection."""
         if selection_id.startswith("lang_"):
+            lang_code = Localization.normalize_locale_code(selection_id[5:])
+            if lang_code not in Localization.available_locale_codes():
+                user.speak_l("server-error-changing-language", buffer="system")
+                self._nav_back(user)
+                return
             try:
-                # Change language
-                lang_code = selection_id[5:]
-                user.set_locale(lang_code)
                 self._db.update_user_locale(user.username, lang_code)
-                language_name = Localization.get_available_languages(
-                    lang_code,
-                    fallback=lang_code,
-                ).get(lang_code, lang_code)
-                user.speak_l(
-                    "language-changed",
-                    buffer="system",
-                    language=language_name,
-                )
-                
-                # Send packet to update client config immediately
+            except Exception:
+                logging.getLogger("playaural").exception("Error persisting language")
+                user.speak_l("server-error-changing-language", buffer="system")
+                self._nav_back(user)
+                return
+
+            user.set_locale(lang_code)
+
+            # Update client-owned chrome before any newly localized speech or
+            # menu packet is flushed. Server-rendered menus are rebuilt below
+            # from semantic state, never translated in place.
+            try:
                 await user.connection.send({
                     "type": "update_locale",
-                    "locale": lang_code
+                    "locale": user.locale,
                 })
-            except Exception as e:
-                logging.getLogger("playaural").exception("Error changing language")
-                user.speak_l("server-error-changing-language", buffer="system", error=str(e))
-            
+            except Exception:
+                logging.getLogger("playaural").exception(
+                    "Failed to send locale update to %s",
+                    user.username,
+                )
+
+            table = self._tables.find_user_table(user.username)
+            game = table.game if table else None
+            player = game.get_player_by_id(user.uuid) if game else None
+            if game and player:
+                try:
+                    game.on_player_locale_changed(player)
+                    self._flush_game_menus_now(game)
+                except Exception:
+                    logging.getLogger("playaural").exception(
+                        "Failed to rebuild localized game UI for %s",
+                        user.username,
+                    )
+
+            language_name = Localization.get_available_languages(
+                user.locale,
+                fallback=user.locale,
+            ).get(user.locale, user.locale)
+            user.speak_l(
+                "language-changed",
+                buffer="system",
+                language=language_name,
+            )
+
             self._nav_back(user)
             return
         # Back or invalid
@@ -5723,8 +9821,6 @@ PlayAural Server
         """Handle game selection."""
         if selection_id == "toggle_category_filter":
             self._nav_push(user, self._show_game_category_filter_menu)
-        elif selection_id == "no_games_msg":
-            return
         elif selection_id.startswith("game_"):
             game_type = selection_id[5:]  # Remove "game_" prefix
             self._nav_push(user, self._show_tables_menu, game_type)
@@ -5764,6 +9860,7 @@ PlayAural Server
 
         if selection_id == "create_table":
             table = self._tables.create_table(game_type, user.username, user)
+            self._prepare_user_for_table_audio(user)
 
             # Create game immediately and initialize lobby
             game_class = get_game_class(game_type)
@@ -5786,8 +9883,14 @@ PlayAural Server
                 
                 # Broadcast table creation to all other approved users
                 name_key = game_class.get_name_key()
+                socially_blocked_ids = self._db.get_socially_blocked_ids(user.uuid)
                 for u in self._users.values():
-                    if u.username != user.username and u.approved and u.preferences.notify_table_created:
+                    if (
+                        u.username != user.username
+                        and u.approved
+                        and u.uuid not in socially_blocked_ids
+                        and u.preferences.notify_table_created
+                    ):
                         local_game_name = Localization.get(u.locale, name_key)
                         u.play_sound(TABLE_CREATED_NOTIFICATION_SOUND)
                         u.speak_l(
@@ -5828,7 +9931,7 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_tables_menu,
@@ -5847,9 +9950,6 @@ PlayAural Server
         if selection_id == "toggle_filter":
             self._nav_push(user, self._show_active_tables_filter_menu)
             return
-
-        elif selection_id == "no_tables_msg":
-            return  # Do nothing if they click the empty message
 
         elif selection_id.startswith("table_"):
             table_id = selection_id[6:]
@@ -5870,7 +9970,7 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_active_tables_menu,
@@ -5899,6 +9999,92 @@ PlayAural Server
         elif selection_id == "back":
             self._nav_back(user)
             return
+
+    def _table_host_uuid(self, table: "Table") -> str | None:
+        """Resolve the current host account without depending on live presence."""
+        live_host = self._users.get(table.host)
+        if live_host and live_host.uuid:
+            return str(live_host.uuid)
+        game = table.game
+        if game:
+            get_player_by_name = getattr(game, "get_player_by_name", None)
+            host_player = (
+                get_player_by_name(table.host)
+                if callable(get_player_by_name)
+                else next(
+                    (
+                        player
+                        for player in getattr(game, "players", ())
+                        if getattr(player, "name", "") == table.host
+                    ),
+                    None,
+                )
+            )
+            if not host_player:
+                host_player = next(
+                    (
+                        player
+                        for player in getattr(game, "players", ())
+                        if getattr(player, "replaced_human_name", "") == table.host
+                    ),
+                    None,
+                )
+            if host_player and getattr(host_player, "id", None):
+                return str(host_player.id)
+        host_record = self._db.get_user(table.host)
+        return str(host_record.uuid) if host_record else None
+
+    @staticmethod
+    def _has_reserved_table_place(user: NetworkUser, table: "Table") -> bool:
+        """Return whether this account is already represented at the table."""
+        if any(member.username == user.username for member in table.members):
+            return True
+        game = table.game
+        if not game:
+            return False
+        get_player_by_id = getattr(game, "get_player_by_id", None)
+        if callable(get_player_by_id):
+            return bool(get_player_by_id(user.uuid))
+        return any(
+            getattr(player, "id", None) == user.uuid
+            for player in getattr(game, "players", ())
+        )
+
+    def _has_private_table_access(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> bool:
+        """Return whether existing membership or a reclaimable seat grants reentry."""
+        if any(member.username == user.username for member in table.members):
+            return True
+        game = table.game
+        return bool(game and self._find_reclaimable_bot_player(game, user))
+
+    def _is_new_table_admission_blocked(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        *,
+        socially_blocked_ids: set[str] | None = None,
+    ) -> bool:
+        """Block only new entry when either account has blocked the current host.
+
+        Existing membership and UUID-reserved seats are recovery state, so host
+        transfer, reconnect, and bot-seat reclamation never evict or strand a
+        participant who was already part of the table.
+        """
+        if self._has_reserved_table_place(user, table):
+            return False
+        host_uuid = self._table_host_uuid(table)
+        if not host_uuid or host_uuid == user.uuid:
+            return False
+        blocked_ids = (
+            socially_blocked_ids
+            if socially_blocked_ids is not None
+            else self._db.get_socially_blocked_ids(user.uuid)
+        )
+        return host_uuid in blocked_ids
 
     def _auto_join_table(
         self,
@@ -5941,8 +10127,15 @@ PlayAural Server
             refresh_current_table_list()
             return
 
-        user_is_member = any(member.username == user.username for member in table.members)
-        if table.is_private and not user_is_member and not allow_private_join:
+        reclaimed_player = self._find_reclaimable_bot_player(game, user)
+        if (
+            table.is_private
+            and not reclaimed_player
+            and not any(
+                member.username == user.username for member in table.members
+            )
+            and not allow_private_join
+        ):
             user.speak_l("table-private-invite-only", buffer="system")
             refresh_current_table_list()
             return
@@ -5954,25 +10147,41 @@ PlayAural Server
             refresh_current_table_list()
             return
 
+        if self._is_new_table_admission_blocked(user, table):
+            user.speak_l("table-join-social-blocked", buffer="system")
+            refresh_current_table_list()
+            return
+
         table_id = table.table_id
 
-        reclaimed_player = self._find_reclaimable_bot_player(game, user)
         current_table = self._tables.find_user_table(user.username)
         if current_table == table and not reclaimed_player:
             user.speak_l("already-in-table", buffer="system")
+            return
+
+        # Complete every fallible target-table preflight before leaving a
+        # different table. A rejected transfer must not strand the user in the
+        # lobby.
+        if self._table_name_conflicts(
+            user,
+            table,
+            allowed_user_uuid=user.uuid if reclaimed_player else None,
+        ):
+            user.speak_l("table-name-already-used", buffer="system")
+            refresh_current_table_list()
             return
 
         if current_table and current_table != table:
             self._leave_current_table_for_transfer(user, current_table)
 
         if reclaimed_player:
-            self._reclaim_bot_replaced_slot(user, table, reclaimed_player)
+            self._reclaim_bot_replaced_slot(
+                user,
+                table,
+                reclaimed_player,
+                presence_event="join",
+            )
         else:
-            if self._table_name_conflicts(user, table):
-                user.speak_l("table-name-already-used", buffer="system")
-                refresh_current_table_list()
-                return
-
             # Determine if user can join as player
             active_players_count = sum(1 for p in game.players if not p.is_spectator)
             can_join_as_player = (
@@ -5985,6 +10194,7 @@ PlayAural Server
                 if not table.add_member(user.username, user, as_spectator=False):
                     user.speak_l("table-name-already-used", buffer="system")
                     return
+                self._prepare_user_for_table_audio(user)
                 joined_player = game.add_player(user.username, user)
                 self._set_in_game_state(user, table_id)
                 game.broadcast_l("table-joined", buffer="system", player=user.username)
@@ -5996,6 +10206,7 @@ PlayAural Server
                 if not table.add_member(user.username, user, as_spectator=True):
                     user.speak_l("table-name-already-used", buffer="system")
                     return
+                self._prepare_user_for_table_audio(user)
                 joined_player = game.add_spectator(user.username, user)
                 self._set_in_game_state(user, table_id)
                 user.speak_l("spectator-joined", buffer="system", host=table.host)
@@ -6013,6 +10224,7 @@ PlayAural Server
         for player in game.players:
             if (
                 getattr(player, "is_bot", False)
+                and getattr(player, "replaced_human", False)
                 and getattr(player, "id", None) == user.uuid
             ):
                 return player
@@ -6031,39 +10243,18 @@ PlayAural Server
             allowed_user_uuid=allowed_user_uuid,
         )
 
-    def _active_bot_name_exists(self, username: str) -> bool:
-        """Return whether any live table currently has a bot using this name."""
-        username_key = bot_name_key(username)
-        if not username_key:
-            return False
-
-        for table in self._tables.get_all_tables():
-            for table_user in getattr(table, "_users", {}).values():
-                if not getattr(table_user, "is_bot", False):
-                    continue
-                if bot_name_key(table_user.username) == username_key:
-                    return True
-
-            game = table.game
-            if not game:
-                continue
-            for player in game.players:
-                if not getattr(player, "is_bot", False):
-                    continue
-                if bot_name_key(player.name) == username_key:
-                    return True
-        return False
-
     def _reclaim_bot_replaced_slot(
         self,
         user: NetworkUser,
         table: "Table",
         reclaimed_player: "Player",
         *,
+        presence_event: Literal["join", "reconnect"] | None,
         message_key: str = "player-reclaimed-from-bot",
-        sound_name: str = "join.ogg",
     ) -> None:
         """Restore a human user to an in-progress seat currently held by a bot."""
+        if presence_event not in {None, "join", "reconnect"}:
+            raise ValueError(f"Unknown table presence event: {presence_event!r}")
         game = table.game
         if not game:
             return
@@ -6071,12 +10262,22 @@ PlayAural Server
             user.speak_l("table-name-already-used", buffer="system")
             return
 
+        self._cancel_player_substitution_requests_matching(
+            lambda _name, request: (
+                request.get("table_id") == table.table_id
+                and request.get("seat_id") == reclaimed_player.id
+            ),
+            message_key="player-substitution-no-longer-available",
+        )
+        self._prepare_user_for_table_audio(user)
         self._set_in_game_state(user, table.table_id)
         bot_name = reclaimed_player.name
         human_name = reclaimed_player.replaced_human_name or user.username
+        game.prepare_human_name_for_roster(user.username)
+        game._rekey_game_state_value(bot_name, user.username)
         reclaimed_player.is_bot = False
+        reclaimed_player.bot_name_base = ""
         reclaimed_player.replaced_human = False
-        reclaimed_player.name = user.username
         reclaimed_player.replaced_human_name = ""
         reclaimed_player.replacement_bot_name = ""
         reclaimed_player.bot_pending_action = None
@@ -6106,16 +10307,21 @@ PlayAural Server
             player=human_name,
             bot=bot_name,
         )
-        if sound_name in ("join.ogg", "join_spectator.ogg"):
+        if presence_event == "join":
             game.play_table_join_sound(
                 reclaimed_player,
                 is_bot=False,
                 is_spectator=reclaimed_player.is_spectator,
             )
-        else:
-            game.broadcast_sound(sound_name)
+        elif presence_event == "reconnect":
+            game.play_table_reconnect_sound(
+                reclaimed_player,
+                is_bot=False,
+                is_spectator=reclaimed_player.is_spectator,
+            )
         if hasattr(game, "_on_replacement_slot_reclaimed"):
-            game._on_replacement_slot_reclaimed(bot_name, human_name)
+            game._on_replacement_slot_reclaimed(bot_name, user.username)
+        game.ensure_bot_display_names(user.locale)
         game.refresh_menus()
         self._flush_game_menus_now(game)
         self.on_tables_changed()
@@ -6137,16 +10343,8 @@ PlayAural Server
         # old table UI and audio state before the next table starts sending its
         # own context, menus, music, or ambience.
         user.set_table_context("")
-        user.stop_music()
-        user.stop_ambience()
+        user.stop_all_audio(fade_ms=800)
         user.clear_ui()
-
-    def _return_from_join_menu(self, user: NetworkUser, state: dict) -> None:
-        """Return to the appropriate tables menu after join."""
-        if state.get("return_menu") == "active_tables_menu":
-            self._show_active_tables_menu(user)
-        else:
-            self._show_tables_menu(user, state.get("game_type", ""))
 
     # ==========================================================================
     # Host Table Management
@@ -6176,11 +10374,35 @@ PlayAural Server
         else:
             self._show_main_menu(user)
 
+    def _return_to_game_from_overlay(
+        self,
+        user: NetworkUser,
+        table: "Table | None",
+        state: dict | None = None,
+    ) -> None:
+        """Close an overlay stack directly while preserving its game opener."""
+        current = state or self._user_states.get(user.username, {})
+        focus_id = None
+        stack = current.get("_stack", [])
+        if isinstance(stack, list):
+            for frame in reversed(stack):
+                if not isinstance(frame, dict):
+                    continue
+                if frame.get("menu") in {
+                    "in_game",
+                    "waiting_room",
+                    "spectating",
+                    "post_game",
+                }:
+                    focus_id = frame.get("_game_return_focus_id")
+                    break
+        self._return_to_game(user, table, focus_id=focus_id)
+
     def _restore_menu_from_state(self, user: NetworkUser, state: dict) -> None:
         """Restore a user's menu from a saved state snapshot.
 
-        Used by the table-invite flow (accept/decline/expire) to return the
-        user to wherever they were before the invite arrived.  The saved
+        Used by bounded server-request flows (accept/decline/expire) to return
+        the user to wherever they were before the prompt arrived. The saved
         ``state`` dict may contain a ``_stack`` key; we honour it so the user
         can continue navigating back through any menus they had open.
         """
@@ -6213,11 +10435,28 @@ PlayAural Server
         items = [
             MenuItem(text=Localization.get(locale, privacy_key), id="toggle_privacy"),
             MenuItem(text=Localization.get(locale, "host-management-invite"), id="invite_friend"),
+            MenuItem(
+                text=Localization.get(locale, "host-management-voice"),
+                id="manage_voice",
+            ),
+            MenuItem(
+                text=Localization.get(locale, "host-management-switch-game"),
+                id="switch_game",
+            ),
             MenuItem(text=Localization.get(locale, "host-management-pass-host"), id="pass_host"),
             MenuItem(text=Localization.get(locale, "host-management-kick"), id="kick_player"),
             MenuItem(text=Localization.get(locale, "host-management-kick-ban"), id="kick_ban_player"),
         ]
         if table.game and table.game.status == "playing":
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        locale,
+                        "host-management-player-substitution",
+                    ),
+                    id="player_substitution",
+                )
+            )
             items.append(
                 MenuItem(
                     text=Localization.get(locale, "host-management-restart-game"),
@@ -6285,6 +10524,12 @@ PlayAural Server
         elif selection_id == "invite_friend":
             self._nav_push(user, self._show_host_invite_menu, table)
 
+        elif selection_id == "manage_voice":
+            self._nav_push(user, self._show_host_voice_management_menu, table)
+
+        elif selection_id == "switch_game":
+            self._nav_push(user, self._show_host_game_switch_menu, table)
+
         elif selection_id == "pass_host":
             self._nav_push(user, self._show_host_pass_menu, table)
 
@@ -6293,6 +10538,9 @@ PlayAural Server
 
         elif selection_id == "kick_ban_player":
             self._nav_push(user, self._show_host_kick_menu, table, ban=True)
+
+        elif selection_id == "player_substitution":
+            self._nav_push(user, self._show_host_substitution_seat_menu, table)
 
         elif selection_id == "restart_game":
             if not table.game or table.game.status != "playing":
@@ -6304,19 +10552,734 @@ PlayAural Server
         elif selection_id == "back":
             self._nav_back(user)
 
+    # --- Table Voice Controls ---
+
+    def _resolve_voice_table_member(
+        self,
+        table: "Table",
+        account_id: str,
+        expected_name: str = "",
+    ) -> dict[str, Any] | None:
+        """Resolve a current human roster row by immutable account identity."""
+        current_member_names = {member.username for member in table.members}
+        for row in self._table_member_rows(table):
+            if row.get("kind") != "user":
+                continue
+            if row.get("name") not in current_member_names:
+                continue
+            if str(row.get("account_id") or "") != account_id:
+                continue
+            if expected_name and row.get("name") != expected_name:
+                continue
+            return row
+        return None
+
+    def _get_host_voice_management_items(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> list[MenuItem]:
+        items: list[MenuItem] = []
+        for row in self._table_member_rows(table):
+            account_id = str(row.get("account_id") or "")
+            if row.get("kind") != "user" or not account_id:
+                continue
+            host_muted = table.is_voice_host_muted(account_id)
+            if row.get("name") == user.username and not host_muted:
+                continue
+            status_parts = [
+                Localization.get(
+                    user.locale,
+                    (
+                        "voice-member-status-connected"
+                        if row.get("in_voice_chat")
+                        else "voice-member-status-not-connected"
+                    ),
+                )
+            ]
+            if host_muted:
+                status_parts.append(
+                    Localization.get(user.locale, "voice-member-status-host-muted")
+                )
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "voice-member-entry",
+                        player=row["name"],
+                        status=Localization.format_list_and(
+                            user.locale,
+                            status_parts,
+                        ),
+                    ),
+                    id=f"host_voice_member_{account_id}",
+                )
+            )
+        if not items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "voice-host-management-no-members",
+                    ),
+                    id="voice_host_no_members",
+                    read_only=True,
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        return items
+
+    def _show_host_voice_management_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> None:
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or table.host != user.username
+        ):
+            self._return_to_game(user, self._tables.get_table(table.table_id))
+            return
+        user.show_menu(
+            HOST_VOICE_MANAGEMENT_MENU,
+            self._get_host_voice_management_items(user, table),
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_VOICE_MANAGEMENT_MENU,
+            "table_id": table.table_id,
+        }
+
+    async def _handle_host_voice_management_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        table = self._tables.get_table(state.get("table_id"))
+        if not table or table.host != user.username:
+            self._return_to_game(user, table)
+            return
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        prefix = "host_voice_member_"
+        if not selection_id.startswith(prefix):
+            return
+        account_id = selection_id[len(prefix):]
+        row = self._resolve_voice_table_member(table, account_id)
+        if not row:
+            user.speak_l("voice-member-left", buffer="system")
+            self._nav_refresh(user, self._show_host_voice_management_menu, table)
+            return
+        self._nav_push(
+            user,
+            self._show_host_voice_target_menu,
+            table,
+            account_id,
+            row["name"],
+        )
+
+    def _show_host_voice_target_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        target_uuid: str,
+        target_name: str,
+    ) -> None:
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or table.host != user.username
+        ):
+            self._return_to_game(user, self._tables.get_table(table.table_id))
+            return
+        row = self._resolve_voice_table_member(table, target_uuid, target_name)
+        if not row:
+            user.speak_l("voice-member-left", buffer="system")
+            self._show_host_voice_management_menu(user, table)
+            return
+        muted = table.is_voice_host_muted(target_uuid)
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "voice-host-target-summary",
+                    player=target_name,
+                    voice_status=Localization.get(
+                        user.locale,
+                        (
+                            "voice-member-status-connected"
+                            if row.get("in_voice_chat")
+                            else "voice-member-status-not-connected"
+                        ),
+                    ),
+                    moderation_status=Localization.get(
+                        user.locale,
+                        (
+                            "voice-member-status-host-muted"
+                            if muted
+                            else "voice-member-status-host-unmuted"
+                        ),
+                    ),
+                ),
+                id="voice_host_target_summary",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "voice-host-unmute-action" if muted else "voice-host-mute-action",
+                    player=target_name,
+                ),
+                id="toggle_host_voice_mute",
+            ),
+            MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+        ]
+        # A newly promoted host may inherit an earlier host mute. They can
+        # remove it, but no host may mute their own microphone by this menu.
+        if target_uuid == user.uuid and not muted:
+            items.pop(1)
+        user.show_menu(
+            HOST_VOICE_TARGET_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_VOICE_TARGET_MENU,
+            "table_id": table.table_id,
+            "target_uuid": target_uuid,
+            "target_name": target_name,
+        }
+
+    def _announce_host_voice_moderation(
+        self,
+        table: "Table",
+        actor: NetworkUser,
+        target_name: str,
+        target_uuid: str,
+        *,
+        muted: bool,
+    ) -> None:
+        action = "muted" if muted else "unmuted"
+        for member in table.members:
+            recipient = self._users.get(member.username)
+            if recipient is None or table.get_user(member.username) is not recipient:
+                continue
+            if recipient.uuid == actor.uuid == target_uuid:
+                # Hosts cannot mute themselves. This branch is the recovery
+                # path for a newly promoted host removing an inherited mute.
+                if muted:
+                    continue
+                key = "voice-host-unmuted-self"
+                params: dict[str, Any] = {}
+            elif recipient.uuid == actor.uuid:
+                key = f"voice-host-{action}-actor"
+                params = {"player": target_name}
+            elif recipient.uuid == target_uuid:
+                key = f"voice-host-{action}-target"
+                params = {"host": actor.username}
+            else:
+                key = f"voice-host-{action}-observer"
+                params = {"host": actor.username, "player": target_name}
+            recipient.speak_l(key, buffer="system", **params)
+
+    async def _handle_host_voice_target_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        table_id = str(state.get("table_id") or "")
+        table = self._tables.get_table(table_id)
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        if selection_id != "toggle_host_voice_mute":
+            return
+        target_uuid = str(state.get("target_uuid") or "")
+        target_name = str(state.get("target_name") or "")
+        async with self._table_voice_settings_lock_for(table_id):
+            # The lock may have been queued behind another toggle. Resolve the
+            # desired state only now so two rapid actions cannot both apply the
+            # same stale transition.
+            table = self._tables.get_table(table_id)
+            if not table or table.host != user.username:
+                self._return_to_game(user, table)
+                return
+            row = self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            )
+            if not row:
+                user.speak_l("voice-member-left", buffer="system")
+                self._nav_back(user)
+                return
+            desired_muted = not table.is_voice_host_muted(target_uuid)
+            if target_uuid == user.uuid and desired_muted:
+                user.speak_l("voice-host-cannot-mute-self", buffer="system")
+                self._nav_refresh(
+                    user,
+                    self._show_host_voice_target_menu,
+                    table,
+                    target_uuid,
+                    target_name,
+                )
+                return
+            if not table.can_set_voice_host_muted(target_uuid, desired_muted):
+                user.speak_l("voice-settings-limit-reached", buffer="system")
+                return
+            rejection = self._table_interaction_rate_limiter.try_consume(
+                [
+                    self._table_interaction_rate_limiter.voice_moderation_key(
+                        user.uuid,
+                        table.table_id,
+                    )
+                ]
+            )
+            if rejection:
+                user.speak_l(
+                    "voice-host-moderation-rate-limited",
+                    buffer="system",
+                    seconds=rejection.seconds,
+                )
+                return
+
+            provider_failed = False
+            if row.get("in_voice_chat"):
+                try:
+                    await self._voice.set_participant_can_publish(
+                        context=self._resolve_table_voice_context(
+                            user,
+                            {"context_id": table.table_id},
+                        ),
+                        identity=target_uuid,
+                        can_publish=not desired_muted,
+                    )
+                except VoiceAuthorizationError as error:
+                    provider_failed = True
+                    # A participant can leave while the provider request is in
+                    # flight. With no live media session left to update, retain
+                    # the table policy so it applies safely on their next join.
+                    if self._voice_presence_matches(
+                        target_name,
+                        scope="table",
+                        context_id=table.table_id,
+                    ):
+                        user.speak_l(str(error), buffer="system")
+                        return
+
+            # Account deletion and table destruction own complete cleanup. A
+            # host transfer or ordinary member departure does not invalidate a
+            # moderation action that was authorized before the provider await.
+            if (
+                self._tables.get_table(table.table_id) is not table
+                or self._db.get_user_by_uuid(target_uuid) is None
+            ):
+                self._return_to_game(user, self._tables.get_table(table.table_id))
+                return
+            if not table.set_voice_host_muted(target_uuid, desired_muted):
+                # The table-wide lock makes this unreachable after preflight,
+                # but fail closed if an out-of-band mutation violates that
+                # invariant after LiveKit already accepted a restrictive mute.
+                if not provider_failed and desired_muted:
+                    await self.force_voice_context_leave(
+                        target_name,
+                        scope="table",
+                        context_id=table.table_id,
+                        broadcast=False,
+                        play_sound=False,
+                        table=table,
+                    )
+                user.speak_l("voice-settings-limit-reached", buffer="system")
+                return
+
+            target_user = self._users.get(target_name)
+            current_row = self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            )
+            if (
+                target_user
+                and target_user.uuid == target_uuid
+                and table.get_user(target_name) is target_user
+            ):
+                await self._send_voice_settings(target_user, table)
+            if current_row:
+                self._announce_host_voice_moderation(
+                    table,
+                    user,
+                    target_name,
+                    target_uuid,
+                    muted=desired_muted,
+                )
+            else:
+                user.speak_l(
+                    (
+                        "voice-host-muted-actor"
+                        if desired_muted
+                        else "voice-host-unmuted-actor"
+                    ),
+                    buffer="system",
+                    player=target_name,
+                )
+            self.on_tables_changed()
+            self._nav_refresh(
+                user,
+                self._show_host_voice_target_menu,
+                table,
+                target_uuid,
+                target_name,
+            )
+
+    # --- Switch Game ---
+
+    def _get_host_game_switch_menu_items(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        page: int = 1,
+    ) -> tuple[list[MenuItem], PaginatedMenuPage[tuple[type, str]]]:
+        """Build compatible target games for one atomic table transition."""
+        try:
+            active_seats = table.game_transition_active_seat_count()
+        except ValueError:
+            page_data = paginate_sequence(
+                [],
+                1,
+                page_size=DEFAULT_MENU_PAGE_SIZE,
+            )
+            return [
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "host-game-switch-roster-invalid",
+                    ),
+                    id="game_switch_roster_invalid",
+                    read_only=True,
+                ),
+                MenuItem(text=Localization.get(user.locale, "back"), id="back"),
+            ], page_data
+        targets = [
+            (game_class, name)
+            for game_class, name in self._get_localized_game_list(user)
+            if game_class.get_type() != table.game_type
+            and game_class.get_max_players() >= active_seats
+        ]
+        page_data = paginate_sequence(
+            targets,
+            page,
+            page_size=DEFAULT_MENU_PAGE_SIZE,
+        )
+        current_class = get_game_class(table.game_type)
+        current_name = (
+            Localization.get(user.locale, current_class.get_name_key())
+            if current_class
+            else table.game_type
+        )
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "host-game-switch-current",
+                    game=current_name,
+                    seats=active_seats,
+                ),
+                id="game_switch_context",
+                read_only=True,
+            )
+        ]
+        if not page_data.items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "host-game-switch-no-compatible-games",
+                        seats=active_seats,
+                    ),
+                    id="game_switch_empty",
+                    read_only=True,
+                )
+            )
+        else:
+            items.extend(
+                MenuItem(
+                    text=name,
+                    id=f"{HOST_GAME_SWITCH_ACTION_PREFIX}{game_class.get_type()}",
+                )
+                for game_class, name in page_data.items
+            )
+        if page_data.total_pages > 1:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "menu-page-summary",
+                        start=page_data.start_index,
+                        end=page_data.end_index,
+                        total=page_data.total,
+                        page=page_data.page,
+                        pages=page_data.total_pages,
+                    ),
+                    id="page_summary",
+                    read_only=True,
+                )
+            )
+        items.extend(pagination_menu_items(user.locale, page_data))
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        return items, page_data
+
+    def _show_host_game_switch_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        page: int = 1,
+        *,
+        focus_page_start: bool = False,
+    ) -> None:
+        """Show game targets without leaving the current table context."""
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or not table.game
+            or table.host != user.username
+        ):
+            self._return_to_game(user, table)
+            return
+        items, page_data = self._get_host_game_switch_menu_items(user, table, page)
+        user.show_menu(
+            HOST_GAME_SWITCH_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=(
+                self._first_menu_item_position(
+                    items,
+                    lambda item_id: item_id.startswith(
+                        HOST_GAME_SWITCH_ACTION_PREFIX
+                    ),
+                )
+                if focus_page_start
+                else None
+            ),
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_GAME_SWITCH_MENU,
+            "table_id": table.table_id,
+            "game_switch_page": page_data.page,
+            "game_switch_page_count": page_data.total_pages,
+        }
+
+    def _game_switch_capacity_error(
+        self,
+        table: "Table",
+        game_class: type,
+    ) -> tuple[int, int] | None:
+        """Return current/maximum seats when a target became incompatible."""
+        active_seats = table.game_transition_active_seat_count()
+        maximum = game_class.get_max_players()
+        if active_seats > maximum:
+            return active_seats, maximum
+        return None
+
+    async def _handle_host_game_switch_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        table = self._tables.get_table(str(state.get("table_id") or ""))
+        if not table or not table.game or table.host != user.username:
+            self._return_to_game(user, table)
+            return
+
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        if selection_id in MENU_PAGE_IDS:
+            current_page = int(state.get("game_switch_page", 1) or 1)
+            page_count = max(
+                1,
+                int(state.get("game_switch_page_count", 1) or 1),
+            )
+            next_page = page_for_selection(selection_id, current_page, page_count)
+            if next_page is None:
+                return
+            if is_page_refresh(selection_id):
+                announce_page_refresh(user)
+            self._nav_refresh(
+                user,
+                self._show_host_game_switch_menu,
+                table,
+                next_page,
+                focus_page_start=is_page_navigation(selection_id),
+            )
+            return
+        if not selection_id.startswith(HOST_GAME_SWITCH_ACTION_PREFIX):
+            return
+
+        target_game_type = selection_id.removeprefix(
+            HOST_GAME_SWITCH_ACTION_PREFIX
+        )
+        target_class = get_game_class(target_game_type)
+        if not target_class or target_game_type == table.game_type:
+            user.speak_l("host-game-switch-target-unavailable", buffer="system")
+            self._nav_refresh(user, self._show_host_game_switch_menu, table)
+            return
+        try:
+            capacity_error = self._game_switch_capacity_error(table, target_class)
+        except ValueError:
+            user.speak_l("host-game-switch-roster-invalid", buffer="system")
+            self._nav_refresh(user, self._show_host_game_switch_menu, table)
+            return
+        if capacity_error:
+            active_seats, maximum = capacity_error
+            user.speak_l(
+                "host-game-switch-too-many-seats",
+                buffer="system",
+                game=Localization.get(user.locale, target_class.get_name_key()),
+                seats=active_seats,
+                max=maximum,
+            )
+            self._nav_refresh(user, self._show_host_game_switch_menu, table)
+            return
+        self._nav_push(
+            user,
+            self._show_host_game_switch_confirm_menu,
+            table,
+            target_game_type,
+        )
+
+    def _show_host_game_switch_confirm_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        target_game_type: str,
+    ) -> None:
+        """Confirm the destructive match boundary before replacing a game."""
+        target_class = get_game_class(target_game_type)
+        current_class = get_game_class(table.game_type)
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or not table.game
+            or table.host != user.username
+            or not target_class
+            or target_game_type == table.game_type
+        ):
+            self._return_to_game(user, table)
+            return
+        show_confirmation_menu(
+            user,
+            HOST_GAME_SWITCH_CONFIRM_MENU,
+            prompt_key="host-game-switch-confirm",
+            prompt_kwargs={
+                "old_game": (
+                    Localization.get(user.locale, current_class.get_name_key())
+                    if current_class
+                    else table.game_type
+                ),
+                "new_game": Localization.get(
+                    user.locale,
+                    target_class.get_name_key(),
+                ),
+            },
+            buffer="system",
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_GAME_SWITCH_CONFIRM_MENU,
+            "table_id": table.table_id,
+            "target_game_type": target_game_type,
+        }
+
+    async def _handle_host_game_switch_confirm_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        table = self._tables.get_table(str(state.get("table_id") or ""))
+        if not table or not table.game or table.host != user.username:
+            self._return_to_game(user, table)
+            return
+        if selection_id == "no":
+            self._nav_back(user)
+            return
+        if selection_id != "yes":
+            return
+
+        target_game_type = str(state.get("target_game_type") or "")
+        target_class = get_game_class(target_game_type)
+        if not target_class or target_game_type == table.game_type:
+            user.speak_l("host-game-switch-target-unavailable", buffer="system")
+            self._nav_back(user)
+            return
+        try:
+            capacity_error = self._game_switch_capacity_error(table, target_class)
+        except ValueError:
+            user.speak_l("host-game-switch-roster-invalid", buffer="system")
+            self._nav_back(user)
+            return
+        if capacity_error:
+            active_seats, maximum = capacity_error
+            user.speak_l(
+                "host-game-switch-too-many-seats",
+                buffer="system",
+                game=Localization.get(user.locale, target_class.get_name_key()),
+                seats=active_seats,
+                max=maximum,
+            )
+            self._nav_back(user)
+            return
+
+        old_game_type = table.game_type
+        old_class = get_game_class(old_game_type)
+        if not table.transition_to_game(target_game_type):
+            user.speak_l("host-game-switch-failed", buffer="system")
+            self._nav_back(user)
+            return
+
+        game = table.game
+        if not game:
+            user.speak_l("host-game-switch-failed", buffer="system")
+            self._show_main_menu(user)
+            return
+
+        for member in table.members:
+            member_user = table.get_user(member.username)
+            if member_user is None:
+                continue
+            member_user.clear_ui()
+            self._set_in_game_state(member_user, table.table_id)
+
+        host_player = game.get_player_by_id(user.uuid)
+        if host_player:
+            game.broadcast_personal_l(
+                host_player,
+                "host-game-switch-you",
+                "host-game-switch-player",
+                buffer="system",
+                old_game=lambda locale: (
+                    Localization.get(locale, old_class.get_name_key())
+                    if old_class
+                    else old_game_type
+                ),
+                new_game=lambda locale: Localization.get(
+                    locale,
+                    target_class.get_name_key(),
+                ),
+            )
+        game.refresh_menus()
+        self._flush_game_menus_now(game)
+
     def _show_host_restart_confirm_menu(self, user: NetworkUser, table: "Table") -> None:
         """Confirm a host-requested table restart."""
-        items = [
-            MenuItem(text=Localization.get(user.locale, "host-restart-confirm"), id=""),
-            MenuItem(text=Localization.get(user.locale, "confirm-no"), id="no"),
-            MenuItem(text=Localization.get(user.locale, "confirm-yes"), id="yes"),
-        ]
-        user.speak_l("host-restart-confirm", buffer="system")
-        user.show_menu(
+        show_confirmation_menu(
+            user,
             HOST_RESTART_CONFIRM_MENU,
-            items,
-            multiletter=False,
-            escape_behavior=EscapeBehavior.SELECT_FIRST,
+            prompt_key="host-restart-confirm",
+            buffer="system",
         )
         self._user_states[user.username] = {
             "menu": HOST_RESTART_CONFIRM_MENU,
@@ -6336,8 +11299,10 @@ PlayAural Server
             self._return_to_game(user, table)
             return
 
-        if selection_id != "yes":
+        if selection_id == "no":
             self._nav_back(user)
+            return
+        if selection_id != "yes":
             return
 
         if not table.game or table.game.status != "playing":
@@ -6347,13 +11312,1104 @@ PlayAural Server
 
         self._restart_table_to_lobby(user, table)
 
+    # --- In-game player substitution ---
+
+    @staticmethod
+    def _substitutable_player_seats(table: "Table") -> list[Any]:
+        """Return every active seat that can retain state for a substitute."""
+        game = table.game
+        if not game or game.status != "playing":
+            return []
+        return list(game.get_active_players())
+
+    def _eligible_substitution_spectators(self, table: "Table") -> list[Any]:
+        """Return online human spectators eligible to receive a seat offer."""
+        game = table.game
+        host_user = self._users.get(table.host)
+        if not game or game.status != "playing" or not host_user:
+            return []
+        spectator_members = {
+            member.username for member in table.members if member.is_spectator
+        }
+        pending = getattr(self, "_pending_player_substitutions", {})
+        result = []
+        for player in game.players:
+            if (
+                player.is_bot
+                or not player.is_spectator
+                or player.name not in spectator_members
+                or player.name in pending
+            ):
+                continue
+            spectator_user = self._users.get(player.name)
+            if (
+                not spectator_user
+                or spectator_user.uuid != player.id
+                or table.get_user(player.name) is not spectator_user
+                or self._db.has_block_between(host_user.uuid, spectator_user.uuid)
+            ):
+                continue
+            result.append(player)
+        return sorted(result, key=lambda player: (username_key(player.name), player.name))
+
+    def _get_host_substitution_seat_items(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> list[MenuItem]:
+        """Build the first substitution step: choose an active player seat."""
+        locale = user.locale
+        items: list[MenuItem] = []
+        if table.host != user.username:
+            items.append(
+                MenuItem(
+                    text=Localization.get(locale, "host-management-no-longer-host"),
+                    id="substitution_not_host",
+                    read_only=True,
+                )
+            )
+        else:
+            for player in self._substitutable_player_seats(table):
+                if player.replaced_human_name:
+                    key = "player-substitution-seat-replacement"
+                    kwargs = {
+                        "bot": player.name,
+                        "player": player.replaced_human_name,
+                    }
+                elif player.is_bot:
+                    key = "player-substitution-seat-bot"
+                    kwargs = {"bot": player.name}
+                elif player.name == user.username:
+                    key = "player-substitution-seat-self"
+                    kwargs = {"player": player.name}
+                else:
+                    key = "player-substitution-seat-player"
+                    kwargs = {"player": player.name}
+                items.append(
+                    MenuItem(
+                        text=Localization.get(locale, key, **kwargs),
+                        id=f"substitution_seat_{player.id}",
+                    )
+                )
+            if not items:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            locale,
+                            "player-substitution-no-seats",
+                        ),
+                        id="substitution_no_seats",
+                        read_only=True,
+                    )
+                )
+        items.append(MenuItem(text=Localization.get(locale, "back"), id="back"))
+        return items
+
+    def _show_host_substitution_seat_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+    ) -> None:
+        """Show the host's active-seat chooser."""
+        active_table = self._tables.get_table(table.table_id)
+        if active_table is not table or not table.game:
+            self._return_to_game(user, active_table)
+            return
+        user.show_menu(
+            HOST_SUBSTITUTION_SEAT_MENU,
+            self._get_host_substitution_seat_items(user, table),
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_SUBSTITUTION_SEAT_MENU,
+            "table_id": table.table_id,
+        }
+
+    def _get_host_substitution_spectator_items(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        seat_id: str,
+    ) -> list[MenuItem]:
+        """Build the second substitution step: choose the incoming spectator."""
+        locale = user.locale
+        seats = {
+            player.id: player for player in self._substitutable_player_seats(table)
+        }
+        items: list[MenuItem] = []
+        if table.host != user.username:
+            items.append(
+                MenuItem(
+                    text=Localization.get(locale, "host-management-no-longer-host"),
+                    id="substitution_not_host",
+                    read_only=True,
+                )
+            )
+        elif seat_id not in seats:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        locale,
+                        "player-substitution-seat-unavailable",
+                    ),
+                    id="substitution_stale_seat",
+                    read_only=True,
+                )
+            )
+        else:
+            spectators = self._eligible_substitution_spectators(table)
+            if spectators:
+                items.extend(
+                    MenuItem(
+                        text=player.name,
+                        id=f"substitution_spectator_{player.id}",
+                    )
+                    for player in spectators
+                )
+            else:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            locale,
+                            "player-substitution-no-spectators",
+                        ),
+                        id="substitution_no_spectators",
+                        read_only=True,
+                    )
+                )
+        items.append(MenuItem(text=Localization.get(locale, "back"), id="back"))
+        return items
+
+    def _show_host_substitution_spectator_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        seat_id: str,
+    ) -> None:
+        """Show eligible spectators for one active seat."""
+        active_table = self._tables.get_table(table.table_id)
+        if active_table is not table or not table.game:
+            self._return_to_game(user, active_table)
+            return
+        user.show_menu(
+            HOST_SUBSTITUTION_SPECTATOR_MENU,
+            self._get_host_substitution_spectator_items(user, table, seat_id),
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": HOST_SUBSTITUTION_SPECTATOR_MENU,
+            "table_id": table.table_id,
+            "seat_id": seat_id,
+        }
+
+    async def _handle_host_substitution_seat_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Validate a selected seat before showing eligible spectators."""
+        table = self._tables.get_table(state.get("table_id"))
+        if not table or not table.game or table.host != user.username:
+            self._return_to_game(user, table)
+            return
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        prefix = "substitution_seat_"
+        if not selection_id.startswith(prefix):
+            return
+        seat_id = selection_id[len(prefix):]
+        if not any(
+            player.id == seat_id for player in self._substitutable_player_seats(table)
+        ):
+            user.speak_l("player-substitution-seat-unavailable", buffer="system")
+            self._nav_refresh(user, self._show_host_substitution_seat_menu, table)
+            return
+        self._nav_push(
+            user,
+            self._show_host_substitution_spectator_menu,
+            table,
+            seat_id,
+        )
+
+    async def _handle_host_substitution_spectator_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Initiate consent, then return the host directly to the game."""
+        table = self._tables.get_table(state.get("table_id"))
+        if not table or not table.game or table.host != user.username:
+            self._return_to_game(user, table)
+            return
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        prefix = "substitution_spectator_"
+        if not selection_id.startswith(prefix):
+            return
+        spectator_id = selection_id[len(prefix):]
+        spectator = next(
+            (
+                player
+                for player in self._eligible_substitution_spectators(table)
+                if player.id == spectator_id
+            ),
+            None,
+        )
+        seat_id = str(state.get("seat_id") or "")
+        seat = next(
+            (
+                player
+                for player in self._substitutable_player_seats(table)
+                if player.id == seat_id
+            ),
+            None,
+        )
+        if not seat:
+            user.speak_l("player-substitution-seat-unavailable", buffer="system")
+            self._nav_refresh(user, self._show_host_substitution_seat_menu, table)
+            return
+        if not spectator:
+            user.speak_l("player-substitution-spectator-unavailable", buffer="system")
+            self._nav_refresh(
+                user,
+                self._show_host_substitution_spectator_menu,
+                table,
+                seat_id,
+            )
+            return
+        spectator_user = self._users.get(spectator.name)
+        if not spectator_user:
+            user.speak_l("player-substitution-spectator-unavailable", buffer="system")
+            return
+        outcome = self._send_player_substitution_request(
+            user,
+            table,
+            seat,
+            spectator_user,
+        )
+        if outcome is None:
+            return
+
+        if outcome == "completed":
+            pass
+        elif seat.name == user.username:
+            user.speak_l(
+                "player-substitution-self-offer-sent",
+                buffer="system",
+                player=spectator.name,
+                **self._account_gender_localization_kwargs(spectator.name),
+            )
+        elif spectator.name == user.username:
+            user.speak_l(
+                "player-substitution-self-incoming-consent-sent",
+                buffer="system",
+                player=seat.name,
+                **self._account_gender_localization_kwargs(seat.name),
+            )
+        elif seat.is_bot:
+            user.speak_l(
+                "player-substitution-offer-sent",
+                buffer="system",
+                player=spectator.name,
+                seat=seat.name,
+                **self._account_gender_localization_kwargs(spectator.name),
+            )
+        else:
+            user.speak_l(
+                "player-substitution-outgoing-consent-sent",
+                buffer="system",
+                player=seat.name,
+                substitute=spectator.name,
+                **self._account_gender_localization_kwargs(seat.name),
+            )
+        self._return_to_game_from_overlay(user, table, state)
+
+    @staticmethod
+    def _gameplay_substitution_locked(game: Any) -> bool:
+        """Respect selectors that deliberately freeze public game mutation."""
+        lock_owner = getattr(game, "_gameplay_input_lock_owner", None)
+        return bool(callable(lock_owner) and lock_owner())
+
+    def _user_has_pending_player_substitution(self, username: str) -> bool:
+        """Return whether an account already participates in a pending request."""
+        pending = getattr(self, "_pending_player_substitutions", {})
+        return any(
+            username
+            in {
+                incoming_name,
+                str(request.get("outgoing_username") or ""),
+            }
+            for incoming_name, request in pending.items()
+        )
+
+    def _send_player_substitution_request(
+        self,
+        host_user: NetworkUser,
+        table: "Table",
+        seat: Any,
+        spectator_user: NetworkUser,
+    ) -> Literal["pending", "completed"] | None:
+        """Create one bounded runtime consent workflow for a seat substitution."""
+        incoming_name = spectator_user.username
+        game = table.game
+        eligible_spectator = next(
+            (
+                player
+                for player in self._eligible_substitution_spectators(table)
+                if player.id == spectator_user.uuid
+            ),
+            None,
+        )
+        if (
+            not game
+            or table.host != host_user.username
+            or self._users.get(host_user.username) is not host_user
+            or self._users.get(incoming_name) is not spectator_user
+            or table.get_user(incoming_name) is not spectator_user
+            or not any(
+                candidate is seat
+                for candidate in self._substitutable_player_seats(table)
+            )
+            or not eligible_spectator
+        ):
+            host_user.speak_l(
+                "player-substitution-spectator-unavailable",
+                buffer="system",
+            )
+            return None
+
+        if self._user_has_blocking_modal_state(incoming_name):
+            host_user.speak_l(
+                "player-substitution-user-busy",
+                buffer="system",
+                player=incoming_name,
+                **self._account_gender_localization_kwargs(incoming_name),
+            )
+            return None
+        if (
+            self._gameplay_substitution_locked(game)
+            or table.is_power_restore_grace_active()
+        ):
+            host_user.speak_l(
+                "player-substitution-game-busy",
+                buffer="system",
+            )
+            return None
+
+        pending = getattr(self, "_pending_player_substitutions", {})
+        if self._user_has_pending_player_substitution(incoming_name):
+            host_user.speak_l(
+                "player-substitution-offer-pending",
+                buffer="system",
+                player=incoming_name,
+            )
+            return None
+        if any(
+            request.get("table_id") == table.table_id
+            and request.get("seat_id") == seat.id
+            for request in pending.values()
+        ):
+            host_user.speak_l(
+                (
+                    "player-substitution-self-seat-offer-pending"
+                    if seat.name == host_user.username
+                    else "player-substitution-seat-offer-pending"
+                ),
+                buffer="system",
+                seat=seat.name,
+            )
+            return None
+        if self._db.has_block_between(host_user.uuid, spectator_user.uuid):
+            host_user.speak_l(
+                "player-substitution-spectator-unavailable",
+                buffer="system",
+            )
+            return None
+
+        outgoing_user = None
+        outgoing_username = ""
+        outgoing_uuid = ""
+        outgoing_approved = seat.is_bot or seat.name == host_user.username
+        if not seat.is_bot:
+            outgoing_username = seat.name
+            outgoing_uuid = seat.id
+            outgoing_user = self._users.get(outgoing_username)
+            outgoing_member = next(
+                (
+                    member
+                    for member in table.members
+                    if member.username == outgoing_username
+                ),
+                None,
+            )
+            if (
+                not outgoing_user
+                or outgoing_user.uuid != outgoing_uuid
+                or game.get_user(seat) is not outgoing_user
+                or table.get_user(outgoing_username) is not outgoing_user
+                or not outgoing_member
+                or outgoing_member.is_spectator
+                or self._user_has_pending_player_substitution(outgoing_username)
+            ):
+                host_user.speak_l(
+                    "player-substitution-seat-unavailable",
+                    buffer="system",
+                )
+                return None
+            if (
+                not outgoing_approved
+                and self._user_has_blocking_modal_state(outgoing_username)
+            ):
+                host_user.speak_l(
+                    "player-substitution-user-busy",
+                    buffer="system",
+                    player=outgoing_username,
+                    **self._account_gender_localization_kwargs(outgoing_username),
+                )
+                return None
+
+            participant_uuids = {
+                host_user.uuid,
+                spectator_user.uuid,
+                outgoing_user.uuid,
+            }
+            if any(
+                self._db.has_block_between(first, second)
+                for first in participant_uuids
+                for second in participant_uuids
+                if first < second
+            ):
+                host_user.speak_l(
+                    "player-substitution-seat-unavailable",
+                    buffer="system",
+                )
+                return None
+
+        request: dict[str, Any] = {
+            "table_id": table.table_id,
+            "game_identity": id(game),
+            "host_username": host_user.username,
+            "host_uuid": host_user.uuid,
+            "seat_id": seat.id,
+            "seat_name": seat.name,
+            "seat_was_bot": seat.is_bot,
+            "replaced_human_name": seat.replaced_human_name,
+            "incoming_username": incoming_name,
+            "incoming_uuid": spectator_user.uuid,
+            "outgoing_username": outgoing_username,
+            "outgoing_uuid": outgoing_uuid,
+            "outgoing_approved": outgoing_approved,
+            # Selecting yourself from the host-only substitution UI is an
+            # explicit incoming consent. This also lets a spectator-host take
+            # a seat without displaying a prompt that the host's mandatory
+            # return-to-game navigation would immediately replace.
+            "incoming_approved": incoming_name == host_user.username,
+            "prompt_username": "",
+            "prompt_role": "",
+            "previous_states": {},
+            "focus_context_ids": {},
+            "focus_context_nonce": secrets.token_urlsafe(18),
+            "task": None,
+        }
+        pending[incoming_name] = request
+        if outgoing_approved and request["incoming_approved"]:
+            if not self._complete_player_substitution_request(
+                incoming_name,
+                request,
+                spectator_user,
+                restore_prompt=False,
+            ):
+                return None
+            return "completed"
+        if outgoing_approved:
+            self._show_player_substitution_prompt(
+                spectator_user,
+                request,
+                role="incoming",
+            )
+        else:
+            assert outgoing_user is not None
+            self._show_player_substitution_prompt(
+                outgoing_user,
+                request,
+                role="outgoing",
+            )
+        self._schedule_player_substitution_expiry(incoming_name, request)
+        return "pending"
+
+    def _show_player_substitution_prompt(
+        self,
+        prompted_user: NetworkUser,
+        request: dict[str, Any],
+        *,
+        role: Literal["incoming", "outgoing"],
+    ) -> None:
+        """Display one consent stage without trusting any client payload."""
+        if role == "outgoing":
+            if request["host_username"] == request["incoming_username"]:
+                message_key = "player-substitution-request-outgoing-host-incoming"
+                message_kwargs = {"host": request["host_username"]}
+            else:
+                message_key = "player-substitution-request-outgoing"
+                message_kwargs = {
+                    "host": request["host_username"],
+                    "player": request["incoming_username"],
+                }
+        else:
+            replaced_human_name = str(request.get("replaced_human_name") or "")
+            outgoing_username = str(request.get("outgoing_username") or "")
+            if outgoing_username == request["host_username"]:
+                message_key = "player-substitution-request-host-seat"
+                message_kwargs = {"host": request["host_username"]}
+            elif outgoing_username:
+                message_key = "player-substitution-request-player"
+                message_kwargs = {
+                    "host": request["host_username"],
+                    "player": outgoing_username,
+                }
+            elif replaced_human_name:
+                message_key = "player-substitution-request-replacement"
+                message_kwargs = {
+                    "host": request["host_username"],
+                    "bot": request["seat_name"],
+                    "player": replaced_human_name,
+                }
+            else:
+                message_key = "player-substitution-request-bot"
+                message_kwargs = {
+                    "host": request["host_username"],
+                    "bot": request["seat_name"],
+                }
+
+        for variable in ("host", "player"):
+            username = message_kwargs.get(variable)
+            if username:
+                message_kwargs.update(
+                    self._account_gender_localization_kwargs(
+                        str(username),
+                        variable,
+                    )
+                )
+
+        previous_state = dict(self._user_states.get(prompted_user.username, {}))
+        request["previous_states"][prompted_user.username] = previous_state
+        focus_context_id = (
+            f"player-substitution:{request['focus_context_nonce']}:{role}"
+        )
+        request["focus_context_ids"][prompted_user.username] = focus_context_id
+        request["prompt_username"] = prompted_user.username
+        request["prompt_role"] = role
+        self._user_states[prompted_user.username] = {
+            "menu": PLAYER_SUBSTITUTION_PROMPT_MENU,
+            "table_id": request["table_id"],
+            "seat_id": request["seat_id"],
+            "prompt_role": role,
+            "prev_state": previous_state,
+        }
+        prompted_user.play_sound(
+            PLAYER_SUBSTITUTION_NOTIFICATION_SOUND,
+            buffer="system",
+        )
+        show_confirmation_menu(
+            prompted_user,
+            PLAYER_SUBSTITUTION_PROMPT_MENU,
+            prompt_key=message_key,
+            prompt_kwargs=message_kwargs,
+            confirm_choice=ConfirmationChoice(
+                "accept",
+                "player-substitution-accept",
+            ),
+            cancel_choice=ConfirmationChoice(
+                "decline",
+                "player-substitution-decline",
+            ),
+            buffer="system",
+            capture_focus_context_id=focus_context_id,
+        )
+
+    def _schedule_player_substitution_expiry(
+        self,
+        incoming_name: str,
+        request: dict[str, Any],
+    ) -> None:
+        """Give each consent stage the full bounded response window."""
+        previous_task = request.get("task")
+        if previous_task:
+            previous_task.cancel()
+        request["task"] = asyncio.create_task(
+            self._expire_player_substitution_request(incoming_name, request)
+        )
+
+    async def _expire_player_substitution_request(
+        self,
+        incoming_name: str,
+        request: dict[str, Any],
+    ) -> None:
+        """Expire one consent stage and restore the prompted user's UI."""
+        try:
+            await asyncio.sleep(INTERACTIVE_TABLE_REQUEST_TIMEOUT_SECONDS)
+            pending = getattr(self, "_pending_player_substitutions", {})
+            if pending.get(incoming_name) is not request:
+                return
+            self._cancel_player_substitution_request(
+                incoming_name,
+                message_key="player-substitution-offer-expired",
+            )
+            host_user = self._users.get(str(request.get("host_username") or ""))
+            if host_user:
+                host_user.speak_l(
+                    "player-substitution-offer-expired-host",
+                    buffer="system",
+                    player=str(request.get("prompt_username") or incoming_name),
+                )
+        except asyncio.CancelledError:
+            pass
+
+    def _dismiss_player_substitution_prompt(
+        self,
+        prompted_user: NetworkUser,
+        request: dict[str, Any],
+        *,
+        message_key: str | None = None,
+    ) -> None:
+        """Remove a still-current prompt and restore its exact focus context."""
+        state = self._user_states.get(prompted_user.username, {})
+        if (
+            state.get("menu") != PLAYER_SUBSTITUTION_PROMPT_MENU
+            or state.get("table_id") != request.get("table_id")
+            or state.get("seat_id") != request.get("seat_id")
+            or state.get("prompt_role") != request.get("prompt_role")
+        ):
+            return
+        prompted_user.remove_menu(
+            PLAYER_SUBSTITUTION_PROMPT_MENU,
+            send_packet=False,
+        )
+        focus_context_id = request.get("focus_context_ids", {}).get(
+            prompted_user.username
+        )
+        if focus_context_id:
+            prompted_user.restore_menu_focus_context(focus_context_id)
+        if message_key:
+            prompted_user.speak_l(message_key, buffer="system")
+        previous_state = request.get("previous_states", {}).get(
+            prompted_user.username,
+            state.get("prev_state", {}),
+        )
+        self._restore_menu_from_state(
+            prompted_user,
+            previous_state if isinstance(previous_state, dict) else {},
+        )
+
+    def _cancel_player_substitution_request(
+        self,
+        incoming_name: str,
+        *,
+        restore_prompt: bool = True,
+        message_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Cancel one request and its current expiry task."""
+        request = getattr(self, "_pending_player_substitutions", {}).pop(
+            incoming_name,
+            None,
+        )
+        if not request:
+            return None
+        task = request.get("task")
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        if task and task is not current_task:
+            task.cancel()
+        prompted_user = self._users.get(str(request.get("prompt_username") or ""))
+        if restore_prompt and prompted_user:
+            self._dismiss_player_substitution_prompt(
+                prompted_user,
+                request,
+                message_key=message_key,
+            )
+        return request
+
+    def _cancel_player_substitution_requests_matching(
+        self,
+        predicate: Callable[[str, dict[str, Any]], bool],
+        *,
+        message_key: str | None = None,
+    ) -> None:
+        """Cancel matching requests from a stable snapshot."""
+        pending = getattr(self, "_pending_player_substitutions", {})
+        for incoming_name, request in list(pending.items()):
+            if predicate(incoming_name, request):
+                self._cancel_player_substitution_request(
+                    incoming_name,
+                    message_key=message_key,
+                )
+
+    def _validate_player_substitution_request(
+        self,
+        request: dict[str, Any],
+        *,
+        require_outgoing_approval: bool,
+    ) -> tuple["Table", Any, Any, NetworkUser | None] | None:
+        """Revalidate every authority, role, and session identity boundary."""
+        table = self._tables.get_table(str(request.get("table_id") or ""))
+        game = table.game if table else None
+        incoming_name = str(request.get("incoming_username") or "")
+        incoming_user = self._users.get(incoming_name)
+        if (
+            not table
+            or not game
+            or not incoming_user
+            or game.status != "playing"
+            or id(game) != request.get("game_identity")
+            or table.host != request.get("host_username")
+            or self._table_host_uuid(table) != request.get("host_uuid")
+            or incoming_user.uuid != request.get("incoming_uuid")
+            or self._tables.find_user_table(incoming_name) is not table
+            or self._gameplay_substitution_locked(game)
+            or table.is_power_restore_grace_active()
+        ):
+            return None
+        host_user = self._users.get(table.host)
+        if not host_user:
+            return None
+
+        seat = game.get_player_by_id(str(request.get("seat_id") or ""))
+        spectator = game.get_player_by_id(incoming_user.uuid)
+        incoming_member = next(
+            (
+                member
+                for member in table.members
+                if member.username == incoming_name
+            ),
+            None,
+        )
+        if (
+            not any(
+                candidate is seat
+                for candidate in self._substitutable_player_seats(table)
+            )
+            or seat.name != request.get("seat_name")
+            or seat.is_bot != request.get("seat_was_bot")
+            or seat.replaced_human_name != request.get("replaced_human_name")
+            or not spectator
+            or spectator.is_bot
+            or not spectator.is_spectator
+            or not incoming_member
+            or not incoming_member.is_spectator
+            or table.get_user(incoming_name) is not incoming_user
+        ):
+            return None
+
+        outgoing_user = None
+        outgoing_username = str(request.get("outgoing_username") or "")
+        if outgoing_username:
+            outgoing_user = self._users.get(outgoing_username)
+            outgoing_member = next(
+                (
+                    member
+                    for member in table.members
+                    if member.username == outgoing_username
+                ),
+                None,
+            )
+            if (
+                seat.is_bot
+                or seat.id != request.get("outgoing_uuid")
+                or not outgoing_user
+                or outgoing_user.uuid != request.get("outgoing_uuid")
+                or game.get_user(seat) is not outgoing_user
+                or table.get_user(outgoing_username) is not outgoing_user
+                or not outgoing_member
+                or outgoing_member.is_spectator
+                or (
+                    require_outgoing_approval
+                    and not request.get("outgoing_approved")
+                )
+            ):
+                return None
+        elif not seat.is_bot:
+            return None
+
+        participant_uuids = {host_user.uuid, incoming_user.uuid}
+        if outgoing_user is not None:
+            participant_uuids.add(outgoing_user.uuid)
+        if any(
+            self._db.has_block_between(first, second)
+            for first in participant_uuids
+            for second in participant_uuids
+            if first < second
+        ):
+            return None
+
+        replaced_owner_name = seat.replaced_human_name
+        if (
+            replaced_owner_name in self._users
+            and self._tables.find_user_table(replaced_owner_name) is table
+        ):
+            # A returning reserved owner wins until substitution completes.
+            return None
+        return table, seat, spectator, outgoing_user
+
+    def _player_substitution_request_for_prompt(
+        self,
+        username: str,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Resolve the server-owned request currently prompting one account."""
+        for incoming_name, request in getattr(
+            self,
+            "_pending_player_substitutions",
+            {},
+        ).items():
+            if request.get("prompt_username") == username:
+                return incoming_name, request
+        return None
+
+    def _announce_completed_player_substitution(
+        self,
+        game: Any,
+        seat: Any,
+        result: Any,
+    ) -> None:
+        """Announce completion with correct incoming/outgoing perspectives."""
+        outgoing_spectator = result.outgoing_spectator
+        if outgoing_spectator is not None:
+            host_relinquished_seat = outgoing_spectator.name == game.host
+            for listener in game.players:
+                listener_user = game.get_user(listener)
+                if not listener_user:
+                    continue
+                if listener is seat:
+                    listener_user.speak_l(
+                        (
+                            "player-substitution-complete-host-player-you"
+                            if host_relinquished_seat
+                            else "player-substitution-complete-player-you"
+                        ),
+                        buffer="game",
+                        player=outgoing_spectator.name,
+                        player_gender=game.get_player_gender(
+                            outgoing_spectator
+                        ).selector,
+                    )
+                elif listener is outgoing_spectator:
+                    listener_user.speak_l(
+                        (
+                            "player-substitution-complete-outgoing-host-you"
+                            if host_relinquished_seat
+                            else "player-substitution-complete-outgoing-you"
+                        ),
+                        buffer="game",
+                        player=seat.name,
+                    )
+                else:
+                    listener_user.speak_l(
+                        (
+                            "player-substitution-complete-host"
+                            if host_relinquished_seat
+                            else "player-substitution-complete-player"
+                        ),
+                        buffer="game",
+                        player=seat.name,
+                        outgoing=outgoing_spectator.name,
+                        outgoing_gender=game.get_player_gender(
+                            outgoing_spectator
+                        ).selector,
+                    )
+            return
+
+        if result.replaced_human_name:
+            game.broadcast_personal_l(
+                seat,
+                "player-substitution-complete-replacement-you",
+                "player-substitution-complete-replacement",
+                buffer="game",
+                bot=result.previous_controller_name,
+                replaced_player=result.replaced_human_name,
+            )
+        else:
+            game.broadcast_personal_l(
+                seat,
+                "player-substitution-complete-bot-you",
+                "player-substitution-complete-bot",
+                buffer="game",
+                bot=result.previous_controller_name,
+            )
+
+    def _complete_player_substitution_request(
+        self,
+        incoming_name: str,
+        request: dict[str, Any],
+        incoming_user: NetworkUser,
+        *,
+        restore_prompt: bool,
+    ) -> bool:
+        """Apply one fully consented request through the shared transaction."""
+        if not request.get("incoming_approved"):
+            return False
+        validated = self._validate_player_substitution_request(
+            request,
+            require_outgoing_approval=True,
+        )
+        if not validated:
+            self._cancel_player_substitution_request(
+                incoming_name,
+                message_key="player-substitution-no-longer-available",
+            )
+            return False
+
+        table, seat, spectator, outgoing_user = validated
+        self._cancel_player_substitution_request(
+            incoming_name,
+            restore_prompt=False,
+        )
+        if restore_prompt:
+            incoming_user.remove_menu(
+                PLAYER_SUBSTITUTION_PROMPT_MENU,
+                send_packet=False,
+            )
+            focus_context_id = request.get("focus_context_ids", {}).get(
+                incoming_user.username
+            )
+            if focus_context_id:
+                incoming_user.restore_menu_focus_context(focus_context_id)
+
+        result = table.game.substitute_player_with_spectator(
+            seat,
+            spectator,
+            incoming_user,
+            outgoing_user=outgoing_user,
+        )
+        outgoing_spectator = result.outgoing_spectator
+        outgoing_username = (
+            outgoing_spectator.name
+            if outgoing_spectator is not None
+            else result.replaced_human_name
+        )
+        if not table.apply_player_substitution(
+            incoming_user.username,
+            outgoing_username=outgoing_username,
+            outgoing_becomes_spectator=outgoing_spectator is not None,
+        ):
+            raise RuntimeError(
+                "Validated table membership disappeared during substitution"
+            )
+
+        self._set_in_game_state(incoming_user, table.table_id)
+        if outgoing_spectator is not None and outgoing_user is not None:
+            self._set_in_game_state(outgoing_user, table.table_id)
+        self._announce_completed_player_substitution(table.game, seat, result)
+        table.game.restore_session_ui(seat)
+        if outgoing_spectator is not None:
+            table.game.restore_session_ui(outgoing_spectator)
+        self._flush_game_menus_now(table.game)
+        return True
+
+    async def _handle_player_substitution_prompt_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        """Advance, apply, or decline a server-issued consent workflow."""
+        if selection_id not in {"accept", "decline"}:
+            return
+        resolved = self._player_substitution_request_for_prompt(user.username)
+        if not resolved:
+            user.remove_menu(PLAYER_SUBSTITUTION_PROMPT_MENU, send_packet=False)
+            self._restore_menu_from_state(user, state.get("prev_state", {}))
+            return
+        incoming_name, request = resolved
+        role = str(request.get("prompt_role") or "")
+        if (
+            state.get("table_id") != request.get("table_id")
+            or state.get("seat_id") != request.get("seat_id")
+            or state.get("prompt_role") != role
+        ):
+            return
+
+        if selection_id == "decline":
+            host_user = self._users.get(str(request.get("host_username") or ""))
+            self._cancel_player_substitution_request(incoming_name)
+            if host_user:
+                host_user.speak_l(
+                    "player-substitution-offer-declined",
+                    buffer="system",
+                    player=user.username,
+                )
+            return
+
+        if role == "outgoing":
+            if not self._validate_player_substitution_request(
+                request,
+                require_outgoing_approval=False,
+            ):
+                self._cancel_player_substitution_request(
+                    incoming_name,
+                    message_key="player-substitution-no-longer-available",
+                )
+                return
+            self._dismiss_player_substitution_prompt(user, request)
+            request["outgoing_approved"] = True
+            request["prompt_username"] = ""
+            request["prompt_role"] = ""
+            incoming_user = self._users.get(incoming_name)
+            if not incoming_user or self._user_has_blocking_modal_state(incoming_name):
+                self._cancel_player_substitution_request(incoming_name)
+                host_user = self._users.get(
+                    str(request.get("host_username") or "")
+                )
+                if host_user:
+                    host_user.speak_l(
+                        "player-substitution-spectator-unavailable",
+                        buffer="system",
+                    )
+                return
+            if request.get("incoming_approved"):
+                self._complete_player_substitution_request(
+                    incoming_name,
+                    request,
+                    incoming_user,
+                    restore_prompt=False,
+                )
+                return
+            self._show_player_substitution_prompt(
+                incoming_user,
+                request,
+                role="incoming",
+            )
+            self._schedule_player_substitution_expiry(incoming_name, request)
+            host_user = self._users.get(str(request.get("host_username") or ""))
+            if host_user:
+                host_user.speak_l(
+                    "player-substitution-awaiting-incoming",
+                    buffer="system",
+                    player=incoming_name,
+                )
+            return
+
+        request["incoming_approved"] = True
+        self._complete_player_substitution_request(
+            incoming_name,
+            request,
+            user,
+            restore_prompt=True,
+        )
+
     def _restart_table_to_lobby(self, user: NetworkUser, table: "Table") -> None:
         old_game = table.game
         if not old_game:
             self._return_to_game(user, table)
             return
 
-        old_game.stop_ambience()
+        old_game.stop_all_audio(fade_ms=0)
         if not table.reset_game(preserve_scheduled_sounds=False):
             self._return_to_game(user, table)
             return
@@ -6377,11 +12433,102 @@ PlayAural Server
 
     # --- Invite ---
 
+    def _table_invite_eligibility_error(
+        self,
+        host_user: NetworkUser,
+        table: "Table",
+        invitee_user: NetworkUser,
+    ) -> str | None:
+        """Return the localized key blocking a new authoritative invite."""
+        if (
+            not table
+            or self._tables.get_table(table.table_id) is not table
+            or not table.game
+            or table.host != host_user.username
+            or self._users.get(host_user.username) is not host_user
+            or self._users.get(invitee_user.username) is not invitee_user
+            or host_user.username == invitee_user.username
+        ):
+            return "host-invite-friend-unavailable"
+
+        reclaimed_player = self._find_reclaimable_bot_player(table.game, invitee_user)
+        if self._table_name_conflicts(
+            invitee_user,
+            table,
+            allowed_user_uuid=invitee_user.uuid if reclaimed_player else None,
+        ):
+            return "host-invite-friend-unavailable"
+
+        host_record = self._db.get_user(host_user.username)
+        invitee_record = self._db.get_user(invitee_user.username)
+        if (
+            not host_record
+            or not invitee_record
+            or host_record.uuid != host_user.uuid
+            or invitee_record.uuid != invitee_user.uuid
+            or not self._db.are_friends(host_record.uuid, invitee_record.uuid)
+            or self._db.has_block_between(host_record.uuid, invitee_record.uuid)
+            or table.is_banned(invitee_record.uuid)
+        ):
+            return "host-invite-friend-unavailable"
+        if self._tables.find_user_table(invitee_user.username):
+            return "host-invite-friend-busy"
+        return None
+
+    def _resolve_valid_pending_table_invite(
+        self,
+        invitee_user: NetworkUser,
+        invite: dict,
+    ) -> "Table | None":
+        """Resolve a pending invite only while every consent condition holds."""
+        if (
+            not self._is_valid_table_invite_id(invite.get("invite_id"))
+            or invite.get("invitee_uuid") != invitee_user.uuid
+        ):
+            return None
+        table = self._tables.get_table(str(invite.get("table_id", "")))
+        if not table or not table.game:
+            return None
+        host_name = str(invite.get("host_username", ""))
+        host_user = self._users.get(host_name)
+        if (
+            not host_user
+            or host_user.uuid != invite.get("host_uuid")
+            or table.host != host_name
+            or table.game_type != invite.get("game_type")
+            or self._table_invite_eligibility_error(
+                host_user,
+                table,
+                invitee_user,
+            )
+        ):
+            return None
+        return table
+
+    @staticmethod
+    def _is_valid_table_invite_id(invite_id: object) -> bool:
+        """Accept only canonical, fixed-size invitation generation tokens."""
+        return (
+            isinstance(invite_id, str)
+            and len(invite_id) == TABLE_INVITE_ID_BYTES * 2
+            and all(character in "0123456789abcdef" for character in invite_id)
+        )
+
+    @classmethod
+    def _table_invite_action_id(cls, decision: str, invite_id: str) -> str:
+        """Bind a consent action to one invitation generation."""
+        prefix = TABLE_INVITE_ACTION_PREFIXES.get(decision)
+        if not prefix or not cls._is_valid_table_invite_id(invite_id):
+            raise ValueError("Table invite actions require a decision and invite ID")
+        return f"{prefix}{invite_id}"
+
     def _get_invitable_friends(self, user: NetworkUser, table: "Table") -> list[str]:
         """Return friends who are online, idle (not in any table), and not already invited."""
         friend_uuids = self._db.get_friends(user.uuid)
         result = []
         for f_uuid in friend_uuids:
+            if self._db.has_block_between(user.uuid, f_uuid):
+                continue
             f_name = self._db.get_user_name_by_uuid(f_uuid)
             if not f_name:
                 continue
@@ -6392,7 +12539,7 @@ PlayAural Server
             if f_name in self._pending_invites:
                 continue  # already has a pending invite
             result.append(f_name)
-        return result
+        return sorted(result, key=username_key)
 
     def _get_host_invite_menu_items(self, user: NetworkUser, table: "Table") -> list[MenuItem]:
         """Build items for the invite friends menu."""
@@ -6449,15 +12596,6 @@ PlayAural Server
             user.speak_l("host-invite-friend-unavailable", buffer="system")
             self._nav_refresh(user, self._show_host_invite_menu, table)
             return
-        if invitee_name in self._pending_invites:
-            user.speak_l("host-invite-already-pending", buffer="system")
-            self._nav_refresh(user, self._show_host_invite_menu, table)
-            return
-        if self._tables.find_user_table(invitee_name):
-            user.speak_l("host-invite-friend-busy", buffer="system")
-            self._nav_refresh(user, self._show_host_invite_menu, table)
-            return
-
         sent = await self._send_table_invite(user, table, invitee_user)
         if sent:
             user.speak_l("host-invite-sent", buffer="system", player=invitee_name)
@@ -6466,10 +12604,53 @@ PlayAural Server
     async def _send_table_invite(
         self, host_user: NetworkUser, table: "Table", invitee_user: NetworkUser
     ) -> bool:
-        """Send a table invite and schedule its 30-second expiry."""
+        """Send a table invite and schedule its bounded expiry."""
         invitee_name = invitee_user.username
-        if invitee_name in self._pending_invites:
-            host_user.speak_l("host-invite-already-pending", buffer="system")
+        pending_invite = self._pending_invites.get(invitee_name)
+        if pending_invite:
+            current_invitee = self._users.get(invitee_name)
+            if (
+                current_invitee
+                and self._resolve_valid_pending_table_invite(
+                    current_invitee,
+                    pending_invite,
+                )
+            ):
+                host_user.speak_l("host-invite-already-pending", buffer="system")
+                return False
+            stale_invite_id = str(pending_invite.get("invite_id", ""))
+            self._cancel_matching_social_invites(
+                lambda current_name, invite: (
+                    current_name == invitee_name
+                    and str(invite.get("invite_id", "")) == stale_invite_id
+                )
+            )
+        eligibility_error = self._table_invite_eligibility_error(
+            host_user,
+            table,
+            invitee_user,
+        )
+        if eligibility_error:
+            host_user.speak_l(eligibility_error, buffer="system")
+            return False
+
+        rate_limit_rejection = self._table_interaction_rate_limiter.try_consume(
+            self._table_interaction_rate_limiter.invite_keys(
+                host_user.uuid,
+                invitee_user.uuid,
+            )
+        )
+        if rate_limit_rejection:
+            message_key = (
+                "host-invite-pair-cooldown"
+                if rate_limit_rejection.scope is TableInteractionScope.INVITE_PAIR
+                else "host-invite-rate-limited"
+            )
+            host_user.speak_l(
+                message_key,
+                buffer="system",
+                seconds=rate_limit_rejection.seconds,
+            )
             return False
 
         game_class = get_game_class(table.game_type)
@@ -6479,11 +12660,18 @@ PlayAural Server
             else table.game_type
         )
 
+        invite_id = secrets.token_hex(TABLE_INVITE_ID_BYTES)
         self._pending_invites[invitee_name] = {
+            "invite_id": invite_id,
             "table_id": table.table_id,
             "host_username": host_user.username,
+            "host_uuid": host_user.uuid,
+            "invitee_uuid": invitee_user.uuid,
+            "game_type": table.game_type,
             "game_name": game_name,
-            "task": asyncio.create_task(self._expire_invite(invitee_name, table.table_id)),
+            "task": asyncio.create_task(
+                self._expire_invite(invitee_name, invite_id)
+            ),
             "deferred": False,
         }
         if self._user_has_blocking_modal_state(invitee_name):
@@ -6494,6 +12682,7 @@ PlayAural Server
                 buffer="system",
                 host=host_user.username,
                 game=game_name,
+                **gender_localization_kwargs(host_user.gender, "host"),
             )
             return True
 
@@ -6507,6 +12696,19 @@ PlayAural Server
     ) -> None:
         """Display a pending table invite prompt, preserving its existing expiry timer."""
         invitee_name = invitee_user.username
+        invite_id = invite.get("invite_id")
+        if self._pending_invites.get(invitee_name) is not invite:
+            return
+        if (
+            not self._is_valid_table_invite_id(invite_id)
+            or not self._resolve_valid_pending_table_invite(invitee_user, invite)
+        ):
+            self._cancel_invite(invitee_name)
+            invitee_user.speak_l(
+                "table-invite-no-longer-available",
+                buffer="system",
+            )
+            return
         table_id = invite.get("table_id", "")
         host_username = invite.get("host_username", "")
         game_name = invite.get("game_name", "")
@@ -6515,36 +12717,44 @@ PlayAural Server
         self._user_states[invitee_name] = {
             "menu": "table_invite_prompt",
             "table_id": table_id,
+            "invite_id": invite_id,
             "prev_state": prev_state,
         }
 
-        invite_text = Localization.get(
-            invitee_user.locale,
-            "table-invite-received",
-            host=host_username,
-            game=game_name,
-        )
-        items = [
-            MenuItem(text=invite_text),  # Static info line; server ignores read-only activation.
-            MenuItem(text=Localization.get(invitee_user.locale, "invite-accept"), id="accept"),
-            MenuItem(text=Localization.get(invitee_user.locale, "invite-decline"), id="decline"),
-        ]
         invitee_user.play_sound(TABLE_INVITE_NOTIFICATION_SOUND)
-        invitee_user.speak_l(
-            "table-invite-received",
-            buffer="system",
-            host=host_username,
-            game=game_name,
-        )
-        invitee_user.show_menu(
+        show_confirmation_menu(
+            invitee_user,
             "table_invite_prompt",
-            items,
-            multiletter=False,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
+            prompt_key="table-invite-received",
+            prompt_kwargs={
+                "host": host_username,
+                "game": game_name,
+                **self._account_gender_localization_kwargs(
+                    host_username,
+                    "host",
+                ),
+            },
+            confirm_choice=ConfirmationChoice(
+                self._table_invite_action_id(
+                    "accept",
+                    invite_id,
+                ),
+                "invite-accept",
+            ),
+            cancel_choice=ConfirmationChoice(
+                self._table_invite_action_id(
+                    "decline",
+                    invite_id,
+                ),
+                "invite-decline",
+            ),
+            buffer="system",
         )
 
         if not invite.get("task"):
-            invite["task"] = asyncio.create_task(self._expire_invite(invitee_name, table_id))
+            invite["task"] = asyncio.create_task(
+                self._expire_invite(invitee_name, invite_id)
+            )
         invite["deferred"] = False
 
     def _maybe_show_deferred_table_invite(self, user: NetworkUser) -> bool:
@@ -6555,29 +12765,27 @@ PlayAural Server
         if self._user_has_blocking_modal_state(user.username):
             return False
 
-        table_id = invite.get("table_id", "")
-        table = self._tables.get_table(table_id)
-        if not table or not table.game or self._tables.find_user_table(user.username):
-            self._cancel_invite(user.username)
-            user.speak_l("table-invite-expired", buffer="system")
-            return True
-
         self._show_table_invite_prompt(user, invite)
         return True
 
-    async def _expire_invite(self, invitee_name: str, table_id: str) -> None:
-        """Auto-expire an invite after 30 seconds."""
+    async def _expire_invite(self, invitee_name: str, invite_id: str) -> None:
+        """Auto-expire an invite after the shared interactive timeout."""
         try:
-            await asyncio.sleep(30.0)
+            await asyncio.sleep(INTERACTIVE_TABLE_REQUEST_TIMEOUT_SECONDS)
             invite = self._pending_invites.get(invitee_name)
-            if not invite or invite.get("table_id") != table_id:
+            if not invite or invite.get("invite_id") != invite_id:
                 return
+            table_id = invite.get("table_id", "")
             self._pending_invites.pop(invitee_name, None)
             invitee_user = self._users.get(invitee_name)
             if not invitee_user:
                 return
             state = self._user_states.get(invitee_name, {})
-            if state.get("menu") == "table_invite_prompt" and state.get("table_id") == table_id:
+            if (
+                state.get("menu") == "table_invite_prompt"
+                and state.get("table_id") == table_id
+                and state.get("invite_id") == invite_id
+            ):
                 invitee_user.speak_l("table-invite-expired", buffer="system")
                 invitee_user.remove_menu("table_invite_prompt", send_packet=False)
                 prev_state = state.get("prev_state", {})
@@ -6587,10 +12795,18 @@ PlayAural Server
         except asyncio.CancelledError:
             pass
 
-    def _cancel_invite(self, invitee_name: str, *, table_id: str | None = None) -> None:
+    def _cancel_invite(
+        self,
+        invitee_name: str,
+        *,
+        table_id: str | None = None,
+        invite_id: str | None = None,
+    ) -> None:
         """Cancel a pending invite and stop its expiry task."""
         invite = self._pending_invites.get(invitee_name)
         if table_id is not None and invite and invite.get("table_id") != table_id:
+            return
+        if invite_id is not None and invite and invite.get("invite_id") != invite_id:
             return
         invite = self._pending_invites.pop(invitee_name, None)
         if invite:
@@ -6603,33 +12819,52 @@ PlayAural Server
     ) -> None:
         """Handle accept/decline of a table invite."""
         table_id = state.get("table_id")
+        invite_id = state.get("invite_id")
         prev_state = state.get("prev_state", {})
 
-        if selection_id not in ("accept", "decline"):
+        if not self._is_valid_table_invite_id(invite_id):
+            return
+        expected_accept = self._table_invite_action_id("accept", invite_id)
+        expected_decline = self._table_invite_action_id("decline", invite_id)
+        if selection_id == expected_accept:
+            decision = "accept"
+        elif selection_id == expected_decline:
+            decision = "decline"
+        else:
             return
 
         invite = self._pending_invites.get(user.username)
-        if not invite or invite.get("table_id") != table_id:
-            user.remove_menu("table_invite_prompt", send_packet=False)
-            self._restore_menu_from_state(user, prev_state)
+        if (
+            not invite
+            or invite.get("table_id") != table_id
+            or invite.get("invite_id") != invite_id
+        ):
+            current_state = self._user_states.get(user.username, {})
+            if (
+                current_state.get("menu") == "table_invite_prompt"
+                and current_state.get("table_id") == table_id
+                and current_state.get("invite_id") == invite_id
+            ):
+                user.remove_menu("table_invite_prompt", send_packet=False)
+                self._restore_menu_from_state(user, prev_state)
             return
 
-        self._cancel_invite(user.username, table_id=table_id)
+        table = self._resolve_valid_pending_table_invite(user, invite)
+        self._cancel_invite(
+            user.username,
+            table_id=table_id,
+            invite_id=invite_id,
+        )
         user.remove_menu("table_invite_prompt", send_packet=False)
 
-        table = self._tables.get_table(table_id)
-
-        if selection_id == "accept" and table and table.game:
-            user_record = self._db.get_user(user.username)
-            if user_record and table.is_banned(user_record.uuid):
-                user.speak_l("table-you-are-banned", buffer="system")
-                self._restore_menu_from_state(user, prev_state)
-                return
+        if decision == "accept" and table:
             # _auto_join_table sets _user_states itself, so just call it
             self._auto_join_table(user, table, table.game_type, allow_private_join=True)
         else:
-            if table and selection_id == "decline":
-                host_user = self._users.get(table.host)
+            if decision == "accept":
+                user.speak_l("table-invite-no-longer-available", buffer="system")
+            elif table:
+                host_user = self._users.get(str(invite.get("host_username", "")))
                 if host_user:
                     host_user.speak_l("host-invite-declined", buffer="system", player=user.username)
             self._restore_menu_from_state(user, prev_state)
@@ -6651,15 +12886,7 @@ PlayAural Server
         candidates = []
         if table.game:
             for row in self._table_member_rows(table):
-                player = row.get("player")
-                if (
-                    row["kind"] == "user"
-                    and player
-                    and not getattr(player, "is_bot", False)
-                    and not row["is_spectator"]
-                    and row["name"] != user.username
-                    and row.get("is_online")
-                ):
+                if self._is_host_transfer_candidate(user, table, row):
                     candidates.append(row["name"])
         if not candidates:
             items.append(MenuItem(text=Localization.get(locale, "host-pass-no-candidates"), id=""))
@@ -6691,15 +12918,14 @@ PlayAural Server
             user.speak_l("action-not-host", buffer="system")
             return False
 
-        target = table.game.get_player_by_name(new_host_name)
-        if (
-            target
-            and not target.is_bot
-            and not target.is_spectator
-            and self._is_table_member_online(new_host_name)
-        ):
+        row = self._resolve_table_member_target(table, "user", new_host_name)
+        if row and self._is_host_transfer_candidate(user, table, row):
             table.host = new_host_name
             table.game.host = new_host_name
+            self._cancel_player_substitution_requests_matching(
+                lambda _name, request: request.get("table_id") == table.table_id,
+                message_key="player-substitution-no-longer-available",
+            )
             table.game.broadcast_l("host-passed", buffer="system", player=new_host_name)
             table.game.refresh_menus()
             self.on_tables_changed()
@@ -6716,11 +12942,10 @@ PlayAural Server
         target = game.get_player_by_name(target_name)
         if target:
             return target
-        target_key = bot_name_key(target_name)
         for player in game.players:
             if (
                 getattr(player, "replaced_human", False)
-                and bot_name_key(getattr(player, "replaced_human_name", "")) == target_key
+                and getattr(player, "replaced_human_name", "") == target_name
             ):
                 return player
         return None
@@ -6751,8 +12976,14 @@ PlayAural Server
 
     # --- Kick / Kick-and-Ban ---
 
-    def _get_host_kick_menu_items(self, user: NetworkUser, table: "Table") -> list[MenuItem]:
-        """Build items for the kick menu (all human non-host players, including spectators)."""
+    def _get_host_kick_menu_items(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        *,
+        ban: bool,
+    ) -> list[MenuItem]:
+        """Build reversible-kick or permanent kick-and-ban candidates."""
         locale = user.locale
         spectator_suffix = Localization.get(locale, "table-spectator-suffix")
         items: list[MenuItem] = []
@@ -6770,6 +13001,11 @@ PlayAural Server
                 if row["kind"] != "user" or row["name"] == user.username:
                     continue
                 if not row.get("player"):
+                    continue
+                if not ban and not row.get("is_table_member"):
+                    # The account was already reversibly kicked. Its temporary
+                    # seat remains visible so the host can escalate to a ban,
+                    # but repeating the same kick would only create spam.
                     continue
                 if row.get("is_replaced_by_bot") or not row.get("is_online"):
                     label = Localization.get(
@@ -6796,7 +13032,7 @@ PlayAural Server
         if table.host != user.username:
             self._return_to_game(user, table)
             return
-        items = self._get_host_kick_menu_items(user, table)
+        items = self._get_host_kick_menu_items(user, table, ban=ban)
         menu_id = "host_kick_ban_menu" if ban else "host_kick_menu"
         user.show_menu(
             menu_id,
@@ -6818,7 +13054,7 @@ PlayAural Server
         *,
         is_ban: bool = False,
     ) -> bool:
-        """Kick or kick-and-ban a validated human table member."""
+        """Remove a live member or permanently release a reserved seat."""
         if not table or not table.game or table.host != user.username:
             user.speak_l("action-not-host", buffer="system")
             return False
@@ -6835,12 +13071,30 @@ PlayAural Server
             user.speak_l("host-kick-invalid-target", buffer="system")
             return False
 
+        target_account_id = str(getattr(target_player, "id", ""))
+        target_is_member = any(
+            member.username == target_name for member in table.members
+        )
+        if not target_account_id or (
+            is_replacement_takeover and not target_is_member and not is_ban
+        ):
+            # Reserved seats remain eligible only for permanent escalation.
+            # Reject a stale or forged repeat-kick action server-side instead
+            # of relying on the current menu having hidden it.
+            user.speak_l("host-kick-invalid-target", buffer="system")
+            return False
         if is_ban:
-            target_record = self._db.get_user(target_name)
-            if target_record:
-                table.ban_user(target_record.uuid)
+            # Bind moderation to the seat's immutable owner. Resolving by name
+            # here could ban a newly-created account if a stale reservation
+            # outlived deletion and the username was later reused.
+            table.ban_user(target_account_id)
 
         target_online_user = self._users.get(target_name)
+        if (
+            target_online_user is not None
+            and str(getattr(target_online_user, "uuid", "")) != target_account_id
+        ):
+            target_online_user = None
 
         kick_key = "host-kick-ban-broadcast" if is_ban else "host-kick-broadcast"
         table.game.broadcast_l(kick_key, buffer="system", player=target_name)
@@ -6851,35 +13105,52 @@ PlayAural Server
 
         if target_player.is_spectator:
             table.game.remove_spectator(target_player.id)
-            table.game.play_table_leave_sound(
+            table.game.play_table_kick_sound(
                 target_player,
                 is_bot=False,
                 is_spectator=True,
             )
-        elif is_replacement_takeover:
-            table.game.play_table_leave_sound(
-                target_player,
-                is_bot=False,
-                is_spectator=False,
-            )
-        elif table.game.status == "waiting":
-            table.game.remove_player(target_player.id)
-            table.game.play_table_leave_sound(
-                target_player,
-                is_bot=False,
-                is_spectator=False,
-            )
-        else:
-            if table.game._replace_with_bot(target_player):
-                table.game.play_table_leave_sound(
+        elif table.game.status == "playing":
+            if is_ban:
+                table.game.permanently_release_player_seat(target_player)
+                table.game.play_table_kick_sound(
                     target_player,
                     is_bot=False,
                     is_spectator=False,
                 )
+            elif is_replacement_takeover:
+                # A reversible kick removes table membership but retains the
+                # account-owned replacement and all seat context for reclaim.
+                table.game.play_table_kick_sound(
+                    target_player,
+                    is_bot=False,
+                    is_spectator=False,
+                )
+            elif table.game._replace_with_bot(target_player):
+                table.game.play_table_kick_sound(
+                    target_player,
+                    is_bot=False,
+                    is_spectator=False,
+                )
+        else:
+            table.game.remove_player(target_player.id)
+            table.game.play_table_kick_sound(
+                target_player,
+                is_bot=False,
+                is_spectator=False,
+            )
 
         table.remove_member(target_name)
+        if not target_is_member:
+            self._cancel_player_substitution_requests_for_table_user(
+                table.table_id,
+                target_name,
+            )
+        if is_ban and not table._destroyed:
+            # The departing account name no longer reserves a collision label.
+            table.game.ensure_bot_display_names()
 
-        if target_online_user:
+        if target_online_user and target_is_member:
             self._user_states.pop(target_name, None)
             self._show_main_menu(target_online_user)
 
@@ -6923,8 +13194,8 @@ PlayAural Server
         rows: list[dict[str, Any]] = []
         seen_users: set[str] = set()
         game = table.game
-        members_by_key = {
-            bot_name_key(member.username): member
+        members_by_name = {
+            member.username: member
             for member in table.members
         }
 
@@ -6932,26 +13203,40 @@ PlayAural Server
             for player in game.players:
                 replaced_human_name = getattr(player, "replaced_human_name", "")
                 replaced_member = (
-                    members_by_key.get(bot_name_key(replaced_human_name))
+                    members_by_name.get(replaced_human_name)
                     if replaced_human_name
                     else None
                 )
-                if getattr(player, "is_bot", False) and replaced_member:
-                    human_name = replaced_member.username
-                    seen_users.add(bot_name_key(human_name))
+                if getattr(player, "is_bot", False) and replaced_human_name:
+                    human_name = replaced_human_name
+                    seen_users.add(human_name)
                     rows.append(
                         {
                             "kind": "user",
                             "id": human_name,
                             "name": human_name,
+                            "account_id": player.id,
                             "is_bot": False,
-                            "is_spectator": replaced_member.is_spectator,
-                            "is_host": human_name == table.host,
-                            "is_online": self._is_table_member_online(human_name),
-                            "in_voice_chat": self._is_table_member_in_voice_chat(
-                                table,
-                                human_name,
+                            "is_spectator": bool(
+                                replaced_member and replaced_member.is_spectator
                             ),
+                            "is_host": human_name == table.host,
+                            "is_online": bool(
+                                replaced_member
+                                and self._is_table_member_online(
+                                    table,
+                                    human_name,
+                                    account_id=player.id,
+                                )
+                            ),
+                            "in_voice_chat": bool(
+                                replaced_member
+                                and self._is_table_member_in_voice_chat(
+                                    table,
+                                    human_name,
+                                )
+                            ),
+                            "is_table_member": replaced_member is not None,
                             "is_replaced_by_bot": True,
                             "replacement_bot_name": player.name,
                             "player": player,
@@ -6965,11 +13250,13 @@ PlayAural Server
                             "kind": "bot",
                             "id": player.id,
                             "name": player.name,
+                            "account_id": "",
                             "is_bot": True,
                             "is_spectator": False,
                             "is_host": False,
                             "is_online": True,
                             "in_voice_chat": False,
+                            "is_table_member": False,
                             "is_replaced_by_bot": False,
                             "replacement_bot_name": "",
                             "player": player,
@@ -6977,20 +13264,26 @@ PlayAural Server
                     )
                     continue
 
-                seen_users.add(bot_name_key(player.name))
+                seen_users.add(player.name)
                 rows.append(
                     {
                         "kind": "user",
                         "id": player.name,
                         "name": player.name,
+                        "account_id": player.id,
                         "is_bot": False,
                         "is_spectator": getattr(player, "is_spectator", False),
                         "is_host": player.name == table.host,
-                        "is_online": self._is_table_member_online(player.name),
+                        "is_online": self._is_table_member_online(
+                            table,
+                            player.name,
+                            account_id=player.id,
+                        ),
                         "in_voice_chat": self._is_table_member_in_voice_chat(
                             table,
                             player.name,
                         ),
+                        "is_table_member": player.name in members_by_name,
                         "is_replaced_by_bot": False,
                         "replacement_bot_name": "",
                         "player": player,
@@ -6998,21 +13291,32 @@ PlayAural Server
                 )
 
         for member in table.members:
-            if bot_name_key(member.username) in seen_users:
+            if member.username in seen_users:
                 continue
+            member_user = table.get_user(member.username)
+            # Fallback members have no serialized account identity.  Only an
+            # attached user can prove which account owns the row; resolving a
+            # detached row by username could target a newly recreated account.
+            account_id = str(getattr(member_user, "uuid", "") or "")
             rows.append(
                 {
                     "kind": "user",
                     "id": member.username,
                     "name": member.username,
+                    "account_id": account_id,
                     "is_bot": False,
                     "is_spectator": member.is_spectator,
                     "is_host": member.username == table.host,
-                    "is_online": self._is_table_member_online(member.username),
+                    "is_online": self._is_table_member_online(
+                        table,
+                        member.username,
+                        account_id=account_id,
+                    ),
                     "in_voice_chat": self._is_table_member_in_voice_chat(
                         table,
                         member.username,
                     ),
+                    "is_table_member": True,
                     "is_replaced_by_bot": False,
                     "replacement_bot_name": "",
                     "player": None,
@@ -7024,27 +13328,66 @@ PlayAural Server
                 bool(row.get("is_spectator")),
                 row["kind"] == "bot",
                 row["kind"] == "user" and not row.get("is_online", True),
-                row["name"].lower(),
+                username_key(row["name"]),
+                row["name"],
             )
         )
         return rows
 
-    def _is_table_member_online(self, username: str) -> bool:
-        """Return whether a human table member currently has a live server user."""
-        username_key = bot_name_key(username)
-        return any(bot_name_key(name) == username_key for name in self._users)
+    def _is_table_member_online(
+        self,
+        table: "Table",
+        username: str,
+        *,
+        account_id: str = "",
+    ) -> bool:
+        """Return whether this table has the account's authoritative live session."""
+        live_user = self._users.get(username)
+        if (
+            live_user is None
+            or table.get_user(username) is not live_user
+            or not getattr(live_user, "active", True)
+            or not any(member.username == username for member in table.members)
+        ):
+            return False
+        return not account_id or str(getattr(live_user, "uuid", "")) == account_id
+
+    def _is_host_transfer_candidate(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        row: dict[str, Any],
+    ) -> bool:
+        """Validate one current, seated account for table-host transfer."""
+        player = row.get("player")
+        account_id = str(row.get("account_id") or "")
+        return bool(
+            table.game
+            and table.host == user.username
+            and row.get("kind") == "user"
+            and row.get("name") != user.username
+            and row.get("is_table_member")
+            and not row.get("is_spectator")
+            and not row.get("is_replaced_by_bot")
+            and player
+            and account_id
+            and not getattr(player, "is_bot", False)
+            and str(getattr(player, "id", "")) == account_id
+            and self._is_table_member_online(
+                table,
+                str(row.get("name") or ""),
+                account_id=account_id,
+            )
+        )
 
     def _is_table_member_in_voice_chat(self, table: "Table", username: str) -> bool:
         """Return whether a human table member is in this table's voice chat."""
-        username_key = bot_name_key(username)
-        for presence_username, presence in self._voice_presence_by_user.items():
-            if bot_name_key(presence_username) != username_key:
-                continue
-            return (
-                presence.get("scope") == "table"
-                and presence.get("context_id") == table.table_id
-            )
-        return False
+        presence = self._voice_presence_by_user.get(username)
+        return bool(
+            presence
+            and presence.get("scope") == "table"
+            and presence.get("context_id") == table.table_id
+        )
 
     def _table_member_status_text(self, locale: str, row: dict[str, Any]) -> str:
         """Return all concurrent table statuses for one roster row."""
@@ -7058,16 +13401,6 @@ PlayAural Server
         else:
             statuses.append(Localization.get(locale, "table-member-status-player"))
         if row["kind"] == "user":
-            statuses.append(
-                Localization.get(
-                    locale,
-                    (
-                        "table-member-status-online"
-                        if row.get("is_online")
-                        else "table-member-status-offline"
-                    ),
-                )
-            )
             if row.get("in_voice_chat"):
                 statuses.append(
                     Localization.get(locale, "table-member-status-voice-chat")
@@ -7079,6 +13412,9 @@ PlayAural Server
                         locale,
                         "table-member-status-bot-takeover",
                         bot=replacement_bot,
+                        **self._account_gender_localization_kwargs(
+                            row["name"], "member"
+                        ),
                     )
                 )
         return Localization.format_list_and(locale, statuses)
@@ -7089,28 +13425,29 @@ PlayAural Server
         """Build the interactive table roster menu."""
         locale = user.locale
         rows = self._table_member_rows(table)
-        total = len(rows)
-        bot_count = sum(
-            1
-            for row in rows
-            if row["is_bot"] or row.get("is_replaced_by_bot")
-        )
-        real_count = total - bot_count
-        spectator_count = sum(1 for row in rows if row["is_spectator"])
-        active_count = total - spectator_count
+        categories = self._table_presence_categories(table, rows)
+        summary_segments = [
+            Localization.get(
+                locale,
+                f"table-summary-{category.replace('_', '-')}",
+                count=len(names),
+            )
+            for category, names in categories.items()
+            if names
+        ]
 
         items = [
             MenuItem(
                 text=Localization.get(
                     locale,
-                    "table-members-summary",
-                    total=total,
-                    real=real_count,
-                    bots=bot_count,
-                    active=active_count,
-                    spectators=spectator_count,
+                    "table-members-summary-compact",
+                    composition=self._format_table_composition(
+                        locale,
+                        summary_segments,
+                    ),
                 ),
                 id="table_members_summary",
+                read_only=True,
             )
         ]
 
@@ -7119,6 +13456,7 @@ PlayAural Server
                 MenuItem(
                     text=Localization.get(locale, "table-members-empty"),
                     id="table_members_empty",
+                    read_only=True,
                 )
             )
         else:
@@ -7126,7 +13464,7 @@ PlayAural Server
                 status = self._table_member_status_text(locale, row)
                 is_self = (
                     row["kind"] == "user"
-                    and row["name"].lower() == user.username.lower()
+                    and row["name"] == user.username
                 )
                 item_id = (
                     f"table_member_self_{row['id']}"
@@ -7197,37 +13535,74 @@ PlayAural Server
         return None
 
     def _get_table_member_action_items(
-        self, user: NetworkUser, table: "Table", row: dict[str, Any]
+        self,
+        user: NetworkUser,
+        table: "Table",
+        row: dict[str, Any],
+        *,
+        expected_account_id: str,
     ) -> list[MenuItem]:
         """Build actions for one table roster entry."""
         locale = user.locale
         items: list[MenuItem] = []
         target_name = row["name"]
-        is_self = target_name.lower() == user.username.lower()
+        is_self = target_name == user.username
         is_host = table.host == user.username
+        row_account_id = str(row.get("account_id") or "")
+        target_record = (
+            self._resolve_table_member_account(row)
+            if expected_account_id == row_account_id
+            else None
+        )
 
-        if is_host and not is_self:
+        if (
+            is_host
+            and not is_self
+            and (row["kind"] == "bot" or target_record)
+        ):
             if row["kind"] == "bot":
-                items.append(
-                    MenuItem(
-                        text=Localization.get(locale, "remove-bot"),
-                        id="table_remove_bot",
+                if table.game and table.game.status == "waiting":
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(locale, "remove-bot"),
+                            id="table_remove_bot",
+                        )
                     )
-                )
+                elif table.game and table.game.status == "playing":
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(
+                                locale,
+                                "player-substitution-offer-action",
+                            ),
+                            id="table_offer_substitution",
+                        )
+                    )
             elif not row["is_spectator"]:
-                if row.get("is_online") and not row.get("is_replaced_by_bot"):
+                if table.game and table.game.status == "playing":
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(
+                                locale,
+                                "player-substitution-offer-action",
+                            ),
+                            id="table_offer_substitution",
+                        )
+                    )
+                if self._is_host_transfer_candidate(user, table, row):
                     items.append(
                         MenuItem(
                             text=Localization.get(locale, "host-management-pass-host"),
                             id="table_pass_host",
                         )
                     )
-                items.append(
-                    MenuItem(
-                        text=Localization.get(locale, "host-management-kick"),
-                        id="table_kick",
+                if row.get("is_table_member"):
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(locale, "host-management-kick"),
+                            id="table_kick",
+                        )
                     )
-                )
                 items.append(
                     MenuItem(
                         text=Localization.get(locale, "host-management-kick-ban"),
@@ -7248,7 +13623,13 @@ PlayAural Server
                     )
                 )
 
-        if row["kind"] == "user" and not is_self:
+        if target_record and not is_self:
+            items.append(
+                MenuItem(
+                    text=Localization.get(locale, "voice-personal-settings-action"),
+                    id="personal_voice_settings",
+                )
+            )
             if self._find_current_friend_record(user, target_name):
                 items.extend(
                     item
@@ -7274,10 +13655,24 @@ PlayAural Server
                         player=target_name,
                     ),
                     id="table_member_no_actions",
+                    read_only=True,
                 )
             )
         items.append(MenuItem(text=Localization.get(locale, "back"), id="back"))
         return items
+
+    def _resolve_table_member_account(
+        self,
+        row: dict[str, Any],
+    ) -> UserRecord | None:
+        """Resolve a human roster row only while its account identity matches."""
+        if row.get("kind") != "user":
+            return None
+        account_id = str(row.get("account_id") or "")
+        target_record = self._db.get_user(str(row.get("name") or ""))
+        if not target_record or target_record.uuid != account_id:
+            return None
+        return target_record
 
     def _show_table_member_actions_menu(
         self,
@@ -7300,9 +13695,27 @@ PlayAural Server
             self._show_table_members_menu(user, table)
             return
 
+        current_state = self._user_states.get(user.username, {})
+        same_target = (
+            current_state.get("menu") == TABLE_MEMBER_ACTIONS_MENU
+            and current_state.get("table_id") == table.table_id
+            and current_state.get("target_kind") == target_kind
+            and current_state.get("target_id") == target_id
+        )
+        target_uuid = (
+            str(current_state.get("target_uuid") or "")
+            if same_target and "target_uuid" in current_state
+            else str(row.get("account_id") or "")
+        )
+
         user.show_menu(
             TABLE_MEMBER_ACTIONS_MENU,
-            self._get_table_member_action_items(user, table, row),
+            self._get_table_member_action_items(
+                user,
+                table,
+                row,
+                expected_account_id=target_uuid,
+            ),
             multiletter=True,
             escape_behavior=EscapeBehavior.SELECT_LAST,
         )
@@ -7311,7 +13724,319 @@ PlayAural Server
             "table_id": table.table_id,
             "target_kind": target_kind,
             "target_id": target_id,
+            "target_uuid": target_uuid,
         }
+
+    def _show_personal_voice_settings_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        target_uuid: str,
+        target_name: str,
+    ) -> None:
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or table.get_user(user.username) is not user
+            or not any(
+                member.username == user.username for member in table.members
+            )
+        ):
+            self._return_to_game(user, self._tables.get_table(table.table_id))
+            return
+        row = self._resolve_voice_table_member(table, target_uuid, target_name)
+        if not row or target_uuid == user.uuid:
+            user.speak_l("voice-member-left", buffer="system")
+            self._show_table_members_menu(user, table)
+            return
+        volume, muted = table.get_personal_voice_settings(user.uuid, target_uuid)
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "voice-personal-settings-summary",
+                    player=target_name,
+                    volume=volume,
+                    mute_status=Localization.get(
+                        user.locale,
+                        (
+                            "voice-personal-status-muted"
+                            if muted
+                            else "voice-personal-status-unmuted"
+                        ),
+                    ),
+                    connection_status=Localization.get(
+                        user.locale,
+                        (
+                            "voice-member-status-connected"
+                            if row.get("in_voice_chat")
+                            else "voice-member-status-not-connected"
+                        ),
+                    ),
+                ),
+                id="voice_personal_settings_summary",
+                read_only=True,
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    (
+                        "voice-personal-unmute-action"
+                        if muted
+                        else "voice-personal-mute-action"
+                    ),
+                    player=target_name,
+                ),
+                id="toggle_personal_voice_mute",
+            ),
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "voice-personal-volume-action",
+                    volume=volume,
+                ),
+                id="set_personal_voice_volume",
+            ),
+        ]
+        if muted or volume != VOICE_PERSONAL_VOLUME_DEFAULT:
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "voice-personal-reset-action",
+                    ),
+                    id="reset_personal_voice_settings",
+                )
+            )
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            PERSONAL_VOICE_SETTINGS_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+        )
+        self._user_states[user.username] = {
+            "menu": PERSONAL_VOICE_SETTINGS_MENU,
+            "table_id": table.table_id,
+            "target_uuid": target_uuid,
+            "target_name": target_name,
+        }
+
+    def _show_personal_voice_volume_menu(
+        self,
+        user: NetworkUser,
+        table: "Table",
+        target_uuid: str,
+        target_name: str,
+        *,
+        focus_current: bool = True,
+    ) -> None:
+        if (
+            self._tables.get_table(table.table_id) is not table
+            or table.get_user(user.username) is not user
+            or not any(
+                member.username == user.username for member in table.members
+            )
+            or not self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            )
+        ):
+            user.speak_l("voice-member-left", buffer="system")
+            self._show_table_members_menu(user, table)
+            return
+        current_volume, _muted = table.get_personal_voice_settings(
+            user.uuid,
+            target_uuid,
+        )
+        items = [
+            MenuItem(
+                text=Localization.get(
+                    user.locale,
+                    "voice-personal-volume-choice",
+                    volume=volume,
+                ),
+                id=f"{PERSONAL_VOICE_VOLUME_ACTION_PREFIX}{volume}",
+            )
+            for volume in personal_voice_volume_choices()
+        ]
+        items.append(MenuItem(text=Localization.get(user.locale, "back"), id="back"))
+        user.show_menu(
+            PERSONAL_VOICE_VOLUME_MENU,
+            items,
+            multiletter=True,
+            escape_behavior=EscapeBehavior.SELECT_LAST,
+            position=(
+                next(
+                    (
+                        index + 1
+                        for index, item in enumerate(items)
+                        if item.id
+                        == f"{PERSONAL_VOICE_VOLUME_ACTION_PREFIX}{current_volume}"
+                    ),
+                    None,
+                )
+                if focus_current
+                else None
+            ),
+        )
+        self._user_states[user.username] = {
+            "menu": PERSONAL_VOICE_VOLUME_MENU,
+            "table_id": table.table_id,
+            "target_uuid": target_uuid,
+            "target_name": target_name,
+        }
+
+    def _validate_personal_voice_target(
+        self,
+        user: NetworkUser,
+        state: dict,
+    ) -> tuple["Table | None", str, str]:
+        table = self._tables.get_table(state.get("table_id"))
+        target_uuid = str(state.get("target_uuid") or "")
+        target_name = str(state.get("target_name") or "")
+        if (
+            not table
+            or table.get_user(user.username) is not user
+            or not any(
+                member.username == user.username for member in table.members
+            )
+            or target_uuid == user.uuid
+            or not self._resolve_voice_table_member(
+                table,
+                target_uuid,
+                target_name,
+            )
+        ):
+            return table, "", ""
+        return table, target_uuid, target_name
+
+    async def _handle_personal_voice_settings_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        table, target_uuid, target_name = self._validate_personal_voice_target(
+            user,
+            state,
+        )
+        if not table or not target_uuid:
+            user.speak_l("voice-member-left", buffer="system")
+            self._return_to_game(user, table)
+            return
+        if selection_id == "set_personal_voice_volume":
+            self._nav_push(
+                user,
+                self._show_personal_voice_volume_menu,
+                table,
+                target_uuid,
+                target_name,
+            )
+            return
+        if selection_id not in {
+            "toggle_personal_voice_mute",
+            "reset_personal_voice_settings",
+        }:
+            return
+        announcement_key = "voice-personal-reset"
+        async with self._table_voice_settings_lock_for(table.table_id):
+            table, target_uuid, target_name = self._validate_personal_voice_target(
+                user,
+                state,
+            )
+            if not table or not target_uuid:
+                user.speak_l("voice-member-left", buffer="system")
+                self._return_to_game(user, table)
+                return
+            if selection_id == "toggle_personal_voice_mute":
+                _volume, muted = table.get_personal_voice_settings(
+                    user.uuid,
+                    target_uuid,
+                )
+                if not table.set_personal_voice_muted(
+                    user.uuid,
+                    target_uuid,
+                    not muted,
+                ):
+                    user.speak_l("voice-settings-limit-reached", buffer="system")
+                    return
+                announcement_key = (
+                    "voice-personal-muted"
+                    if not muted
+                    else "voice-personal-unmuted"
+                )
+            elif not table.reset_personal_voice_settings(user.uuid, target_uuid):
+                user.speak_l("voice-settings-limit-reached", buffer="system")
+                return
+        user.speak_l(
+            announcement_key,
+            buffer="system",
+            player=target_name,
+        )
+        await self._send_voice_settings(user, table)
+        self._nav_refresh(
+            user,
+            self._show_personal_voice_settings_menu,
+            table,
+            target_uuid,
+            target_name,
+        )
+
+    async def _handle_personal_voice_volume_selection(
+        self,
+        user: NetworkUser,
+        selection_id: str,
+        state: dict,
+    ) -> None:
+        if selection_id == "back":
+            self._nav_back(user)
+            return
+        if not selection_id.startswith(PERSONAL_VOICE_VOLUME_ACTION_PREFIX):
+            return
+        table, target_uuid, target_name = self._validate_personal_voice_target(
+            user,
+            state,
+        )
+        if not table or not target_uuid:
+            user.speak_l("voice-member-left", buffer="system")
+            self._return_to_game(user, table)
+            return
+        try:
+            raw_volume = int(selection_id[len(PERSONAL_VOICE_VOLUME_ACTION_PREFIX):])
+        except ValueError:
+            return
+        volume = normalize_personal_voice_volume(raw_volume)
+        if volume is None:
+            user.speak_l("voice-settings-invalid", buffer="system")
+            return
+        async with self._table_voice_settings_lock_for(table.table_id):
+            table, target_uuid, target_name = self._validate_personal_voice_target(
+                user,
+                state,
+            )
+            if not table or not target_uuid:
+                user.speak_l("voice-member-left", buffer="system")
+                self._return_to_game(user, table)
+                return
+            if not table.set_personal_voice_volume(
+                user.uuid,
+                target_uuid,
+                volume,
+            ):
+                user.speak_l("voice-settings-invalid", buffer="system")
+                return
+        await self._send_voice_settings(user, table)
+        user.speak_l(
+            "voice-personal-volume-set",
+            buffer="system",
+            player=target_name,
+            volume=volume,
+        )
+        self._nav_back(user)
 
     async def _handle_table_members_selection(
         self, user: NetworkUser, selection_id: str, state: dict
@@ -7344,7 +14069,7 @@ PlayAural Server
         else:
             return
 
-        if target_kind == "user" and target_id.lower() == user.username.lower():
+        if target_kind == "user" and target_id == user.username:
             self._nav_refresh(user, self._show_table_members_menu, table)
             return
 
@@ -7415,6 +14140,22 @@ PlayAural Server
             return
 
         target_name = row["name"]
+        target_record = self._resolve_table_member_account(row)
+        target_uuid = str(state.get("target_uuid") or "")
+        if row["kind"] == "user" and (
+            not target_record
+            or not target_uuid
+            or target_record.uuid != target_uuid
+        ):
+            user.speak_l("user-account-unavailable", buffer="system")
+            self._nav_refresh(
+                user,
+                self._show_table_member_actions_menu,
+                table,
+                target_kind,
+                target_id,
+            )
+            return
 
         if selection_id == "table_pass_host":
             changed = False
@@ -7440,6 +14181,11 @@ PlayAural Server
                     target_kind,
                     target_id,
                 )
+            elif (
+                self._user_states.get(user.username, {}).get("menu")
+                == TABLE_MEMBER_ACTIONS_MENU
+            ):
+                self._nav_back(user)
         elif selection_id == "table_kick_ban":
             changed = self._perform_host_kick(user, table, target_name, is_ban=True)
             if not changed:
@@ -7450,6 +14196,11 @@ PlayAural Server
                     target_kind,
                     target_id,
                 )
+            elif (
+                self._user_states.get(user.username, {}).get("menu")
+                == TABLE_MEMBER_ACTIONS_MENU
+            ):
+                self._nav_back(user)
         elif selection_id == "table_remove_bot":
             changed = self._perform_remove_table_bot(user, table, target_id)
             if not changed:
@@ -7460,31 +14211,17 @@ PlayAural Server
                     target_kind,
                     target_id,
                 )
-        elif selection_id == "view_profile" and row["kind"] == "user":
-            self._nav_push(user, self._show_public_profile, target_name)
-        elif selection_id == "send_friend_request" and row["kind"] == "user":
-            target_record = self._db.get_user(target_name)
-            if not target_record:
-                user.speak_l("unknown-player", buffer="system")
-            else:
-                self._send_friend_request_to_record(user, target_record)
-            self._nav_refresh(
-                user,
-                self._show_table_member_actions_menu,
-                table,
-                target_kind,
-                target_id,
-            )
-        elif selection_id == "send_pm" and row["kind"] == "user":
-            user.show_editbox(
-                "send_pm_input",
-                Localization.get(user.locale, "enter-pm-message", username=target_name),
-                multiline=True,
-                max_length=500,
-            )
-            self._enter_input_state(user, "send_pm_input", target_username=target_name)
-        elif selection_id == "join_table" and row["kind"] == "user":
-            if not self._get_current_friend_record(user, target_name):
+        elif selection_id == "table_offer_substitution":
+            seat = row.get("player")
+            if (
+                table.host != user.username
+                or not seat
+                or not any(
+                    candidate is seat
+                    for candidate in self._substitutable_player_seats(table)
+                )
+            ):
+                user.speak_l("player-substitution-seat-unavailable", buffer="system")
                 self._nav_refresh(
                     user,
                     self._show_table_member_actions_menu,
@@ -7493,7 +14230,90 @@ PlayAural Server
                     target_id,
                 )
                 return
-            target_table = self._tables.find_user_table(target_name)
+            self._nav_push(
+                user,
+                self._show_host_substitution_spectator_menu,
+                table,
+                seat.id,
+            )
+        elif selection_id == "view_profile" and target_record:
+            self._nav_push(
+                user,
+                self._show_public_profile,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+        elif selection_id == "personal_voice_settings" and target_record:
+            self._nav_push(
+                user,
+                self._show_personal_voice_settings_menu,
+                table,
+                target_record.uuid,
+                target_record.username,
+            )
+        elif selection_id == "send_friend_request" and target_record:
+            self._send_friend_request_to_record(user, target_record)
+            self._nav_refresh(
+                user,
+                self._show_table_member_actions_menu,
+                table,
+                target_kind,
+                target_id,
+            )
+        elif selection_id == "send_pm" and target_record:
+            user.show_editbox(
+                "send_pm_input",
+                Localization.get(
+                    user.locale,
+                    "enter-pm-message",
+                    username=target_record.username,
+                ),
+                multiline=True,
+                max_length=MAX_CHAT_MESSAGE_LENGTH,
+            )
+            self._enter_input_state(
+                user,
+                "send_pm_input",
+                target_username=target_record.username,
+                target_uuid=target_uuid,
+            )
+        elif selection_id == "block" and target_record:
+            self._nav_push(
+                user,
+                self._show_user_block_confirm_menu,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+        elif selection_id == "report" and target_record:
+            if not self._open_user_report(
+                user,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            ):
+                self._nav_refresh(
+                    user,
+                    self._show_table_member_actions_menu,
+                    table,
+                    target_kind,
+                    target_id,
+                )
+        elif selection_id == "unblock" and target_record:
+            self._perform_unblock_user(
+                user,
+                target_record.username,
+                expected_uuid=target_record.uuid,
+            )
+        elif selection_id == "join_table" and target_record:
+            if not self._get_current_friend_record(user, target_record.username):
+                self._nav_refresh(
+                    user,
+                    self._show_table_member_actions_menu,
+                    table,
+                    target_kind,
+                    target_id,
+                )
+                return
+            target_table = self._tables.find_user_table(target_record.username)
             if not target_table:
                 user.speak_l("table-not-exists", buffer="system")
                 self._nav_refresh(
@@ -7515,8 +14335,10 @@ PlayAural Server
                     target_id,
                 )
                 return
-            user_is_member = any(m.username == user.username for m in target_table.members)
-            if target_table.is_private and not user_is_member:
+            if (
+                target_table.is_private
+                and not self._has_private_table_access(user, target_table)
+            ):
                 user.speak_l("table-private-invite-only", buffer="system")
                 self._nav_refresh(
                     user,
@@ -7527,8 +14349,8 @@ PlayAural Server
                 )
                 return
             self._auto_join_table(user, target_table, target_table.game_type)
-        elif selection_id == "remove_friend" and row["kind"] == "user":
-            if not self._get_current_friend_record(user, target_name):
+        elif selection_id == "remove_friend" and target_record:
+            if not self._get_current_friend_record(user, target_record.username):
                 self._nav_refresh(
                     user,
                     self._show_table_member_actions_menu,
@@ -7537,102 +14359,11 @@ PlayAural Server
                     target_id,
                 )
                 return
-            self._nav_push(user, self._show_friend_remove_confirm_menu, target_name)
-
-    async def _handle_join_selection(
-        self, user: NetworkUser, selection_id: str, state: dict
-    ) -> None:
-        """Handle join menu selection."""
-        table_id = state.get("table_id")
-        table = self._tables.get_table(table_id)
-
-        if not table or not table.game:
-            user.speak_l("table-not-exists", buffer="system")
-            self._return_from_join_menu(user, state)
-            return
-
-        # Ban check (table-scoped)
-        user_record = self._db.get_user(user.username)
-        if user_record and table.is_banned(user_record.uuid):
-            user.speak_l("table-you-are-banned", buffer="system")
-            self._return_from_join_menu(user, state)
-            return
-
-        game = table.game
-
-        if selection_id == "join_player":
-            # Check if game is already in progress
-            if game.status == "playing":
-                # Look for a player with matching UUID that is now a bot
-                matching_player = self._find_reclaimable_bot_player(game, user)
-
-                if matching_player:
-                    self._reclaim_bot_replaced_slot(
-                        user,
-                        table,
-                        matching_player,
-                        message_key="player-took-over",
-                        sound_name="join.ogg",
-                    )
-                    return
-                else:
-                    if self._table_name_conflicts(user, table):
-                        user.speak_l("table-name-already-used", buffer="system")
-                        self._return_from_join_menu(user, state)
-                        return
-                    # No matching player - join as spectator instead
-                    if not table.add_member(user.username, user, as_spectator=True):
-                        user.speak_l("table-name-already-used", buffer="system")
-                        self._return_from_join_menu(user, state)
-                        return
-                    joined_player = game.add_spectator(user.username, user)
-                    user.speak_l("spectator-joined", buffer="system", host=table.host)
-                    game.broadcast_l("now-spectating", buffer="system", player=user.username)
-                    game.play_table_join_sound(joined_player, is_spectator=True)
-                    game.refresh_menus()
-                    self._set_in_game_state(user, table_id)
-                    return
-
-            active_players_count = sum(1 for p in game.players if not p.is_spectator)
-            if active_players_count >= game.get_max_players():
-                user.speak_l("table-full", buffer="system")
-                self._return_from_join_menu(user, state)
-                return
-
-            if self._table_name_conflicts(user, table):
-                user.speak_l("table-name-already-used", buffer="system")
-                self._return_from_join_menu(user, state)
-                return
-
-            # Add player to game
-            if not table.add_member(user.username, user, as_spectator=False):
-                user.speak_l("table-name-already-used", buffer="system")
-                self._return_from_join_menu(user, state)
-                return
-            joined_player = game.add_player(user.username, user)
-            game.broadcast_l("table-joined", buffer="system", player=user.username)
-            game.play_table_join_sound(joined_player, is_spectator=False)
-            game.refresh_menus()
-            self._set_in_game_state(user, table_id)
-
-        elif selection_id == "join_spectator":
-            if self._table_name_conflicts(user, table):
-                user.speak_l("table-name-already-used", buffer="system")
-                self._return_from_join_menu(user, state)
-                return
-            if not table.add_member(user.username, user, as_spectator=True):
-                user.speak_l("table-name-already-used", buffer="system")
-                self._return_from_join_menu(user, state)
-                return
-            joined_player = game.add_spectator(user.username, user)
-            user.speak_l("spectator-joined", buffer="system", host=table.host)
-            game.broadcast_l("now-spectating", buffer="system", player=user.username)
-            game.play_table_join_sound(joined_player, is_spectator=True)
-            game.refresh_menus()
-            self._set_in_game_state(user, table_id)
-
-        elif selection_id == "back":
-            self._return_from_join_menu(user, state)
+            self._nav_push(
+                user,
+                self._show_friend_remove_confirm_menu,
+                target_record.username,
+            )
 
     async def _handle_saved_tables_selection(
         self, user: NetworkUser, selection_id: str, state: dict
@@ -7656,7 +14387,7 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_saved_tables_menu,
@@ -7678,8 +14409,10 @@ PlayAural Server
         if selection_id == "restore":
             await self._restore_saved_table(user, save_id)
         elif selection_id == "delete":
-            self._db.delete_saved_table(save_id)
-            user.speak_l("saved-table-deleted", buffer="system")
+            if self._db.delete_saved_table(save_id, username=user.username):
+                user.speak_l("saved-table-deleted", buffer="system")
+            else:
+                user.speak_l("table-not-exists", buffer="system")
             self._nav_back(user)
         elif selection_id == "back":
             self._nav_back(user)
@@ -7687,7 +14420,7 @@ PlayAural Server
     async def _restore_saved_table(self, user: NetworkUser, save_id: int) -> None:
         """Restore a saved table."""
 
-        record = self._db.get_saved_table(save_id)
+        record = self._db.get_saved_table(save_id, username=user.username)
         if not record:
             user.speak_l("table-not-exists", buffer="system")
             self._nav_back(user)
@@ -7700,94 +14433,265 @@ PlayAural Server
             self._nav_back(user)
             return
 
-        # Parse members from saved state
-        members_data = json.loads(record.members_json)
-        human_players = [m for m in members_data if not m.get("is_bot", False)]
+        table = None
+        try:
+            table_state = Table.deserialize_saved_state(record.table_state_json)
+            members_data = json.loads(record.members_json)
+            if not isinstance(members_data, list) or not members_data:
+                raise ValueError("saved table has no member list")
 
-        # Check all human players are available
-        missing_players = []
-        for member in human_players:
-            member_username = member.get("username")
-            if member_username not in self._users:
-                missing_players.append(member_username)
-            else:
-                # Check they're not already in a table
-                existing_table = self._tables.find_user_table(member_username)
-                if existing_table:
-                    missing_players.append(member_username)
+            # Validate and rebuild all serialized game state before exposing a
+            # replacement table or moving any participant into it.
+            game = game_class.from_json(record.game_json)
+            players_to_keep = []
+            spectator_ids = []
+            for player in game.players:
+                if getattr(player, "is_spectator", False):
+                    spectator_ids.append(player.id)
+                else:
+                    players_to_keep.append(player)
+            game.players = players_to_keep
+            for spectator_id in spectator_ids:
+                game._users.pop(spectator_id, None)
+            game.rebuild_runtime_state()
 
-        if missing_players:
-            user.speak_l("missing-players", buffer="system", players=", ".join(missing_players))
+            resolved_members: list[tuple[Any, str, bool]] = []
+            resolved_player_ids: set[str] = set()
+            for member in members_data:
+                if not isinstance(member, dict):
+                    raise ValueError("saved table contains an invalid member")
+                serialized_name = member.get("username")
+                if not isinstance(serialized_name, str) or not serialized_name:
+                    raise ValueError("saved table member has no username")
+                is_bot = member.get("is_bot", False)
+                if not isinstance(is_bot, bool):
+                    raise ValueError("saved table member has an invalid bot flag")
+                replaced_human = bool(member.get("replaced_human", False))
+                human_name = (
+                    member.get("replaced_human_name")
+                    if replaced_human
+                    else (None if is_bot else serialized_name)
+                )
+                if human_name is not None and (
+                    not isinstance(human_name, str) or not human_name
+                ):
+                    raise ValueError("replaced human has no account name")
+
+                player_id = member.get("player_id", "")
+                player = game.get_player_by_id(player_id) if player_id else None
+                if not player:
+                    player = game.get_player_by_name(serialized_name)
+                if not player or getattr(player, "is_spectator", False):
+                    raise ValueError("saved member has no active game player")
+                normalized_player_id = str(player.id)
+                if normalized_player_id in resolved_player_ids:
+                    raise ValueError("saved table contains a duplicate player")
+                resolved_player_ids.add(normalized_player_id)
+                resolved_members.append(
+                    (player, human_name or serialized_name, human_name is None)
+                )
+
+            active_player_ids = {str(player.id) for player in game.players}
+            if resolved_player_ids != active_player_ids:
+                raise ValueError("saved member and player rosters do not match")
+        except Exception:
+            logging.getLogger("playaural").warning(
+                "Rejected invalid saved table %s for game %s",
+                save_id,
+                record.game_type,
+                exc_info=True,
+            )
+            user.speak_l("saved-table-invalid", buffer="system")
             self._nav_back(user)
             return
 
-        # All players available - create table and restore game
-        table = self._tables.create_table(record.game_type, user.username, user)
-
-        # Load game from JSON and rebuild runtime state
-        game = game_class.from_json(record.game_json)
-
-        # Strip spectators from the game's internal state so they don't block the restore
-        # Note: Depending on the game's Player model, is_spectator might be an attribute.
-        players_to_keep = []
-        spectator_ids = []
-        for player in game.players:
-            if getattr(player, "is_spectator", False):
-                spectator_ids.append(player.id)
-            else:
-                players_to_keep.append(player)
-        game.players = players_to_keep
-        # Also clean up any users dictionaries or references if the base game engine uses them
-        for spec_id in spectator_ids:
-            game._users.pop(spec_id, None)
-
-        game.rebuild_runtime_state()
-        table.game = game
-        game._table = table  # Enable game to call table.destroy()
-
-        # Update host to the restorer
-        game.host = user.username
-
-        # Attach users and transfer all human players
-        # NOTE: We must attach users by player.id (UUID), not by username.
-        # The deserialized game has player objects with their original IDs.
-        for member in members_data:
-            member_username = member.get("username")
-            is_bot = member.get("is_bot", False)
-            player_id = member.get("player_id", "")
-
-            # Prefer the serialized player ID. Older saves did not include it,
-            # so fall back to the historical display-name lookup.
-            player = game.get_player_by_id(player_id) if player_id else None
-            if not player:
-                player = game.get_player_by_name(member_username)
-            if not player:
-                continue
-
+        # Resolve persistent account identities before checking live
+        # availability. This makes an actionable block error take precedence
+        # even when the affected participant is currently offline.
+        human_accounts: list[tuple[Any, Any]] = []
+        missing_accounts: list[str] = []
+        for player, participant_name, is_bot in resolved_members:
             if is_bot:
-                # Recreate bot with the player's original ID
-                bot_user = Bot(player.name, uuid=player.id)
-                game.attach_user(player.id, bot_user)
-            else:
-                # Attach human user by player ID
-                member_user = self._users.get(member_username)
-                if member_user:
-                    table.add_member(member_username, member_user, as_spectator=False)
-                    game.attach_user(player.id, member_user)
-                    self._set_in_game_state(member_user, table.table_id)
+                continue
+            participant_record = self._db.get_user(participant_name)
+            if not participant_record:
+                missing_accounts.append(participant_name)
+                continue
+            if str(player.id) != participant_record.uuid:
+                user.speak_l("saved-table-invalid", buffer="system")
+                self._nav_back(user)
+                return
+            human_accounts.append((player, participant_record))
 
-        # Setup keybinds (runtime only, not serialized)
-        # Action sets are already restored from serialization
-        game.setup_keybinds()
+        if not any(account.uuid == user.uuid for _, account in human_accounts):
+            user.speak_l("saved-table-invalid", buffer="system")
+            self._nav_back(user)
+            return
 
-        # Rebuild menus for all players
-        game.refresh_menus()
+        banned_uuids = table_state.get("_banned_uuids", set())
+        if any(account.uuid in banned_uuids for _, account in human_accounts):
+            user.speak_l("saved-table-invalid", buffer="system")
+            self._nav_back(user)
+            return
 
-        # Notify all players
-        game.broadcast_l("table-restored", buffer="system")
+        # A manual restore creates a new table hosted by the restorer and
+        # automatically admits every former human player. Unlike reconnecting
+        # to a live reserved seat, that must respect the current social
+        # admission boundary.
+        socially_blocked_ids = self._db.get_socially_blocked_ids(user.uuid)
+        blocked_by_user_ids = set(self._db.get_blocked_users(user.uuid))
+        blocked_by_user = [
+            account.username
+            for _, account in human_accounts
+            if account.uuid != user.uuid
+            and account.uuid in blocked_by_user_ids
+        ]
+        otherwise_unavailable = [
+            account.username
+            for _, account in human_accounts
+            if account.uuid != user.uuid
+            and account.uuid in socially_blocked_ids
+            and account.uuid not in blocked_by_user_ids
+        ]
+        if blocked_by_user and otherwise_unavailable:
+            user.speak_l(
+                "saved-table-social-blocked-mixed",
+                buffer="system",
+                blocked=Localization.format_list_and(user.locale, blocked_by_user),
+                unavailable=Localization.format_list_and(
+                    user.locale,
+                    otherwise_unavailable,
+                ),
+            )
+            self._nav_back(user)
+            return
+        if blocked_by_user:
+            user.speak_l(
+                "saved-table-blocked-by-you",
+                buffer="system",
+                players=Localization.format_list_and(user.locale, blocked_by_user),
+            )
+            self._nav_back(user)
+            return
+        if otherwise_unavailable:
+            user.speak_l(
+                "saved-table-social-blocked",
+                buffer="system",
+                players=Localization.format_list_and(
+                    user.locale,
+                    otherwise_unavailable,
+                ),
+            )
+            self._nav_back(user)
+            return
+
+        human_entries: list[tuple[Any, NetworkUser]] = []
+        missing_players = list(missing_accounts)
+        for player, account in human_accounts:
+            participant = self._users.get(account.username)
+            if (
+                not participant
+                or participant.uuid != account.uuid
+                or self._tables.find_user_table(account.username)
+            ):
+                missing_players.append(account.username)
+                continue
+            human_entries.append((player, participant))
+
+        if missing_players:
+            user.speak_l(
+                "missing-players",
+                buffer="system",
+                players=Localization.format_list_and(user.locale, missing_players),
+            )
+            self._nav_back(user)
+            return
+
+        try:
+            # Every risky persisted-data operation has succeeded. Only now
+            # expose the new table and transfer its participants.
+            table = self._tables.create_table(
+                record.game_type,
+                user.username,
+                user,
+                saved_state=table_state,
+            )
+            table.game = game
+            game._table = table
+            game.host = user.username
+            game.ensure_bot_display_names(user.locale)
+
+            human_users_by_id = {
+                str(player.id): participant
+                for player, participant in human_entries
+            }
+            reclaimed_slots: list[tuple[str, str]] = []
+            for player, _participant_name, is_bot in resolved_members:
+                if is_bot:
+                    game.attach_user(
+                        player.id,
+                        Bot(player.name, uuid=player.id),
+                    )
+                    continue
+
+                participant = human_users_by_id[str(player.id)]
+                replacement_bot_name = (
+                    player.name
+                    if getattr(player, "is_bot", False)
+                    or getattr(player, "replaced_human", False)
+                    else ""
+                )
+                player.is_bot = False
+                player.bot_name_base = ""
+                player.replaced_human = False
+                player.name = participant.username
+                player.replaced_human_name = ""
+                player.replacement_bot_name = ""
+                player.bot_pending_action = None
+                player.bot_think_ticks = 0
+                if not table.add_member(
+                    participant.username,
+                    participant,
+                    as_spectator=False,
+                ):
+                    raise ValueError("saved human name conflicts with the roster")
+                # Stop menu/lobby music before attach_user() replays the
+                # restored game's authoritative audio layers. Reversing these
+                # calls immediately silences the replayed game music.
+                self._prepare_user_for_table_audio(participant)
+                game.attach_user(player.id, participant)
+                if (
+                    replacement_bot_name
+                    and replacement_bot_name != participant.username
+                ):
+                    reclaimed_slots.append(
+                        (replacement_bot_name, participant.username)
+                    )
+
+            game.setup_keybinds()
+            for _, participant in human_entries:
+                self._set_in_game_state(participant, table.table_id)
+            for bot_name, human_name in reclaimed_slots:
+                game._on_replacement_slot_reclaimed(bot_name, human_name)
+            game.ensure_bot_display_names(user.locale)
+            game.refresh_menus()
+            game.broadcast_l("table-restored", buffer="system")
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Failed to activate saved table %s for game %s",
+                save_id,
+                record.game_type,
+            )
+            if table:
+                self._tables.remove_table(table.table_id)
+            for _, participant in human_entries:
+                self._show_main_menu(participant)
+            user.speak_l("saved-table-invalid", buffer="system")
+            self._nav_back(user)
+            return
 
         # Delete the saved table now that it's been restored
-        self._db.delete_saved_table(save_id)
+        self._db.delete_saved_table(save_id, username=user.username)
 
     def _game_has_leaderboards(self, game_class) -> bool:
         """Return whether a game exposes any public leaderboard type."""
@@ -7886,6 +14790,7 @@ PlayAural Server
                 MenuItem(
                     text=Localization.get(user.locale, "leaderboard-no-data"),
                     id="no_data",
+                    read_only=True,
                 )
             )
 
@@ -7987,12 +14892,21 @@ PlayAural Server
         """Show win leaders leaderboard."""
 
         # Fetch top wins from pre-calculated stats avoiding N+1 queries
-        top_wins = self._db.get_top_wins_with_losses(game_type, limit=10)
+        top_wins = self._db.get_top_wins_with_losses(
+            game_type,
+            limit=PUBLIC_LEADERBOARD_LIMIT,
+        )
 
         items = []
 
         if not top_wins:
-            items.append(MenuItem(text=Localization.get(user.locale, "leaderboard-no-data"), id="no_data"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "leaderboard-no-data"),
+                    id="no_data",
+                    read_only=True,
+                )
+            )
 
         for rank, (player_id, player_name, wins, losses) in enumerate(top_wins, 1):
             total = wins + losses
@@ -8009,6 +14923,7 @@ PlayAural Server
                         percentage=int(percentage),
                     ),
                     id=f"entry_{rank}",
+                    read_only=True,
                 )
             )
 
@@ -8033,7 +14948,7 @@ PlayAural Server
         """Show skill rating leaderboard."""
 
         rating_helper = RatingHelper(self._db, game_type)
-        ratings = rating_helper.get_leaderboard(limit=10)
+        ratings = rating_helper.get_leaderboard(limit=PUBLIC_LEADERBOARD_LIMIT)
 
         items = []
 
@@ -8042,6 +14957,7 @@ PlayAural Server
                 MenuItem(
                     text=Localization.get(user.locale, "leaderboard-no-ratings"),
                     id="no_data",
+                    read_only=True,
                 )
             )
         else:
@@ -8053,11 +14969,10 @@ PlayAural Server
                             "leaderboard-rating-entry",
                             rank=rank,
                             player=player_name,
-                            rating=round(rating.ordinal),
-                            mu=round(rating.mu, 1),
-                            sigma=round(rating.sigma, 1),
+                            rating=round(rating.skill_score),
                         ),
                         id=f"entry_{rank}",
+                        read_only=True,
                     )
                 )
 
@@ -8080,12 +14995,22 @@ PlayAural Server
         self, user: NetworkUser, game_type: str, game_name: str
     ) -> None:
         """Show total score leaderboard."""
-        top_scores = self._db.get_top_player_game_stats(game_type, "total_score", limit=10)
+        top_scores = self._db.get_top_player_game_stats(
+            game_type,
+            "total_score",
+            limit=PUBLIC_LEADERBOARD_LIMIT,
+        )
 
         items = []
 
         if not top_scores:
-            items.append(MenuItem(text=Localization.get(user.locale, "leaderboard-no-data"), id="no_data"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "leaderboard-no-data"),
+                    id="no_data",
+                    read_only=True,
+                )
+            )
 
         for rank, (player_id, player_name, total) in enumerate(top_scores, 1):
             items.append(
@@ -8098,6 +15023,7 @@ PlayAural Server
                         value=int(total),
                     ),
                     id=f"entry_{rank}",
+                    read_only=True,
                 )
             )
 
@@ -8120,12 +15046,22 @@ PlayAural Server
         self, user: NetworkUser, game_type: str, game_name: str
     ) -> None:
         """Show high score leaderboard."""
-        top_scores = self._db.get_top_player_game_stats(game_type, "high_score", limit=10)
+        top_scores = self._db.get_top_player_game_stats(
+            game_type,
+            "high_score",
+            limit=PUBLIC_LEADERBOARD_LIMIT,
+        )
 
         items = []
 
         if not top_scores:
-            items.append(MenuItem(text=Localization.get(user.locale, "leaderboard-no-data"), id="no_data"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "leaderboard-no-data"),
+                    id="no_data",
+                    read_only=True,
+                )
+            )
 
         for rank, (player_id, player_name, high) in enumerate(top_scores, 1):
             items.append(
@@ -8138,6 +15074,7 @@ PlayAural Server
                         value=int(high),
                     ),
                     id=f"entry_{rank}",
+                    read_only=True,
                 )
             )
 
@@ -8160,12 +15097,22 @@ PlayAural Server
         self, user: NetworkUser, game_type: str, game_name: str
     ) -> None:
         """Show games played leaderboard."""
-        top_games = self._db.get_top_player_game_stats(game_type, "games_played", limit=10)
+        top_games = self._db.get_top_player_game_stats(
+            game_type,
+            "games_played",
+            limit=PUBLIC_LEADERBOARD_LIMIT,
+        )
 
         items = []
 
         if not top_games:
-            items.append(MenuItem(text=Localization.get(user.locale, "leaderboard-no-data"), id="no_data"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "leaderboard-no-data"),
+                    id="no_data",
+                    read_only=True,
+                )
+            )
 
         for rank, (player_id, player_name, count) in enumerate(top_games, 1):
             items.append(
@@ -8178,6 +15125,7 @@ PlayAural Server
                         value=int(count),
                     ),
                     id=f"entry_{rank}",
+                    read_only=True,
                 )
             )
 
@@ -8195,31 +15143,6 @@ PlayAural Server
             "game_name": game_name,
             "leaderboard_selection_id": "type_games_played",
         }
-
-    def _extract_value_from_path(
-        self, data: dict, path: str, player_id: str, player_name: str
-    ) -> float | None:
-        """Extract a value from custom_data using a dot-separated path.
-
-        Supports {player_id} and {player_name} placeholders in path.
-        """
-        # Replace placeholders
-        resolved_path = path.replace("{player_id}", player_id)
-        resolved_path = resolved_path.replace("{player_name}", player_name)
-
-        # Navigate the path
-        parts = resolved_path.split(".")
-        current = data
-        for part in parts:
-            if isinstance(current, dict) and part in current:
-                current = current[part]
-            else:
-                return None
-
-        # Convert to float if possible
-        if isinstance(current, (int, float)):
-            return float(current)
-        return None
 
     def _show_custom_leaderboard(
         self,
@@ -8258,22 +15181,39 @@ PlayAural Server
                 if total_denom > 0:
                     value = total_num / total_denom
                     player_scores.append((player_id, player_name, value))
-            player_scores.sort(key=lambda x: (-x[2], x[1].lower(), x[0]))
-            player_scores = player_scores[:10]  # Apply limit for ratio stats
+            player_scores.sort(
+                key=lambda entry: (
+                    -entry[2],
+                    username_key(entry[1]),
+                    entry[1],
+                    entry[0],
+                )
+            )
+            player_scores = player_scores[:PUBLIC_LEADERBOARD_LIMIT]
         else:
             # Simple stat
             if aggregate == "max":
                 stat_key = f"custom_{lb_id}_high"
             else:
                 stat_key = f"custom_{lb_id}"
-            player_scores = self._db.get_top_player_game_stats(game_type, stat_key, limit=10)
+            player_scores = self._db.get_top_player_game_stats(
+                game_type,
+                stat_key,
+                limit=PUBLIC_LEADERBOARD_LIMIT,
+            )
 
         # Build menu items
         items = []
         entry_key = f"leaderboard-{format_key}-entry"
 
         if not player_scores:
-            items.append(MenuItem(text=Localization.get(user.locale, "leaderboard-no-data"), id="no_data"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "leaderboard-no-data"),
+                    id="no_data",
+                    read_only=True,
+                )
+            )
 
         for rank, (player_id, name, value) in enumerate(player_scores, 1):
             display_value = round(value, decimals) if decimals > 0 else int(value)
@@ -8287,6 +15227,7 @@ PlayAural Server
                         value=display_value,
                     ),
                     id=f"entry_{rank}",
+                    read_only=True,
                 )
             )
 
@@ -8411,37 +15352,98 @@ PlayAural Server
 
             supported_types = game_class.get_supported_leaderboards()
 
-            items.append(MenuItem(text=Localization.get(user.locale, "my-stats-games-played", value=games_played), id="games_played"))
+            items.append(
+                MenuItem(
+                    text=Localization.get(
+                        user.locale,
+                        "my-stats-games-played",
+                        value=games_played,
+                    ),
+                    id="games_played",
+                    read_only=True,
+                )
+            )
             if "wins" in supported_types:
-                items.append(MenuItem(text=Localization.get(user.locale, "my-stats-wins", value=wins), id="wins"))
-                items.append(MenuItem(text=Localization.get(user.locale, "my-stats-losses", value=losses), id="losses"))
-                items.append(MenuItem(text=Localization.get(user.locale, "my-stats-winrate", value=winrate), id="winrate"))
+                items.extend(
+                    [
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "my-stats-wins", value=wins
+                            ),
+                            id="wins",
+                            read_only=True,
+                        ),
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "my-stats-losses", value=losses
+                            ),
+                            id="losses",
+                            read_only=True,
+                        ),
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale,
+                                "my-stats-winrate",
+                                value=winrate,
+                            ),
+                            id="winrate",
+                            read_only=True,
+                        ),
+                    ]
+                )
 
             # Score stats (if applicable)
-            if total_score > 0 and "total_score" in supported_types:
-                items.append(MenuItem(text=Localization.get(user.locale, "my-stats-total-score", value=total_score), id="total_score"))
-            if high_score > 0 and "high_score" in supported_types:
-                items.append(MenuItem(text=Localization.get(user.locale, "my-stats-high-score", value=high_score), id="high_score"))
+            if "total_score" in stats and "total_score" in supported_types:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "my-stats-total-score",
+                            value=total_score,
+                        ),
+                        id="total_score",
+                        read_only=True,
+                    )
+                )
+            if "high_score" in stats and "high_score" in supported_types:
+                items.append(
+                    MenuItem(
+                        text=Localization.get(
+                            user.locale,
+                            "my-stats-high-score",
+                            value=high_score,
+                        ),
+                        id="high_score",
+                        read_only=True,
+                    )
+                )
 
             # Skill rating
             if "rating" in supported_types:
                 rating_helper = RatingHelper(self._db, game_type)
-                rating = rating_helper.get_rating(user.uuid)
-                if rating.mu != 25.0 or rating.sigma != 25.0 / 3:  # Non-default rating
+                rating = rating_helper.get_existing_rating(user.uuid)
+                if rating is not None:
                     items.append(
                         MenuItem(
                             text=Localization.get(
                                 user.locale,
                                 "my-stats-rating",
-                                value=round(rating.ordinal),
-                                mu=round(rating.mu, 1),
-                                sigma=round(rating.sigma, 1),
+                                value=round(rating.skill_score),
                             ),
                             id="rating",
+                            read_only=True,
                         )
                     )
                 else:
-                    items.append(MenuItem(text=Localization.get(user.locale, "my-stats-no-rating"), id="no_rating"))
+                    items.append(
+                        MenuItem(
+                            text=Localization.get(
+                                user.locale, "my-stats-no-rating"
+                            ),
+                            id="no_rating",
+                            read_only=True,
+                        )
+                    )
 
             # Game-specific stats from custom leaderboard configs
             self._add_custom_stats(user, game_class, stats, items)
@@ -8509,12 +15511,22 @@ PlayAural Server
                 # Try game-specific key first, fall back to generic
                 text = Localization.get(user.locale, loc_key, value=formatted_value)
                 if text == loc_key:
-                    # Key not found, use leaderboard type name
                     type_key = f"leaderboard-type-{lb_id.replace('_', '-')}"
                     type_name = Localization.get(user.locale, type_key)
-                    text = f"{type_name}: {formatted_value}"
+                    text = Localization.get(
+                        user.locale,
+                        "my-stats-custom",
+                        name=type_name,
+                        value=formatted_value,
+                    )
 
-                items.append(MenuItem(text=text, id=f"custom_{lb_id}"))
+                items.append(
+                    MenuItem(
+                        text=text,
+                        id=f"custom_{lb_id}",
+                        read_only=True,
+                    )
+                )
 
     async def _handle_my_stats_selection(
         self, user: NetworkUser, selection_id: str, state: dict
@@ -8536,30 +15548,31 @@ PlayAural Server
 
     def on_table_destroy(self, table) -> None:
         """Handle table destruction. Called by TableManager."""
+        interaction_limiter = getattr(
+            self,
+            "_table_interaction_rate_limiter",
+            None,
+        )
+        if interaction_limiter:
+            interaction_limiter.remove_table(table.table_id)
+        self._cancel_matching_social_invites(
+            lambda _name, invite: invite.get("table_id") == table.table_id,
+            message_key="table-invite-no-longer-available",
+        )
+        self._cancel_player_substitution_requests_matching(
+            lambda _name, request: request.get("table_id") == table.table_id,
+            message_key="player-substitution-no-longer-available",
+        )
+        for member in list(table.members):
+            self._schedule_voice_context_close(
+                member.username,
+                message_key="voice-status-left-table",
+                scope="table",
+                context_id=table.table_id,
+                table=table,
+            )
         if not table.game:
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop:
-            for member in list(table.members):
-                player_user = self._users.get(member.username)
-                if player_user:
-                    loop.create_task(
-                        self._send_voice_context_closed(
-                            player_user,
-                            scope="table",
-                            context_id=table.table_id,
-                        )
-                    )
-                loop.create_task(
-                    self._clear_voice_presence(
-                        member.username,
-                        "voice-status-left-table",
-                        table=table,
-                    )
-                )
         # Return all human players to main menu
         for player in table.game.players:
             if not player.is_bot:
@@ -8567,7 +15580,29 @@ PlayAural Server
                 if player_user:
                     self._show_main_menu(player_user)
 
-    def on_game_result(self, result) -> None:
+    def on_table_game_reset(self, table: "Table") -> None:
+        """Cancel runtime consent tied to the game instance being replaced."""
+        self._cancel_player_substitution_requests_matching(
+            lambda _name, request: request.get("table_id") == table.table_id,
+            message_key="player-substitution-no-longer-available",
+        )
+
+    def on_table_game_transition(self, table: "Table") -> None:
+        """Retire consent bound to the activity that just left this table."""
+        self.on_table_game_reset(table)
+        # An invitation names a specific game. Silently carrying it into a
+        # different one would change the invitee's consent after the fact.
+        self._cancel_matching_social_invites(
+            lambda _name, invite: invite.get("table_id") == table.table_id,
+            message_key="table-invite-no-longer-available",
+        )
+
+    def on_game_result(
+        self,
+        result,
+        *,
+        rating_updates: dict[str, tuple[float, float]] | None = None,
+    ) -> None:
         """Handle game result persistence. Called by Table when a game finishes."""
         if not isinstance(result, GameResult):
             return
@@ -8582,6 +15617,7 @@ PlayAural Server
                 for p in result.player_results
             ],
             custom_data=result.custom_data,
+            rating_updates=rating_updates,
         )
 
     def on_table_save(self, table, username: str) -> None:
@@ -8631,6 +15667,7 @@ PlayAural Server
             game_type=table.game_type,
             game_json=game_json,
             members_json=members_json,
+            table_state_json=table.serialize_saved_state(),
         )
 
         # Broadcast save message and destroy the table
@@ -8655,28 +15692,6 @@ PlayAural Server
             )
             state = self._user_states.get(username, {})
 
-        if user and current_menu in self.GLOBAL_SYSTEM_MENUS:
-            key = (packet.get("key") or "").lower()
-            menu_item_id = packet.get("menu_item_id")
-            packet_menu = packet.get("menu_id")
-            if key == "space" and menu_item_id and (
-                not packet_menu or packet_menu == current_menu
-            ):
-                # Menu-row descriptions are explicit metadata on the active
-                # item.  Game preference rows still use their declarative
-                # preference metadata so generic Back/reset rows stay silent.
-                if self._speak_menu_item_description(
-                    user, current_menu, menu_item_id
-                ):
-                    return
-                if (
-                    current_menu in ("pref_category_menu", "pref_detail_menu")
-                    and self._speak_pref_description(
-                        user, current_menu, menu_item_id
-                    )
-                ):
-                    return
-
         if current_menu not in self.GLOBAL_SYSTEM_MENUS:
             table = self._tables.find_user_table(username)
             if table and table.game and user:
@@ -8693,6 +15708,60 @@ PlayAural Server
                     if game_user is not user:
                         table.remove_member(username)
                         self._show_main_menu(user)
+
+    async def _handle_menu_description(
+        self,
+        client: ClientConnection,
+        packet: dict,
+    ) -> None:
+        """Speak help for the exact focused row in the currently visible menu.
+
+        This is a semantic UI request rather than a gameplay keybind.  Keeping
+        it on its own packet means a client's help key or gesture can never
+        trigger a game action, even while a match is active.
+        """
+        username = client.username
+        if not username:
+            return
+        user = self._users.get(username)
+        if not user:
+            return
+
+        menu_id = packet.get("menu_id")
+        menu_item_id = packet.get("menu_item_id")
+        if (
+            not isinstance(menu_id, str)
+            or not menu_id
+            or not isinstance(menu_item_id, str)
+            or not menu_item_id
+        ):
+            return
+
+        state = self._user_states.get(username, {})
+        current_menu = self._recover_gameplay_menu_desync(
+            user,
+            state.get("menu"),
+            packet,
+        )
+
+        # Global menus are authoritative in _user_states.  Gameplay menus are
+        # rendered by the game, so NetworkUser's last packet identifies the
+        # one surface that is actually visible.  Both checks reject stale or
+        # forged requests without exposing help from a hidden menu.
+        visible_menu_id = getattr(user, "_last_menu_packet_id", None)
+        if isinstance(user, NetworkUser) and menu_id != visible_menu_id:
+            return
+        if current_menu in self.GLOBAL_SYSTEM_MENUS:
+            if menu_id != current_menu:
+                return
+        else:
+            table = self._tables.find_user_table(username)
+            if not table or not table.game:
+                return
+            if isinstance(visible_menu_id, str) and menu_id != visible_menu_id:
+                return
+
+        self._speak_menu_item_description(user, menu_id, menu_item_id)
 
     async def _handle_editbox(self, client: ClientConnection, packet: dict) -> None:
         """Handle editbox submission."""
@@ -8732,7 +15801,7 @@ PlayAural Server
 
         # Handle system menu input
         if user:
-            if packet.get("cancelled") or packet.get("cancel"):
+            if packet.get("cancelled"):
                 if user_state.get("_transient"):
                     self._cancel_input_state(user, user_state)
                 return
@@ -8747,7 +15816,7 @@ PlayAural Server
 
             # Profile inputs
             menu_id = user_state.get("menu")
-            value = packet.get("text", packet.get("value", ""))
+            value = packet.get("text", "")
 
             if menu_id == "email_input":
                 value = value.strip()
@@ -8846,19 +15915,19 @@ PlayAural Server
                 return
 
             elif menu_id == "send_friend_request_input":
-                value = value.strip()
+                value = str(value or "").strip()
                 if not value:
                      self._restore_input_parent(user, user_state)
                      return
 
-                if value.lower() == user.username.lower():
-                     user.speak_l("friend-error-self", buffer="system")
+                resolution = self._db.resolve_user(value)
+                if resolution.ambiguous:
+                     user.speak_l("username-ambiguous", buffer="system", username=value)
                      self._restore_input_parent(user, user_state)
                      return
-
-                target_record = self._db.get_user(value)
+                target_record = resolution.user
                 if not target_record:
-                     user.speak_l("unknown-player", buffer="system")
+                     user.speak_l("unknown-user", buffer="system")
                      self._restore_input_parent(user, user_state)
                      return
 
@@ -8867,41 +15936,327 @@ PlayAural Server
                 self._restore_input_parent(user, user_state)
                 return
 
+            elif menu_id == "block_user_input":
+                value = str(value or "").strip()
+                if not value:
+                    self._restore_input_parent(user, user_state)
+                    return
+                resolution = self._db.resolve_user(value)
+                if resolution.ambiguous:
+                    user.speak_l(
+                        "username-ambiguous",
+                        buffer="system",
+                        username=value,
+                    )
+                    self._restore_input_parent(user, user_state)
+                    return
+                target_record = resolution.user
+                if not target_record:
+                    user.speak_l("unknown-user", buffer="system")
+                    self._restore_input_parent(user, user_state)
+                    return
+                if target_record.uuid == user.uuid:
+                    user.speak_l("block-error-self", buffer="system")
+                    self._restore_input_parent(user, user_state)
+                    return
+                if self._db.has_blocked(user.uuid, target_record.uuid):
+                    user.speak_l(
+                        "block-already-active",
+                        buffer="system",
+                        username=target_record.username,
+                    )
+                    self._restore_input_parent(user, user_state)
+                    return
+                self._nav_push_from_input(
+                    user,
+                    self._show_user_block_confirm_menu,
+                    target_record.username,
+                    fallback_parent={
+                        "menu": "friends_hub_menu",
+                        "_last_selection_id": "block_user",
+                    },
+                )
+                return
+
+            elif menu_id == "report_user_input":
+                value = str(value or "").strip()
+                if not value:
+                    self._restore_input_parent(user, user_state)
+                    return
+                resolution = self._db.resolve_user(value)
+                if resolution.ambiguous:
+                    user.speak_l(
+                        "username-ambiguous",
+                        buffer="system",
+                        username=value,
+                    )
+                    self._restore_input_parent(user, user_state)
+                    return
+                target_record = resolution.user
+                if not target_record:
+                    user.speak_l("unknown-user", buffer="system")
+                    self._restore_input_parent(user, user_state)
+                    return
+                if target_record.uuid == user.uuid:
+                    user.speak_l("report-error-self", buffer="system")
+                    self._restore_input_parent(user, user_state)
+                    return
+                self._nav_push_from_input(
+                    user,
+                    self._show_user_report_reason_menu,
+                    target_record.uuid,
+                    fallback_parent={
+                        "menu": "friends_hub_menu",
+                        "_last_selection_id": "report_user",
+                    },
+                )
+                return
+
             elif menu_id == "send_pm_input":
                 target_username = user_state.get("target_username")
-                value = value.strip()
-                if value and target_username:
-                    await self._deliver_private_message(user, target_username, value)
+                target_uuid = str(user_state.get("target_uuid") or "")
+                value = str(value or "").strip()
+                if len(value) > MAX_CHAT_MESSAGE_LENGTH:
+                    user.speak_l(
+                        "chat-message-too-long",
+                        buffer="system",
+                        limit=MAX_CHAT_MESSAGE_LENGTH,
+                    )
+                elif not value:
+                    user.speak_l("pm-error-message-required", buffer="system")
+                elif not normalize_chat_content(value):
+                    user.speak_l("chat-invalid-message", buffer="system")
+                elif (
+                    target_username
+                    and self._check_chat_send_permission(
+                        user,
+                        value,
+                        scope="direct",
+                    )
+                ):
+                    await self._deliver_private_message(
+                        user,
+                        target_username,
+                        value,
+                        expected_uuid=target_uuid,
+                    )
 
                 self._restore_input_parent(user, user_state)
                 return
 
-    async def _deliver_private_message(self, sender: NetworkUser, target_username: str, message: str) -> None:
-        """Deliver a private message after validating friendship and online status."""
-        target_user = self._users.get(target_username)
+    async def _deliver_private_message(
+        self,
+        sender: NetworkUser,
+        target_username: str,
+        message: str,
+        *,
+        expected_uuid: str = "",
+    ) -> None:
+        """Deliver a bounded private message across an allowed social relationship."""
+        if not isinstance(message, str):
+            sender.speak_l("chat-invalid-message", buffer="system")
+            return
+        message = message.strip()
+        if not message:
+            sender.speak_l("pm-error-message-required", buffer="system")
+            return
+        if len(message) > MAX_CHAT_MESSAGE_LENGTH:
+            sender.speak_l(
+                "chat-message-too-long",
+                buffer="system",
+                limit=MAX_CHAT_MESSAGE_LENGTH,
+            )
+            return
+        if not normalize_chat_content(message):
+            sender.speak_l("chat-invalid-message", buffer="system")
+            return
 
-        # 1. Online Check
-        if not target_user or not target_user.approved:
-            sender.speak_l("pm-error-offline", buffer="system", username=target_username)
+        resolution = self._db.resolve_user(target_username)
+        if resolution.ambiguous:
+            sender.speak_l(
+                "username-ambiguous",
+                buffer="system",
+                username=normalize_username(target_username),
+            )
             sender.play_sound("accounterror.ogg")
             return
 
-        # 2. Friend Check
+        target_record = resolution.user
+        if expected_uuid and (
+            not target_record or target_record.uuid != expected_uuid
+        ):
+            sender.speak_l("user-account-unavailable", buffer="system")
+            sender.play_sound("accounterror.ogg")
+            return
+        canonical_username = (
+            target_record.username
+            if target_record
+            else normalize_username(target_username)
+        )
+        target_user = self._users.get(canonical_username)
+
+        if not target_record:
+            sender.speak_l(
+                "pm-error-offline",
+                buffer="system",
+                username=canonical_username,
+            )
+            sender.play_sound("accounterror.ogg")
+            return
+
+        is_self = target_record.uuid == sender.uuid
+        if is_self:
+            sender.speak_l("pm-error-self", buffer="system")
+            sender.play_sound("accounterror.ogg")
+            return
+
+        if self._db.has_block_between(
+            sender.uuid,
+            target_record.uuid,
+        ):
+            sender.speak_l("pm-error-blocked", buffer="system")
+            sender.play_sound("accounterror.ogg")
+            return
+
+        if not target_user or not target_user.approved:
+            sender.speak_l(
+                "pm-error-offline",
+                buffer="system",
+                username=canonical_username,
+            )
+            sender.play_sound("accounterror.ogg")
+            return
+
         friend_uuids = self._db.get_friends(sender.uuid)
-        if target_user.uuid not in friend_uuids:
+        if target_record.uuid not in friend_uuids:
             sender.speak_l("pm-error-not-friends", buffer="system")
             sender.play_sound("accounterror.ogg")
             return
 
-        # 3. Delivery
-        # Receiver
-        target_user.speak_l("pm-received", buffer="chat", username=sender.username, message=message)
-        target_user.play_sound("pm.ogg")
+        target_user.speak_l(
+            "pm-received",
+            buffer="private",
+            username=sender.username,
+            message=message,
+        )
+        target_user.play_sound("pm.ogg", buffer="private")
 
-        # Sender FTL confirmation
-        sender.speak_l("pm-sent-content", buffer="chat", username=target_username, message=message)
-        sender.play_sound("pm.ogg")
+        sender.speak_l(
+            "pm-sent-content",
+            buffer="private",
+            username=target_user.username,
+            message=message,
+        )
+        sender.play_sound("pm.ogg", buffer="private")
 
+    def _submit_automated_spam_report(
+        self,
+        user: NetworkUser,
+        message: str,
+        rejection: ChatRateLimitRejection,
+    ) -> None:
+        """Persist a deduplicated, review-only System report for repeated spam."""
+        if rejection.scope == "direct" or not rejection.report_recommended:
+            return
+        evidence = AutomatedSpamEvidence(
+            scope=rejection.scope,
+            detection_kind=rejection.kind,
+            incident_count=rejection.incident_count,
+            rejected_attempt_count=rejection.rejected_attempt_count,
+            accepted_message_count=rejection.accepted_message_count,
+            observation_window_seconds=int(
+                self._chat_rate_limiter.INCIDENT_WINDOW_SECONDS
+            ),
+            sample_message=message,
+        )
+        channel_code = (
+            normalize_global_chat_channel(user.preferences.global_chat_channel)
+            if rejection.scope == "global"
+            else None
+        )
+        try:
+            result = self._db.submit_automated_spam_report(
+                reported_uuid=user.uuid,
+                reported_username=user.username,
+                evidence=evidence,
+                channel_code=channel_code,
+            )
+        except Exception:
+            logging.getLogger("playaural").exception(
+                "Failed to persist automated spam report",
+                extra={"username": user.username, "scope": rejection.scope},
+            )
+            self._chat_rate_limiter.suppress_report(
+                user.uuid,
+                rejection.scope,
+                self._chat_rate_limiter.REPORT_FAILURE_RETRY_SECONDS,
+            )
+            return
+
+        suppression_seconds = (
+            AUTOMATED_SPAM_REPORT_COOLDOWN_SECONDS
+            if result.outcome == "created"
+            else result.retry_after_seconds
+        )
+        self._chat_rate_limiter.suppress_report(
+            user.uuid,
+            rejection.scope,
+            suppression_seconds,
+        )
+        if result.outcome == "created" and result.report_id is not None:
+            self._notify_new_moderation_report(
+                result.report_id,
+                user.username,
+            )
+
+    def _check_chat_send_permission(
+        self,
+        user: NetworkUser,
+        message: str,
+        *,
+        scope: ChatScope,
+    ) -> bool:
+        """Apply persistent moderation and scope-specific runtime throttling."""
+        username = user.username
+        active_mute = self._db.get_active_mute(username)
+        if active_mute:
+            if not active_mute.expires_at:
+                user.speak_l("muted-permanent", buffer="system")
+                return False
+            remaining = (
+                datetime.fromisoformat(active_mute.expires_at) - datetime.now()
+            ).total_seconds()
+            if remaining > 0:
+                if remaining < 60:
+                    user.speak_l(
+                        "muted-remaining-seconds",
+                        buffer="system",
+                        seconds=str(math.ceil(remaining)),
+                    )
+                else:
+                    user.speak_l(
+                        "muted-remaining-minutes",
+                        buffer="system",
+                        minutes=str(math.ceil(remaining / 60)),
+                    )
+                return False
+            self._db.unmute_user(username)
+
+        allowed, rejection = self._chat_rate_limiter.try_consume(
+            user.uuid,
+            message,
+            scope=scope,
+        )
+        if allowed:
+            return True
+
+        if rejection and rejection.kind == "repeated_message":
+            user.speak_l("chat-repeated-message", buffer="system")
+        else:
+            user.speak_l("chat-rate-limited", buffer="system")
+        if rejection:
+            self._submit_automated_spam_report(user, message, rejection)
+        return False
 
     async def _handle_chat(self, client: ClientConnection, packet: dict) -> None:
         """Handle chat message."""
@@ -8913,122 +16268,139 @@ PlayAural Server
         if not user:
             return
 
-        # Check admin mute (persistent, stored in DB)
-        active_mute = self._db.get_active_mute(username)
-        if active_mute:
-            if active_mute.expires_at:
-                remaining = (datetime.fromisoformat(active_mute.expires_at) - datetime.now()).total_seconds()
-                if remaining > 0:
-                    if remaining < 60:
-                        user.speak_l("muted-remaining-seconds", buffer="system", seconds=str(int(remaining) + 1))
-                    else:
-                        user.speak_l("muted-remaining-minutes", buffer="system", minutes=str(int(remaining // 60) + 1))
-                    return
-                else:
-                    self._db.unmute_user(username)
-            else:
-                user.speak_l("muted-permanent", buffer="system")
-                return
-
-        # Check auto-mute and rate limit (in-memory token bucket)
-        allowed, reason = self._chat_rate_limiter.try_consume(username)
-        if not allowed:
-            if reason and reason.startswith("__auto_muted:"):
-                remaining = int(reason.split(":")[1])
-                if remaining < 60:
-                    user.speak_l("auto-muted-seconds", buffer="system", seconds=str(remaining))
-                else:
-                    user.speak_l("auto-muted-minutes", buffer="system", minutes=str(remaining // 60 + 1))
-            elif reason and reason.startswith("__auto_muted_seconds:"):
-                duration = reason.split(":")[1]
-                user.speak_l("auto-muted-applied-seconds", buffer="system", seconds=duration)
-            elif reason and reason.startswith("__auto_muted_minutes:"):
-                duration = reason.split(":")[1]
-                user.speak_l("auto-muted-applied-minutes", buffer="system", minutes=duration)
-            else:
-                user.speak_l("chat-rate-limited", buffer="system")
-
-            # Notify admins if severe spam threshold reached
-            if self._chat_rate_limiter.should_notify_admins(username):
-                self._chat_rate_limiter.mark_admin_notified(username)
-                for u in self._users.values():
-                    if u.trust_level >= 2 and u.username != username:
-                        u.speak_l("admin-spam-alert", buffer="system", username=username)
-
-            return
-
         convo = packet.get("convo", "local")
         message = packet.get("message", "")
-
-        # Handle Private Message chat command
-        if message.startswith("@"):
-            text_after_at = message[1:]
-
-            # Longest matching prefix algorithm for usernames containing spaces
-            longest_match_name = ""
-
-            # Search through all known usernames (both online and offline friends)
-            # Since users might message an offline friend and we want to correctly identify the target
-            user = self._users.get(username)
-            if user:
-                friend_uuids = self._db.get_friends(user.uuid)
-                potential_targets = [self._db.get_user_name_by_uuid(f_uuid) for f_uuid in friend_uuids]
-                potential_targets = [t for t in potential_targets if t] # Filter out None
-
-                # Add all currently online users to the pool
-                potential_targets.extend(self._get_online_usernames())
-
-                for target in set(potential_targets):
-                    if text_after_at.lower().startswith(target.lower()):
-                        next_char_idx = len(target)
-                        # Ensure the match ends at a word boundary (space or end of string)
-                        if next_char_idx == len(text_after_at) or text_after_at[next_char_idx] == " ":
-                            if len(target) > len(longest_match_name):
-                                longest_match_name = target
-
-                if longest_match_name:
-                    pm_content = text_after_at[len(longest_match_name):].strip()
-                    if pm_content:
-                        await self._deliver_private_message(user, longest_match_name, pm_content)
-                else:
-                    # Fallback if no matching user found: just split by space and try to deliver anyway
-                    # so the user gets the standard "user not found/offline" error instead of broadcasting a PM.
-                    parts = text_after_at.split(" ", 1)
-                    if len(parts) == 2:
-                        target_username = parts[0]
-                        pm_content = parts[1].strip()
-                        if pm_content:
-                            await self._deliver_private_message(user, target_username, pm_content)
-
-                # Unconditionally return to prevent the PM from ever broadcasting to global chat
-                return
+        if not isinstance(convo, str) or convo not in SUPPORTED_CHAT_CONVERSATIONS:
+            user.speak_l("chat-invalid-channel", buffer="system")
+            return
+        if not isinstance(message, str):
+            user.speak_l("chat-invalid-message", buffer="system")
+            return
+        message = message.strip()
+        if not message:
+            return
+        if len(message) > MAX_CHAT_MESSAGE_LENGTH:
+            user.speak_l(
+                "chat-message-too-long",
+                buffer="system",
+                limit=MAX_CHAT_MESSAGE_LENGTH,
+            )
+            return
+        if not normalize_chat_content(message):
+            user.speak_l("chat-invalid-message", buffer="system")
+            return
 
         if message.startswith("/reboot") or message.startswith("/stop"):
-            user = self._users.get(username)
-            if user and user.trust_level >= 3:
+            if user and user.trust_level >= DEVELOPER_TRUST_LEVEL:
                 user.speak_l("server-power-command-removed", buffer="system")
             return
 
-        elif message.startswith("/kick"):
-             # Kick command
-             # Format: /kick <username>
-             user = self._users.get(username)
-             if user and user.trust_level >= 2:
-                 parts = message.split(" ", 1)
-                 if len(parts) < 2:
-                     user.speak_l("usage-kick", buffer="system")
-                     return
-                 
-                 target_name = parts[1].strip()
-                 await self.admin_manager.kick_user(user, target_name, show_menu=False)
-                 return
-             else:
-                 return
+        if message.startswith("/kick"):
+            # Kick command
+            # Format: /kick <username>
+            if user and user.trust_level >= ADMIN_TRUST_LEVEL:
+                parts = message.split(" ", 1)
+                if len(parts) < 2:
+                    user.speak_l("usage-kick", buffer="system")
+                    return
 
-        disabled_key = self._get_disabled_chat_send_key(user, convo)
-        if disabled_key:
-            user.speak_l(disabled_key, buffer="system")
+                target_name = parts[1].strip()
+                await self.admin_manager.kick_user(user, target_name, show_menu=False)
             return
+
+        sender_table = self._tables.find_user_table(username)
+        explicit_global = convo == "global"
+        if explicit_global and not self._check_chat_channel_send_permission(
+            user,
+            convo,
+        ):
+            return
+
+        # Handle Private Message chat command. Global-channel policy is checked
+        # first so an explicit /g submission cannot bypass its setting or gate
+        # by beginning the message with an @ mention.
+        if message.startswith("@"):
+            text_after_at = message[1:].strip()
+
+            # Include offline friends so full names with spaces remain resolvable.
+            potential_targets = []
+            for friend_uuid in self._db.get_friends(user.uuid):
+                friend_name = self._db.get_user_name_by_uuid(friend_uuid)
+                if friend_name:
+                    potential_targets.append(friend_name)
+            potential_targets.extend(self._get_online_usernames())
+
+            match = find_username_prefix(text_after_at, potential_targets)
+            if match:
+                target_username, consumed = match
+                pm_content = text_after_at[consumed:].strip()
+            else:
+                # Fall back to one word so an unknown target receives the
+                # standard unavailable-user response without leaking to chat.
+                parts = text_after_at.split(" ", 1)
+                target_username = parts[0] if len(parts) == 2 else ""
+                pm_content = parts[1].strip() if len(parts) == 2 else ""
+
+            if not target_username or not pm_content:
+                user.speak_l("pm-error-message-required", buffer="system")
+                return
+            if not normalize_chat_content(pm_content):
+                user.speak_l("chat-invalid-message", buffer="system")
+                return
+            if not self._check_chat_send_permission(
+                user,
+                pm_content,
+                scope="direct",
+            ):
+                return
+            await self._deliver_private_message(user, target_username, pm_content)
+
+            # Never allow a private-message command to fall through into chat.
+            return
+
+        # Ordinary client chat is sent as ``local``. Resolve its destination
+        # from authoritative table membership at the moment the server accepts
+        # the message: outside a table it is global, while inside a table it
+        # remains private to that table. Explicit global packets keep their
+        # meaning in either state.
+        if convo == "local" and sender_table is None:
+            convo = "global"
+
+        if not explicit_global:
+            if not self._check_chat_channel_send_permission(
+                user,
+                convo,
+            ):
+                return
+
+        chat_scope: ChatScope = "global" if convo == "global" else "table"
+        if not self._check_chat_send_permission(
+            user,
+            message,
+            scope=chat_scope,
+        ):
+            return
+
+        global_message = None
+        sender_channel = None
+        if convo == "global":
+            sender_channel = normalize_global_chat_channel(
+                user.preferences.global_chat_channel
+            )
+            try:
+                global_message = self._db.add_global_chat_message(
+                    user.uuid,
+                    user.username,
+                    sender_channel,
+                    message,
+                )
+            except Exception:
+                logging.getLogger("playaural").exception(
+                    "Could not persist accepted global chat message",
+                    extra={"username": user.username},
+                )
+                user.speak_l("chat-global-log-unavailable", buffer="system")
+                return
 
         chat_packet = {
             "type": "chat",
@@ -9038,61 +16410,127 @@ PlayAural Server
             "buffer": "chat",
             # "language": language,
         }
+        if global_message is not None:
+            chat_packet.update(
+                {
+                    "message_id": global_message.id,
+                    "sent_at": global_message.sent_at_utc,
+                    "channel": global_message.channel_code,
+                }
+            )
 
-        if convo == "local":
-            table = self._tables.find_user_table(username)
+        recipients: list[NetworkUser] = []
+        if convo in TABLE_CHAT_CONVERSATIONS:
+            table = sender_table
             if table:
                 for member_name in [m.username for m in table.members]:
-                    user = self._users.get(member_name)
+                    recipient = self._users.get(member_name)
                     if (
-                        user
-                        and user.approved
-                        and self._can_receive_chat(user, convo)
+                        recipient
+                        and recipient.approved
+                        and self._can_receive_chat(recipient, convo)
                     ):
-                        await user.connection.send(chat_packet)
-            else:
-                # Lobby chat: send to all users who are NOT in a table
-                for user in list(self._users.values()):
-                    if self._users.get(user.username) is not user:
-                        continue
-                    if user.approved:
-                        # Check if this user is in a table
-                        user_table = self._tables.find_user_table(user.username)
-                        if not user_table and self._can_receive_chat(user, convo):
-                            await user.connection.send(chat_packet)
+                        recipients.append(recipient)
         elif convo == "global":
-            # Broadcast to all approved users only
-            for user in list(self._users.values()):
-                if self._users.get(user.username) is not user:
+            # Broadcast to approved users in the same selected language channel.
+            for recipient in list(self._users.values()):
+                if self._users.get(recipient.username) is not recipient:
                     continue
-                if user.approved and self._can_receive_chat(user, convo):
-                    await user.connection.send(chat_packet)
+                if (
+                    recipient.approved
+                    and self._can_receive_chat(
+                        recipient,
+                        convo,
+                        global_channel=sender_channel,
+                    )
+                ):
+                    recipients.append(recipient)
+
+        block_revision = getattr(self, "_social_block_revision", 0)
+        socially_blocked = self._db.get_socially_blocked_ids(user.uuid)
+        for recipient in recipients:
+            if self._users.get(recipient.username) is not recipient:
+                continue
+            current_revision = getattr(self, "_social_block_revision", 0)
+            if current_revision != block_revision:
+                socially_blocked = self._db.get_socially_blocked_ids(user.uuid)
+                block_revision = current_revision
+            if recipient.uuid in socially_blocked:
+                continue
+            await recipient.connection.send(chat_packet)
 
     def _get_disabled_chat_send_key(self, user: NetworkUser, convo: str) -> str | None:
         """Return the localized error key when the sender has disabled this chat channel."""
         if convo == "global" and user.preferences.mute_global_chat:
             return "chat-global-disabled-send"
-        if convo in {"local", "table", "game"} and user.preferences.mute_table_chat:
+        if convo in TABLE_CHAT_CONVERSATIONS and user.preferences.mute_table_chat:
             return "chat-table-disabled-send"
         return None
 
-    def _can_receive_chat(self, user: NetworkUser, convo: str) -> bool:
+    @staticmethod
+    def _get_unselected_chat_channel_key(
+        user: NetworkUser, convo: str
+    ) -> str | None:
+        """Return the warning used when global chat has no language partition."""
+        if (
+            convo == "global"
+            and normalize_global_chat_channel(
+                user.preferences.global_chat_channel
+            )
+            is None
+        ):
+            return "chat-global-channel-required-send"
+        return None
+
+    def _get_unavailable_chat_send_key(
+        self,
+        convo: str,
+    ) -> str | None:
+        """Return the localized error key for a temporarily unavailable chat path."""
+        if convo == "global" and not self.global_chat_sending_enabled:
+            return "chat-global-temporarily-disabled-send"
+        return None
+
+    def _check_chat_channel_send_permission(
+        self,
+        user: NetworkUser,
+        convo: str,
+    ) -> bool:
+        """Enforce personal settings before temporary channel availability."""
+        rejection_key = self._get_disabled_chat_send_key(user, convo)
+        if rejection_key is None:
+            rejection_key = self._get_unselected_chat_channel_key(user, convo)
+        if rejection_key is None:
+            rejection_key = self._get_unavailable_chat_send_key(convo)
+        if rejection_key is None:
+            return True
+        user.speak_l(rejection_key, buffer="system")
+        return False
+
+    def _can_receive_chat(
+        self,
+        user: NetworkUser,
+        convo: str,
+        *,
+        global_channel: str | None = None,
+    ) -> bool:
         """Check per-user chat receive preferences for server-side delivery."""
         if convo == "global":
-            return not user.preferences.mute_global_chat
-        if convo in {"local", "table", "game"}:
+            return (
+                not user.preferences.mute_global_chat
+                and global_channel is not None
+                and normalize_global_chat_channel(
+                    user.preferences.global_chat_channel
+                )
+                == global_channel
+            )
+        if convo in TABLE_CHAT_CONVERSATIONS:
             return not user.preferences.mute_table_chat
         return True
 
     def _get_user_role_and_client_text(self, locale: str, user: NetworkUser) -> tuple[str, str]:
         """Get localized role and client type text for a user."""
-        # Role
-        if user.trust_level >= 3:
-            role_key = "user-role-dev"
-        elif user.trust_level >= 2:
-            role_key = "user-role-admin"
-        else:
-            role_key = "user-role-user"
+        role_key = f"user-role-{self._get_user_role(user.trust_level)}"
         role_text = Localization.get(locale, role_key)
 
         # Client
@@ -9114,14 +16552,24 @@ PlayAural Server
         return role_text, client_text
 
     def _get_online_usernames(self) -> list[str]:
-        """Return sorted list of online usernames. Excludes banned users."""
-        online_users = []
-        for username in self._users.keys():
-            # Hide banned users from the public online list
-            state = self._user_states.get(username, {})
-            if state.get("menu") != "banned_menu":
-                online_users.append(username)
-        return sorted(online_users, key=str.lower)
+        """Return visible online accounts, staff first then canonical name order."""
+        return sorted(
+            (name for name in self._users if self._is_user_publicly_online(name)),
+            key=lambda name: (
+                -USER_ROLE_MINIMUM_TRUST[
+                    self._get_user_role(self._users[name].trust_level)
+                ],
+                username_key(name),
+                name,
+            ),
+        )
+
+    def _is_user_publicly_online(self, username: str) -> bool:
+        """Use the same visibility boundary for online rows and their selections."""
+        return (
+            username in self._users
+            and self._user_states.get(username, {}).get("menu") != "banned_menu"
+        )
 
     def _format_presence_status(self, locale: str, username: str) -> str:
         """Return a localized, table-aware presence status for an online user."""
@@ -9190,78 +16638,62 @@ PlayAural Server
                 return index
         return None
 
-    def _format_online_users_lines(self, user: NetworkUser) -> list[tuple[str, str]]:
-        """Format online users with game names for menu display. Returns tuples of (username, display_text)."""
-        lines: list[tuple[str, str]] = []
-        for username in self._get_online_usernames():
-            online_user = self._users.get(username)
-            if not online_user:
-                continue
-
-            # Get Role, Client, and Language
-            role_text, client_text = self._get_user_role_and_client_text(
-                user.locale, online_user
-            )
-            language_key = f"language-{online_user.locale}"
-            language_text = Localization.get(user.locale, language_key)
-            if language_text == language_key:
-                language_text = online_user.locale.upper()
-
-            # Check if user is waiting for approval
-            if not online_user.approved:
-                status = Localization.get(user.locale, "online-user-waiting-approval")
-            else:
-                status = self._format_presence_status(user.locale, username)
-            
-            # Use the full entry format: {username} ({role}, {client}, {language}): {status}
-            line = Localization.get(
-                user.locale,
-                "online-user-full-entry",
-                username=username,
-                role=role_text,
-                client=client_text,
-                language=language_text,
-                status=status,
-            )
-            lines.append((username, line))
-
-        if not lines:
-            lines.append(("", Localization.get(user.locale, "online-users-none")))
-        return lines
+    def _format_online_user_line(self, user: NetworkUser, username: str) -> str:
+        """Localize one visible row, after pagination has bounded the work."""
+        online_user = self._users[username]
+        role_text, client_text = self._get_user_role_and_client_text(user.locale, online_user)
+        language_key = f"language-{online_user.locale}"
+        language_text = Localization.get(user.locale, language_key)
+        if language_text == language_key:
+            language_text = online_user.locale.upper()
+        status = (
+            self._format_presence_status(user.locale, username)
+            if online_user.approved
+            else Localization.get(user.locale, "online-user-waiting-approval")
+        )
+        return Localization.get(
+            user.locale,
+            "online-user-full-entry",
+            username=username,
+            role=role_text,
+            client=client_text,
+            language=language_text,
+            status=status,
+        )
 
     def _get_online_users_menu_items(
         self, user: NetworkUser, page: int = 1
-    ) -> tuple[list[MenuItem], PaginatedMenuPage[tuple[str, str]] | None]:
+    ) -> tuple[list[MenuItem], PaginatedMenuPage[str]]:
         """Generate the list of MenuItems for the interactive online users list."""
         items = [MenuItem(text=Localization.get(user.locale, "close-menu"), id="back")]
 
-        lines = self._format_online_users_lines(user)
-        if lines and not lines[0][0]:
-            items.append(MenuItem(text=lines[0][1], id="online_empty"))
-            page_data = PaginatedMenuPage(
-                items=[],
-                total=0,
-                page=1,
-                page_size=ONLINE_USERS_PAGE_SIZE,
-            )
-            items.extend(pagination_menu_items(user.locale, page_data))
-            return items, page_data
-
         page_data = paginate_sequence(
-            lines,
+            self._get_online_usernames(),
             page,
             page_size=ONLINE_USERS_PAGE_SIZE,
         )
 
-        for username, line in page_data.items:
-            if not username:
-                # E.g. "No users online"
-                items.append(MenuItem(text=line, id="online_empty"))
-            elif username == user.username:
-                # Do not allow opening an action menu for oneself
-                items.append(MenuItem(text=line, id=f"readonly_online_{username}"))
-            else:
-                items.append(MenuItem(text=line, id=f"online_{username}"))
+        if not page_data.items:
+            items.append(
+                MenuItem(
+                    text=Localization.get(user.locale, "online-users-none"),
+                    id="readonly_online_empty",
+                    read_only=True,
+                )
+            )
+        for username in page_data.items:
+            # The viewer remains visible but cannot open an action menu for oneself.
+            item_id = (
+                f"readonly_online_{username}"
+                if username == user.username else f"online_{username}"
+            )
+            items.append(
+                MenuItem(
+                    text=self._format_online_user_line(user, username),
+                    id=item_id,
+                    read_only=username == user.username,
+                )
+            )
 
         if page_data.total_pages > 1:
             items.append(
@@ -9276,6 +16708,7 @@ PlayAural Server
                         pages=page_data.total_pages,
                     ),
                     id="page_summary",
+                    read_only=True,
                 )
             )
         items.extend(pagination_menu_items(user.locale, page_data))
@@ -9295,7 +16728,9 @@ PlayAural Server
             "online_users",
             items,
             multiletter=True,
-            escape_behavior=EscapeBehavior.ESCAPE_EVENT, # Legacy client compat: emit raw escape packet to be caught globally
+            # The explicit event lets every current client preserve this
+            # menu's server-owned Back behavior across live presence repaints.
+            escape_behavior=EscapeBehavior.ESCAPE_EVENT,
             position=(
                 self._first_menu_item_position(
                     items,
@@ -9308,8 +16743,8 @@ PlayAural Server
         )
         self._user_states[user.username] = {
             "menu": "online_users",
-            "online_users_page": page_data.page if page_data else 1,
-            "online_users_page_count": page_data.total_pages if page_data else 1,
+            "online_users_page": page_data.page,
+            "online_users_page_count": page_data.total_pages,
         }
 
     async def _handle_online_users_selection(self, user: NetworkUser, selection_id: str, state: dict) -> None:
@@ -9323,7 +16758,7 @@ PlayAural Server
             if next_page is None:
                 return
             if is_page_refresh(selection_id):
-                user.speak_l("menu-list-refreshed", buffer="system")
+                announce_page_refresh(user)
             self._nav_refresh(
                 user,
                 self._show_online_users_menu,
@@ -9332,6 +16767,12 @@ PlayAural Server
             )
         elif selection_id.startswith("online_"):
             target_username = selection_id[7:]
+            if not self._is_user_publicly_online(target_username):
+                user.speak_l("user-not-online-anymore", buffer="system")
+                self._nav_refresh(
+                    user, self._show_online_users_menu, state.get("online_users_page", 1)
+                )
+                return
             if target_username == user.username:
                 self._nav_refresh(
                     user,
@@ -9339,67 +16780,7 @@ PlayAural Server
                     state.get("online_users_page", 1),
                 )
                 return
-            self._nav_push(user, self._show_online_user_actions_menu, target_username)
-
-    def _show_online_user_actions_menu(self, user: NetworkUser, target_username: str) -> None:
-        """Show context menu for an online user."""
-        if target_username == user.username:
-            self._show_online_users_menu(user)
-            return
-
-        target_user = self._users.get(target_username)
-        if not target_user:
-            user.speak_l("user-not-online-anymore", buffer="system")
-            # Restart the menu process to clean state
-            self._show_online_users_menu(user)
-            return
-
-        if self._find_current_friend_record(user, target_username):
-            self._show_friend_actions_menu(user, target_username)
-            return
-
-        items = self._get_non_friend_user_actions_menu_items(user, target_username)
-
-        user.show_menu(
-            "online_user_actions_menu",
-            items,
-            multiletter=True,
-            escape_behavior=EscapeBehavior.SELECT_LAST,
-        )
-
-        self._user_states[user.username] = {
-            "menu": "online_user_actions_menu",
-            "target_username": target_username,
-        }
-
-
-    async def _handle_online_user_actions_selection(self, user: NetworkUser, selection_id: str, state: dict) -> None:
-        """Handle selection in the online user actions menu."""
-        target_username = state.get("target_username")
-
-        if selection_id == "back":
-            self._nav_back(user)
-            return
-
-        target_user = self._users.get(target_username)
-        if not target_user:
-            user.speak_l("user-not-online-anymore", buffer="system")
-            self._nav_back(user)
-            return
-
-        if selection_id == "view_profile":
-            self._nav_push(user, self._show_public_profile, target_username)
-
-        elif selection_id == "send_friend_request":
-            target_record = self._db.get_user(target_username)
-            if not target_record:
-                user.speak_l("unknown-player", buffer="system")
-                self._nav_refresh(user, self._show_online_users_menu)
-                return
-            self._send_friend_request_to_record(user, target_record)
-
-            # Refresh the actions menu so the button disappears, preserving the stack
-            self._nav_refresh(user, self._show_online_user_actions_menu, target_username)
+            self._nav_push(user, self._show_friend_actions_menu, target_username)
 
     def _navigation_frame_identity(self, frame: dict) -> tuple[Any, ...] | None:
         """Return the logical identity for stack frames that must not duplicate."""
@@ -9415,7 +16796,10 @@ PlayAural Server
                 table_id,
                 frame.get("target_kind", ""),
                 frame.get("target_id", ""),
+                frame.get("target_uuid", ""),
             )
+        if menu == HOST_SUBSTITUTION_SPECTATOR_MENU:
+            return (menu, table_id, frame.get("seat_id", ""))
         return (menu, table_id)
 
     def _collapse_duplicate_navigation_stack(
@@ -9442,9 +16826,13 @@ PlayAural Server
         current menu level — NOT when navigating forward (use _nav_push for that).
         Unlike calling the show function directly, this keeps _stack intact so
         the user can still navigate back through the full hierarchy they entered.
+        Focus metadata is retained only if the refreshed logical surface is
+        still the same one; a target disappearing may redirect to its parent.
         """
         username = user.username
         current = self._user_states.get(username, {})
+        current_identity = self._navigation_frame_identity(current)
+        current_menu = current.get("menu")
         saved_stack = list(current.get("_stack", []))
         saved_focus = {
             key: current[key]
@@ -9458,7 +16846,14 @@ PlayAural Server
                 state,
                 saved_stack,
             )
-            state.update(saved_focus)
+            refreshed_identity = self._navigation_frame_identity(state)
+            same_surface = (
+                current_identity == refreshed_identity
+                if current_identity is not None or refreshed_identity is not None
+                else current_menu == state.get("menu")
+            )
+            if same_surface:
+                state.update(saved_focus)
 
     def _enter_input_state(self, user: NetworkUser, input_id: str, **extra) -> None:
         """Transition into an editbox input state, recording the parent frame.
@@ -9553,7 +16948,7 @@ PlayAural Server
     def _blocking_modal_reason(self, username: str) -> str | None:
         """Return the current modal blocker for forward navigation, if any.
 
-        Three disjoint cases are covered:
+        Four disjoint cases are covered:
 
         1. **Server-side editbox** (_transient=True): set by _enter_input_state
            whenever the server shows an editbox for things like friend
@@ -9570,6 +16965,10 @@ PlayAural Server
            the game's status-box-open flag uncleared, so returning to the game
            later can no longer rebuild the turn menu.
 
+        4. **Server consent prompt**: a short-lived request that must be
+           explicitly accepted or declined before another overlay can replace
+           it and strand its captured return state.
+
         Processing a forward nav push while any of these is active would
         desync the server's menu state from what the client can safely
         restore. Read-only status boxes may defer one forward nav request;
@@ -9577,8 +16976,11 @@ PlayAural Server
         may complete or cancel them with different intent.
         """
         # Server-side editbox (set by _enter_input_state)
-        if self._user_states.get(username, {}).get("_transient"):
+        current_state = self._user_states.get(username, {})
+        if current_state.get("_transient"):
             return "server_input"
+        if current_state.get("menu") == PLAYER_SUBSTITUTION_PROMPT_MENU:
+            return "server_prompt"
         # Game-side editbox or status box
         table = self._tables.find_user_table(username)
         if table and table.game:
@@ -9740,6 +17142,15 @@ PlayAural Server
                 return
             if menu == "host_management_menu":
                 self._show_host_management_menu(user, table)
+            elif menu == HOST_VOICE_MANAGEMENT_MENU:
+                self._show_host_voice_management_menu(user, table)
+            elif menu == HOST_VOICE_TARGET_MENU:
+                self._show_host_voice_target_menu(
+                    user,
+                    table,
+                    str(frame.get("target_uuid") or ""),
+                    str(frame.get("target_name") or ""),
+                )
             elif menu == "host_invite_menu":
                 self._show_host_invite_menu(user, table)
             elif menu == "host_pass_menu":
@@ -9748,6 +17159,26 @@ PlayAural Server
                 self._show_host_kick_menu(user, table, ban=frame.get("ban", False))
             elif menu == HOST_RESTART_CONFIRM_MENU:
                 self._show_host_restart_confirm_menu(user, table)
+            elif menu == HOST_GAME_SWITCH_MENU:
+                self._show_host_game_switch_menu(
+                    user,
+                    table,
+                    int(frame.get("game_switch_page", 1) or 1),
+                )
+            elif menu == HOST_GAME_SWITCH_CONFIRM_MENU:
+                self._show_host_game_switch_confirm_menu(
+                    user,
+                    table,
+                    str(frame.get("target_game_type") or ""),
+                )
+            elif menu == HOST_SUBSTITUTION_SEAT_MENU:
+                self._show_host_substitution_seat_menu(user, table)
+            elif menu == HOST_SUBSTITUTION_SPECTATOR_MENU:
+                self._show_host_substitution_spectator_menu(
+                    user,
+                    table,
+                    str(frame.get("seat_id") or ""),
+                )
             elif menu == TABLE_MEMBERS_MENU:
                 self._show_table_members_menu(user, table)
             elif menu == TABLE_MEMBER_ACTIONS_MENU:
@@ -9756,6 +17187,21 @@ PlayAural Server
                     table,
                     frame.get("target_kind", ""),
                     frame.get("target_id", ""),
+                )
+            elif menu == PERSONAL_VOICE_SETTINGS_MENU:
+                self._show_personal_voice_settings_menu(
+                    user,
+                    table,
+                    str(frame.get("target_uuid") or ""),
+                    str(frame.get("target_name") or ""),
+                )
+            elif menu == PERSONAL_VOICE_VOLUME_MENU:
+                self._show_personal_voice_volume_menu(
+                    user,
+                    table,
+                    str(frame.get("target_uuid") or ""),
+                    str(frame.get("target_name") or ""),
+                    focus_current=False,
                 )
             else:
                 self._return_to_game(user, table)
@@ -9778,6 +17224,8 @@ PlayAural Server
             self._show_language_menu(user)
         elif menu == "speech_settings_menu":
             self._show_speech_settings_menu(user)
+        elif menu == "voice_selection_menu":
+            self._show_web_voice_selection_menu(user)
         elif menu == "speech_rate_selection_menu":
             self._show_speech_rate_selection_menu(
                 user, frame.get("speech_rate_type", "")
@@ -9798,6 +17246,8 @@ PlayAural Server
             self._show_accessibility_submenu(user)
         elif menu == "options_notifications_submenu":
             self._show_notifications_submenu(user)
+        elif menu == "global_chat_channel_menu":
+            self._show_global_chat_channel_menu(user)
         elif menu == "game_options_menu":
             self._show_game_options_menu(user)
         elif menu == "pref_category_menu":
@@ -9811,23 +17261,78 @@ PlayAural Server
         elif menu == "friends_hub_menu":
             self._show_friends_hub_menu(user)
         elif menu == "friends_list_menu":
-            self._show_friends_list_menu(user, frame.get("friends_page", 1))
+            self._show_friends_list_menu(
+                user,
+                frame.get("friends_page", 1),
+                friend_order=frame.get("friends_order"),
+            )
         elif menu == "friend_actions_menu":
-            self._show_friend_actions_menu(user, frame.get("target_username", ""))
+            self._show_friend_actions_menu(
+                user,
+                frame.get("target_username", ""),
+                expected_uuid=frame.get("target_uuid", ""),
+            )
         elif menu == FRIEND_REMOVE_CONFIRM_MENU:
             self._show_friend_remove_confirm_menu(
-                user, frame.get("target_username", "")
+                user,
+                frame.get("target_username", ""),
+                expected_uuid=frame.get("target_uuid", ""),
+            )
+        elif menu == USER_BLOCK_CONFIRM_MENU:
+            self._show_user_block_confirm_menu(
+                user,
+                frame.get("target_username", ""),
+                expected_uuid=frame.get("target_uuid", ""),
+            )
+        elif menu == USER_REPORT_REASON_MENU:
+            self._show_user_report_reason_menu(
+                user,
+                frame.get("target_uuid", ""),
+            )
+        elif menu == USER_REPORT_CONFIRM_MENU:
+            self._show_user_report_confirm_menu(
+                user,
+                frame.get("target_uuid", ""),
+                frame.get("report_reason", ""),
             )
         elif menu == "friend_requests_menu":
             self._show_friend_requests_menu(user, frame.get("friend_requests_page", 1))
         elif menu == "friend_request_actions_menu":
-            self._show_friend_request_actions_menu(user, frame.get("target_username", ""))
+            self._show_friend_request_actions_menu(
+                user,
+                frame.get("target_uuid", ""),
+            )
+        elif menu == SENT_FRIEND_REQUESTS_MENU:
+            self._show_sent_friend_requests_menu(
+                user,
+                frame.get("sent_friend_requests_page", 1),
+            )
+        elif menu == SENT_FRIEND_REQUEST_ACTIONS_MENU:
+            self._show_sent_friend_request_actions_menu(
+                user,
+                frame.get("target_uuid", ""),
+            )
+        elif menu == FRIEND_REQUEST_CANCEL_CONFIRM_MENU:
+            self._show_friend_request_cancel_confirm_menu(
+                user,
+                frame.get("target_uuid", ""),
+            )
+        elif menu == "blocked_users_menu":
+            self._show_blocked_users_menu(user, frame.get("blocked_users_page", 1))
+        elif menu == "blocked_user_actions_menu":
+            self._show_blocked_user_actions_menu(
+                user,
+                frame.get("target_username", ""),
+                expected_uuid=frame.get("target_uuid", ""),
+            )
         elif menu == "online_users":
             self._show_online_users_menu(user, frame.get("online_users_page", 1))
-        elif menu == "online_user_actions_menu":
-            self._show_online_user_actions_menu(user, frame.get("target_username", ""))
         elif menu == "public_profile_menu":
-            self._show_public_profile(user, frame.get("target_username", ""))
+            self._show_public_profile(
+                user,
+                frame.get("target_username", ""),
+                expected_uuid=frame.get("target_uuid", ""),
+            )
         elif menu == "games_menu":
             self._show_games_list_menu(user)
         elif menu == "game_category_filter_menu":
@@ -9885,7 +17390,7 @@ PlayAural Server
             else:
                 self._show_documentation_menu(user)
         elif menu == "email_confirm_menu":
-            new_email = frame.get("new_email", "")
+            new_email = frame.get("pending_email", "")
             if new_email:
                 self._show_email_confirm_menu(user, new_email)
             else:
@@ -9895,6 +17400,84 @@ PlayAural Server
         # Admin menus — delegate to admin_manager's show functions
         elif menu == "admin_menu":
             self.admin_manager._show_admin_menu(user)
+        elif menu == ADMIN_MODERATION_MENU:
+            self.admin_manager._show_moderation_menu(user)
+        elif menu == ADMIN_MODERATION_REPORTS_MENU:
+            self.admin_manager._show_moderation_reports_menu(
+                user,
+                frame.get("report_filter", "open"),
+                frame.get("moderation_page", 1),
+            )
+        elif menu == ADMIN_MODERATION_REPORT_DETAIL_MENU:
+            self.admin_manager._show_moderation_report_detail_menu(
+                user, int(frame.get("report_id", 0) or 0)
+            )
+        elif menu == ADMIN_MODERATION_CONTEXT_MENU:
+            self.admin_manager._show_moderation_context_menu(
+                user, int(frame.get("report_id", 0) or 0)
+            )
+        elif menu == ADMIN_MODERATION_SENDER_RESULTS_MENU:
+            self.admin_manager._show_moderation_sender_results_menu(
+                user,
+                frame.get("history_username", ""),
+                frame.get("moderation_page", 1),
+            )
+        elif menu == ADMIN_MODERATION_HISTORY_MENU:
+            self.admin_manager._show_moderation_history_menu(
+                user,
+                frame.get("history_sender_uuid", ""),
+                frame.get("moderation_page", 1),
+            )
+        elif menu == ADMIN_MODERATION_MESSAGES_MENU:
+            self.admin_manager._show_moderation_messages_menu(
+                user,
+                frame.get("message_channel"),
+                frame.get("message_period", "all"),
+                frame.get("message_sort", "newest"),
+                frame.get("moderation_page", 1),
+            )
+        elif menu == ADMIN_MODERATION_MESSAGE_LANGUAGE_MENU:
+            self.admin_manager._show_moderation_message_language_menu(
+                user,
+                frame.get("message_channel"),
+                frame.get("message_period", "all"),
+                frame.get("message_sort", "newest"),
+            )
+        elif menu == ADMIN_MODERATION_MESSAGE_PERIOD_MENU:
+            self.admin_manager._show_moderation_message_period_menu(
+                user,
+                frame.get("message_channel"),
+                frame.get("message_period", "all"),
+                frame.get("message_sort", "newest"),
+            )
+        elif menu == ADMIN_MODERATION_CLEAR_CONFIRM_MENU:
+            self.admin_manager._show_moderation_clear_confirm_menu(
+                user, frame.get("moderation_clear_kind", "")
+            )
+        elif menu == ADMIN_DATABASE_MENU:
+            self.admin_manager._show_database_management_menu(user)
+        elif menu == ADMIN_DATABASE_BACKUP_CONFIRM_MENU:
+            self.admin_manager._show_database_backup_confirm_menu(user)
+        elif menu == ADMIN_DATABASE_STORAGE_ANALYSIS_MENU:
+            analysis = frame.get("storage_analysis")
+            if analysis is None:
+                self.admin_manager._show_database_management_menu(user)
+            else:
+                self.admin_manager._show_database_storage_analysis_menu(
+                    user,
+                    analysis,
+                )
+        elif menu == ADMIN_DATABASE_STORAGE_CLEANUP_CONFIRM_MENU:
+            analysis = frame.get("storage_analysis")
+            if analysis is None:
+                self.admin_manager._show_database_management_menu(user)
+            else:
+                self.admin_manager._show_database_storage_cleanup_confirm_menu(
+                    user,
+                    analysis,
+                )
+        elif menu == ADMIN_DATABASE_COMPACT_CONFIRM_MENU:
+            self.admin_manager._show_database_compact_confirm_menu(user)
         elif menu == "account_approval_menu":
             self.admin_manager._show_account_approval_menu(
                 user,
@@ -10041,6 +17624,17 @@ PlayAural Server
                 )
             else:
                 self.admin_manager._show_server_power_menu(user)
+        elif menu == ADMIN_LOCALIZED_TEXT_MENU:
+            purpose = str(frame.get("localized_text_purpose") or "")
+            if purpose:
+                self.admin_manager._show_admin_localized_text_menu(
+                    user,
+                    purpose,
+                    dict(frame.get("localized_text_translations", {}) or {}),
+                    dict(frame.get("localized_text_context", {}) or {}),
+                )
+            else:
+                self.admin_manager._show_admin_menu(user)
         elif menu == "smtp_settings_menu":
             self.admin_manager._show_smtp_settings_menu(user)
         elif menu == "smtp_encryption_menu":
@@ -10153,6 +17747,28 @@ PlayAural Server
         item_ids = self._menu_item_ids(menu_state)
         return not item_ids or selection_id in item_ids
 
+    def _selection_targets_server_inert_item(
+        self,
+        user: NetworkUser,
+        current_menu: str | None,
+        selection_id: str,
+        packet: dict,
+    ) -> bool:
+        """Reject informational and client-local menu activations."""
+        if not current_menu:
+            return False
+        packet_menu = packet.get("menu_id")
+        if packet_menu and packet_menu != current_menu:
+            return False
+        menu_state = self._current_menu_state(user, current_menu)
+        if not menu_state:
+            return False
+        return menu_selection_targets_server_inert(
+            list(menu_state.get("items", [])),
+            selection_id=selection_id,
+            selection=packet.get("selection"),
+        )
+
     def _restore_menu_focus(self, user: NetworkUser, frame: dict) -> None:
         """Apply stored focus to a restored server menu as a one-shot directive."""
         username = user.username
@@ -10231,12 +17847,29 @@ PlayAural Server
             if isinstance(item, (MenuItem, str)):
                 restored.append(item)
             elif isinstance(item, dict):
+                copy_directive_present = "copy_directive" in item
+                copy_directive = None
+                if (
+                    copy_directive_present
+                    and isinstance(item.get("id"), str)
+                    and item.get("id")
+                    and not bool(item.get("read_only", False))
+                ):
+                    copy_directive = parse_copy_directive(
+                        item.get("copy_directive")
+                    )
+                read_only = bool(item.get("read_only", False)) or (
+                    copy_directive_present and copy_directive is None
+                )
                 restored.append(
                     MenuItem(
-                        text=str(item.get("text", "")),
+                        text=str(item.get("label", item.get("text", ""))),
                         id=item.get("id"),
                         sound=item.get("sound"),
                         description=item.get("description"),
+                        label=item.get("label"),
+                        read_only=read_only,
+                        copy_directive=copy_directive,
                     )
                 )
             else:
@@ -10255,7 +17888,7 @@ PlayAural Server
         return None
 
     async def _handle_list_online(self, client: ClientConnection) -> None:
-        """Handle request for online users list."""
+        """Speak one bounded, staff-first snapshot without changing navigation."""
         username = client.username
         if not username:
             return
@@ -10270,11 +17903,40 @@ PlayAural Server
             user.speak_l("online-users-none", buffer="system")
             return
         
-        users_str = Localization.format_list_and(user.locale, online)
-        if count == 1:
-            user.speak_l("online-users-one", buffer="system", users=users_str)
-        else:
-            user.speak_l("online-users-many", buffer="system", count=count, users=users_str)
+        groups: dict[str, list[str]] = {role: [] for role in USER_ROLE_MINIMUM_TRUST}
+        for name in online:
+            groups[self._get_user_role(self._users[name].trust_level)].append(name)
+
+        summaries = []
+        for role, names in groups.items():
+            if not names:
+                continue
+            spoken_names = names
+            if role == "user" and len(names) > ONLINE_USERS_SPOKEN_NAME_LIMIT:
+                spoken_names = names[:ONLINE_USERS_SPOKEN_NAME_LIMIT] + [
+                    Localization.get(
+                        user.locale,
+                        "online-users-more",
+                        count=len(names) - ONLINE_USERS_SPOKEN_NAME_LIMIT,
+                    )
+                ]
+            summaries.append(
+                Localization.get(
+                    user.locale,
+                    "online-users-group",
+                    role=role,
+                    count=len(names),
+                    staff_count=count - len(groups["user"]),
+                    users=Localization.format_list_and(user.locale, spoken_names),
+                )
+            )
+        # One speech packet keeps later groups from interrupting earlier ones.
+        user.speak_l(
+            "online-users-summary",
+            buffer="system",
+            count=count,
+            groups=" ".join(summaries),
+        )
 
     async def _handle_list_online_with_games(self, client: ClientConnection) -> None:
         """Handle request for online users list with game info."""
@@ -10286,7 +17948,13 @@ PlayAural Server
         if not user:
             return
 
-        self._nav_push(user, self._show_online_users_menu, 1, focus_page_start=True)
+        state = self._user_states.get(username, {})
+        if state.get("menu") == "online_users":
+            self._nav_refresh(
+                user, self._show_online_users_menu, state.get("online_users_page", 1)
+            )
+        else:
+            self._nav_push(user, self._show_online_users_menu, 1, focus_page_start=True)
 
     async def _handle_open_friends_hub(self, client: ClientConnection) -> None:
         """Handle Alt+F global hotkey: open the friends hub from any context."""
@@ -10304,7 +17972,7 @@ PlayAural Server
         if not username:
             return
         user = self._users.get(username)
-        if not user or user.trust_level < 2:
+        if not user or user.trust_level < ADMIN_TRUST_LEVEL:
             return
         current_menu = self._user_states.get(username, {}).get("menu")
         if current_menu == "admin_menu":
@@ -10337,8 +18005,8 @@ PlayAural Server
             return
 
         user = self._users.get(username)
-        # Check permissions - only trust level 2 (admin) can broadcast
-        if not user or user.trust_level < 2:
+        # Administrators and developers can broadcast.
+        if not user or user.trust_level < ADMIN_TRUST_LEVEL:
             return
 
         message = packet.get("message", "")
@@ -10351,6 +18019,7 @@ async def run_server(
     port: int = 8000,
     ssl_cert: str | Path | None = None,
     ssl_key: str | Path | None = None,
+    database_backup_dir: str | Path | None = None,
 ) -> None:
     """Run the server.
 
@@ -10359,6 +18028,7 @@ async def run_server(
         port: Port number to listen on
         ssl_cert: Path to SSL certificate file (for WSS support)
         ssl_key: Path to SSL private key file (for WSS support)
+        database_backup_dir: Optional durable database-backup directory
     """
     logging.basicConfig(
         filename="errors.log",
@@ -10391,7 +18061,13 @@ async def run_server(
 
     loop.set_exception_handler(_asyncio_exception_handler)
 
-    server = Server(host=host, port=port, ssl_cert=ssl_cert, ssl_key=ssl_key)
+    server = Server(
+        host=host,
+        port=port,
+        ssl_cert=ssl_cert,
+        ssl_key=ssl_key,
+        database_backup_dir=database_backup_dir,
+    )
     await server.start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):

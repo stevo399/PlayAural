@@ -38,6 +38,7 @@ from ..games.citadels.game import (
     THIEF_LAUGH_SOUNDS,
 )
 from ..games.registry import GameRegistry
+from ..game_utils.stats_helpers import RATING_COMPETITORS_KEY
 from ..messages.localization import Localization
 from ..users.bot import Bot
 from ..users.base import MenuItem
@@ -138,6 +139,17 @@ def test_game_registered_and_defaults() -> None:
         "rating",
         "games_played",
     ]
+
+
+def test_rating_placement_uses_complete_result_tiebreak_order() -> None:
+    game = make_game()
+    game.players[1].gold = 1
+
+    result = game.build_game_result()
+
+    competitors = result.custom_data[RATING_COMPETITORS_KEY]
+    assert competitors[0] == {"player_ids": ["p2"], "rank": 0}
+    assert [entry["rank"] for entry in competitors[1:]] == [1, 1, 1]
 
 
 def test_prestart_validation_enforces_four_to_eight_players() -> None:
@@ -579,7 +591,7 @@ def test_unique_district_scoring_and_keep_protection_work() -> None:
     assert game._score_city(player) == 14
 
 
-def test_district_descriptions_appear_in_hand_build_and_warlord_labels() -> None:
+def test_district_descriptions_use_menu_hint_metadata() -> None:
     game = make_game(start=True)
     player = game.players[0]
     target = game.players[1]
@@ -594,7 +606,8 @@ def test_district_descriptions_appear_in_hand_build_and_warlord_labels() -> None
     game.turn_resource_taken = True
     build_action = game.find_action(player, "build_650")
     assert build_action is not None
-    assert "Once per turn, discard a card from your hand to gain 2 gold." in build_action.label
+    assert "Once per turn" not in build_action.label
+    assert "Once per turn, discard a card from your hand to gain 2 gold." in build_action.description
 
     target.city = [laboratory]
     begin_turn(game, player, CHARACTER_WARLORD)
@@ -603,7 +616,17 @@ def test_district_descriptions_appear_in_hand_build_and_warlord_labels() -> None
     game.execute_action(player, "warlord_destroy_mode")
     destroy_action = game.find_action(player, f"warlord_destroy_target_{target.id}_650")
     assert destroy_action is not None
-    assert "Once per turn, discard a card from your hand to gain 2 gold." in destroy_action.label
+    assert "Once per turn" not in destroy_action.label
+    assert "Once per turn, discard a card from your hand to gain 2 gold." in destroy_action.description
+
+    game.refresh_menus(player)
+    game.flush_menus()
+    destroy_item = next(
+        item
+        for item in game.get_user(player).get_current_menu_items("turn_menu")
+        if item.id == f"warlord_destroy_target_{target.id}_650"
+    )
+    assert "Once per turn, discard a card from your hand to gain 2 gold." in destroy_item.text
 
 
 def test_dynamic_target_and_toggle_menus_focus_the_expected_item() -> None:
